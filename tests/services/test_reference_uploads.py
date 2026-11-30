@@ -187,9 +187,7 @@ async def test_batch_upload_uses_transport_upload_references_once(tmp_path: Path
     batch_calls: list[tuple[str, list[Path]]] = []
 
     class _BatchTransport:
-        async def upload_references(
-            self, *, project_id: str, paths: list[Path]
-        ) -> list[ImageRef]:
+        async def upload_references(self, *, project_id: str, paths: list[Path]) -> list[ImageRef]:
             batch_calls.append((project_id, list(paths)))
             return [
                 ImageRef(
@@ -213,6 +211,7 @@ async def test_batch_upload_uses_transport_upload_references_once(tmp_path: Path
     client = _BatchClient()
     recorder = OperationRecorder.open(get_settings())
     try:
+
         async def _generate(_req: GenerateImageRequest) -> str:
             return "ok"
 

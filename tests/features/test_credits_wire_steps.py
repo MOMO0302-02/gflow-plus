@@ -19,7 +19,7 @@ from pytest_bdd import given, parsers, scenarios, then, when
 from gflow_cli.api import flow_wire
 from gflow_cli.api.dto import CreditsInfo
 from gflow_cli.auth.cookies import CookieStoreUnreadable
-from gflow_cli.config import get_settings, reset_settings
+from gflow_cli.config import Settings, get_settings, reset_settings
 from gflow_cli.profile_store import ProfileMeta
 from gflow_cli.services import credits
 
@@ -52,7 +52,9 @@ def ctx(monkeypatch: pytest.MonkeyPatch, fresh_wire: None) -> dict[str, Any]:
     state: dict[str, Any] = {"page_reads": 0}
 
     class Page:
-        def __init__(self, profile_dir: Path, *, headless: bool = False) -> None:
+        def __init__(
+            self, profile_dir: Path, *, headless: bool = False, settings: Settings | None = None
+        ) -> None:
             pass
 
         async def __aenter__(self) -> Page:

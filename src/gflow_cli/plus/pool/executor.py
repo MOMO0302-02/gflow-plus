@@ -19,12 +19,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports.migrated_video_upscale import VALID_VIDEO_SCALES
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.cli_image import lookup_project_in_catalog
-from gflow_cli.config import get_settings
-from gflow_cli.errors import GFlowError, QueueSchemaError
+from gflow_cli.config import Settings, get_settings
+from gflow_cli.data.repository import DataRepository
+from gflow_cli.errors import GFlowError, QueueSchemaError, TransportTimeoutError, exit_code_for
 from gflow_cli.plus.pool.browser_pool import get_warm_browser_pool
 from gflow_cli.plus.pool.models import ChargedState, ExecutionOutcome
 from gflow_cli.plus.pool.workflows import is_job_ref, payload_has_job_refs
@@ -34,6 +37,9 @@ from gflow_cli.worker.daemon import FlowWorker
 from gflow_cli.worker.queue import QueueTask
 
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_PLAYWRIGHT_TIMEOUT_CLASS = (
+    f"{PlaywrightTimeoutError.__module__}.{PlaywrightTimeoutError.__qualname__}"
+)
 MEDIA_EDIT_TASK_TYPES: frozenset[str] = frozenset(
     {"upscale_image", "upscale_video", "extend_video"}
 )
@@ -180,6 +186,13 @@ def _validate_media_edit_payload(
     return out
 
 
+def _require_local_image(path: Path, label: str) -> None:
+    if not path.is_file():
+        raise QueueSchemaError(f"{label} file not found: {path}")
+    if path.stat().st_size == 0:
+        raise QueueSchemaError(f"{label} file is empty: {path}")
+
+
 def _validate_local_media_paths(payload: dict[str, Any], *, allow_job_refs: bool) -> None:
     """Reject missing or empty local image paths BEFORE launching Chrome or consuming WAF budget."""
     for field_name in ("start_image", "end_image"):
@@ -188,11 +201,7 @@ def _validate_local_media_paths(payload: dict[str, Any], *, allow_job_refs: bool
             continue
         if allow_job_refs and is_job_ref(raw):
             continue
-        path = Path(str(raw))
-        if not path.is_file():
-            raise QueueSchemaError(f"{field_name} file not found: {path}")
-        if path.stat().st_size == 0:
-            raise QueueSchemaError(f"{field_name} file is empty: {path}")
+        _require_local_image(Path(str(raw)), field_name)
 
     for field_name in ("ref_paths", "reference_images"):
         raw_list = payload.get(field_name)
@@ -204,11 +213,7 @@ def _validate_local_media_paths(payload: dict[str, Any], *, allow_job_refs: bool
         for idx, entry in enumerate(entries):
             if allow_job_refs and is_job_ref(entry):
                 continue
-            path = Path(str(entry))
-            if not path.is_file():
-                raise QueueSchemaError(f"{field_name}[{idx}] file not found: {path}")
-            if path.stat().st_size == 0:
-                raise QueueSchemaError(f"{field_name}[{idx}] file is empty: {path}")
+            _require_local_image(Path(str(entry)), f"{field_name}[{idx}]")
 
 
 def _validate_pre_submit_semantics(
@@ -270,7 +275,7 @@ def validate_payload(
     return codec.encode_payload(task_type, decoded)
 
 
-def _settings_with_proxy(proxy: str | None) -> Any:
+def _settings_with_proxy(proxy: str | None) -> Settings:
     settings = get_settings()
     if proxy and proxy != settings.browser_proxy:
         return settings.model_copy(update={"browser_proxy": proxy})
@@ -302,7 +307,7 @@ async def execute_via_worker(
         return await _execute_media_edit(profile, task_type, encoded, proxy=proxy)
 
     settings = _settings_with_proxy(proxy)
-    db_path = settings.db_path or (settings.home / "gflow.db")
+    db_path = settings.resolved_db_path()
     task_id = f"plus-{uuid.uuid4().hex[:12]}"
     claimant = f"plus:{profile}:{os.getpid()}"
     browser_pool = get_warm_browser_pool()
@@ -335,7 +340,10 @@ async def execute_via_worker(
         client_opener=_open_client,
         on_submit_done=on_submit_done,
     )
+    claimed: QueueTask | None = None
     try:
+        # A logged-in Chrome profile may be visible to the pool before its first catalog write.
+        DataRepository(worker.db).upsert_profile(profile, settings.profile_subdir(profile))
         worker.repo.enqueue_task(
             task_id=task_id,
             profile_name=profile,
@@ -355,7 +363,7 @@ async def execute_via_worker(
             await worker.run_task(claimed)
         final = worker.repo.get_task(task_id)
     except GFlowError as exc:
-        charged: ChargedState = exc.charged
+        charged: ChargedState = exc.charged if claimed is not None else "no"
         return ExecutionOutcome(
             status="failed",
             profile=profile,
@@ -591,6 +599,20 @@ def _outcome_from_task(task: QueueTask, *, profile: str, db_path: Path) -> Execu
     err_type = str(err.get("type") or err.get("title") or "")
     err_detail = str(err.get("detail") or err.get("title") or "generation failed")
     status = "indeterminate" if task.status == "indeterminate" else "failed"
+    is_pre_submit_timeout = False
+    if err_type == "https://gflow-cli.dev/errors/unknown" and isinstance(err.get("class"), str):
+        exc_class = err["class"]
+        err_detail = f"{exc_class}: {err_detail}"
+        checkpoint = task.checkpoint or {}
+        is_pre_submit_timeout = (
+            status == "failed"
+            and not task.flow_media_id
+            and checkpoint.get("phase") == "claimed"
+            and checkpoint.get("may_have_spent") is False
+            and exc_class == _PLAYWRIGHT_TIMEOUT_CLASS
+        )
+        if is_pre_submit_timeout:
+            err_type = TransportTimeoutError.problem_type
     # Images cost 0 credits, and explicit wire-level WAF submit refusals without a
     # media_id were rejected by Flow before billing — do not block retry_job with a
     # false may_have_spent flag. (Same-egress WAF cooldown still shields siblings.)
@@ -600,13 +622,13 @@ def _outcome_from_task(task: QueueTask, *, profile: str, db_path: Path) -> Execu
         and not task.flow_media_id
         and "flow refused the submit: public_error_unusual_activity" in err_detail.lower()
     )
-    if is_free_image or is_explicit_waf_refusal:
+    if is_free_image or is_explicit_waf_refusal or is_pre_submit_timeout:
         charged: ChargedState = "no"
     else:
-        charged = (
-            "yes" if raw_charged == "yes" else "maybe" if raw_charged == "maybe" else "no"
-        )
-    raw_exit = err.get("exit_code")
+        charged = "yes" if raw_charged == "yes" else "maybe" if raw_charged == "maybe" else "no"
+    raw_exit = (
+        exit_code_for(TransportTimeoutError()) if is_pre_submit_timeout else err.get("exit_code")
+    )
     return ExecutionOutcome(
         status=status,
         profile=profile,

@@ -44,7 +44,7 @@ def _build_pool(
     executor: Any,
     *,
     profile_proxies: str = "",
-    max_concurrent_per_egress: int = 1,
+    max_concurrent_per_egress: int | None = None,
     egress_min_interval_s: float = 0.0,
     egress_waf_cooldown_s: float = 180.0,
     now_ref: list[float] | None = None,
@@ -65,7 +65,6 @@ def _build_pool(
         state_db_path=tmp_path / "plus_state.db",
         stagger_seconds=0.0,
         profile_proxies=profile_proxies,
-        max_concurrent_per_egress=max_concurrent_per_egress,
         egress_min_interval_s=egress_min_interval_s,
         image_egress_min_interval_s=0.0,
         egress_jitter_ratio=0.0,
@@ -73,6 +72,11 @@ def _build_pool(
         egress_waf_cooldown_s=egress_waf_cooldown_s,
         waf_cooldown_s=600.0,
         max_failover_attempts=3,
+        **(
+            {"max_concurrent_per_egress": max_concurrent_per_egress}
+            if max_concurrent_per_egress is not None
+            else {}
+        ),
     )
     store = PlusStateStore(tmp_path / "plus_state.db")
     scheduler = AccountPoolScheduler(
@@ -100,6 +104,68 @@ def test_parse_profile_proxies_normalizes_and_rejects_credentials() -> None:
     with pytest.raises(ValueError, match="credentials") as exc_info:
         parse_profile_proxies("mmdzxy=http://secretuser:secretpass@127.0.0.1:7891")
     assert "secretpass" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.sharpit(allow_n_plus_one=True)
+async def test_default_pool_runs_shared_egress_jobs_in_parallel(tmp_path: Path) -> None:
+    started: set[str] = set()
+    all_started = asyncio.Event()
+
+    async def execute(profile: str, _task_type: str, _payload: dict[str, Any]) -> ExecutionOutcome:
+        assert profile not in started
+        started.add(profile)
+        if len(started) == 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=1)
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager, scheduler = _build_pool(tmp_path, execute)
+    batch = await manager.submit_batch([{"kind": "image", "prompt": f"shot {i}"} for i in range(3)])
+    result = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=5)
+
+    assert result["counts"]["succeeded"] == 3
+    assert scheduler.health_report()["max_concurrent_per_egress"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.sharpit(allow_n_plus_one=True)
+async def test_waiting_submit_requeues_when_flow_cools_down_shared_egress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = asyncio.Event()
+    release_pacing = asyncio.Event()
+    executed: list[str] = []
+    now = [1000.0]
+
+    async def execute(profile: str, _task_type: str, _payload: dict[str, Any]) -> ExecutionOutcome:
+        executed.append(profile)
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    async def pacing(_egress: str, _profile: str, *, kind: str) -> float:
+        waiting.set()
+        await release_pacing.wait()
+        return 0.0
+
+    manager, scheduler = _build_pool(tmp_path, execute, now_ref=now)
+    monkeypatch.setattr(scheduler, "wait_egress_pacing", pacing)
+    job = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "frame"})
+    await asyncio.wait_for(waiting.wait(), timeout=2)
+    scheduler.record_attempt(
+        "acc_c", ExecutionOutcome(status="failed", profile="acc_c", error_type="waf-rejection")
+    )
+    release_pacing.set()
+    try:
+        result = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=0.05)
+        assert result["jobs"][0]["status"] == "queued"
+        assert executed == []
+        now[0] += 180
+        result = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=7)
+        assert result["jobs"][0]["status"] == "succeeded"
+        assert len(executed) == 1
+        assert all(not account.disabled for account in scheduler.snapshot_health())
+    finally:
+        manager.cancel_job(job.job_id)
 
 
 @pytest.mark.asyncio
@@ -139,9 +205,7 @@ async def test_three_accounts_two_residential_ips_runs_two_concurrent_never_coll
         tmp_path,
         fake_exec,
         profile_proxies=(
-            "acc_a=http://127.0.0.1:7891,"
-            "acc_b=http://127.0.0.1:7891,"
-            "acc_c=http://127.0.0.1:7892"
+            "acc_a=http://127.0.0.1:7891,acc_b=http://127.0.0.1:7891,acc_c=http://127.0.0.1:7892"
         ),
         max_concurrent_per_egress=1,
         egress_min_interval_s=0.0,
@@ -228,9 +292,7 @@ async def test_waf_on_shared_egress_protects_sibling_and_fails_over_to_second_ip
         tmp_path,
         fake_exec,
         profile_proxies=(
-            "acc_a=http://127.0.0.1:7891,"
-            "acc_b=http://127.0.0.1:7891,"
-            "acc_c=http://127.0.0.1:7892"
+            "acc_a=http://127.0.0.1:7891,acc_b=http://127.0.0.1:7891,acc_c=http://127.0.0.1:7892"
         ),
         egress_waf_cooldown_s=180.0,
         egress_min_interval_s=0.0,
@@ -313,6 +375,7 @@ async def test_profile_control_set_proxy_and_clear_proxy_evict_warm_browser(
         profile_lister=lambda: _three_profiles(tmp_path),
         browser_pool=pool,
     )
+
     async def noop_exec(
         profile: str, _task_type: str, _payload: dict[str, Any]
     ) -> ExecutionOutcome:

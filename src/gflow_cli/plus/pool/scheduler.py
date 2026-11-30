@@ -17,6 +17,7 @@ from gflow_cli.config import get_settings, validate_browser_proxy_url
 from gflow_cli.errors import (
     AuthExpiredError,
     FlowAccessUnavailableError,
+    MediaUploadRejectedError,
     NetworkError,
     ProfileLockedError,
     RateLimitError,
@@ -108,7 +109,14 @@ def classify_failover(
             cooldown_s=settings.auth_error_cooldown_s,
             cooldown_reason="auth_required",
         )
-    if any(k in token for k in _TRANSIENT_PRE_SUBMIT_TOKENS):
+    # The upload transport distinguishes an unanswered request from a blocked chooser or
+    # a response with no media ID. Only the first is treated as a transient upload failure.
+    sent_upload_timed_out = (
+        outcome.error_type == MediaUploadRejectedError.problem_type
+        and "no maseq reply" in token
+        and "the request left the page and flow did not answer in time" in token
+    )
+    if sent_upload_timed_out or any(k in token for k in _TRANSIENT_PRE_SUBMIT_TOKENS):
         return FailoverDecision(
             retry_other_profile=True,
             cooldown_s=settings.transient_cooldown_s,
@@ -128,8 +136,8 @@ def _match_preferred(
     return next((item.profile for item in candidates if item.profile == preferred), None)
 
 
-class AccountPoolScheduler:
-    """Coordinates multiple Flow profiles as independent parallel execution lanes."""
+class _LaneScheduler:
+    """Reserve execution lanes and pace browser starts and submissions."""
 
     def __init__(
         self,
@@ -209,11 +217,7 @@ class AccountPoolScheduler:
         account_state: dict[str, Any] | None = None,
     ) -> str | None:
         """Return effective normalized proxy URL for ``profile`` (DB > env map > global)."""
-        st = (
-            account_state
-            if account_state is not None
-            else self._store.get_account_state(profile)
-        )
+        st = account_state if account_state is not None else self._store.get_account_state(profile)
         raw_db = st.get("proxy")
         if isinstance(raw_db, str) and raw_db.strip():
             return validate_browser_proxy_url(raw_db)
@@ -231,7 +235,7 @@ class AccountPoolScheduler:
         """Canonical egress group key shared by profiles leaving via the same IP/proxy."""
         return self.resolve_profile_proxy(profile, account_state=account_state) or "direct"
 
-    def is_egress_busy(self, egress_key: str) -> bool:
+    def _is_egress_busy(self, egress_key: str) -> bool:
         limit = self._settings.max_concurrent_per_egress
         if limit <= 0:
             return False
@@ -362,39 +366,10 @@ class AccountPoolScheduler:
             backoff = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
             videos_since = int(egress_st.get("videos_since_breather") or 0)
 
-            last_submit = self._egress_last_submit.get(egress_key, 0.0)
-            last_finish = self._egress_last_finish.get(egress_key, 0.0)
-            last_profile = self._egress_last_profile.get(egress_key)
-            stored_ts = egress_st.get("last_used_at")
-            if last_profile is None:
-                if isinstance(stored_ts, (int, float)) and float(stored_ts) > last_finish:
-                    last_finish = float(stored_ts)
-                stored_prof = egress_st.get("last_profile")
-                if isinstance(stored_prof, str) and stored_prof:
-                    last_profile = stored_prof
-
-            # Natural time decay: if the egress group has been quiet for at least one
-            # full WAF cooldown window, decay AIMD backoff smoothly back toward 1.0 so
-            # stale penalties from hours earlier do not slow down fresh sessions.
-            last_activity = max(
-                last_submit,
-                last_finish,
-                float(stored_ts) if isinstance(stored_ts, (int, float)) else 0.0,
+            last_submit, last_finish, last_profile = self._egress_timing(egress_key, egress_st)
+            backoff = self._decay_idle_backoff(
+                egress_key, egress_st, now, backoff, last_submit, last_finish
             )
-            decay_unit_s = max(self._settings.egress_waf_cooldown_s, 180.0)
-            if backoff > 1.0 and last_activity > 0.0 and (now - last_activity) >= decay_unit_s:
-                quiet_windows = int((now - last_activity) // decay_unit_s)
-                if quiet_windows >= 3:
-                    decayed = 1.0
-                else:
-                    decayed = max(1.0, round(1.0 + (backoff - 1.0) * (0.5**quiet_windows), 2))
-                if decayed < backoff:
-                    backoff = decayed
-                    self._store.upsert_egress_state(
-                        egress_key,
-                        backoff_multiplier=backoff,
-                        consecutive_successes=0,
-                    )
 
             jitter_ratio = self._settings.egress_jitter_ratio
             jitter_factor = 1.0 + (
@@ -443,6 +418,52 @@ class AccountPoolScheduler:
             self._egress_last_profile[egress_key] = profile
             return wait_s
 
+    def _egress_timing(
+        self, egress_key: str, state: dict[str, Any]
+    ) -> tuple[float, float, str | None]:
+        last_submit = self._egress_last_submit.get(egress_key, 0.0)
+        last_finish = self._egress_last_finish.get(egress_key, 0.0)
+        last_profile = self._egress_last_profile.get(egress_key)
+        if last_profile is None:
+            stored_ts = state.get("last_used_at")
+            if isinstance(stored_ts, (int, float)) and stored_ts > last_finish:
+                last_finish = float(stored_ts)
+            stored_profile = state.get("last_profile")
+            if isinstance(stored_profile, str) and stored_profile:
+                last_profile = stored_profile
+        return last_submit, last_finish, last_profile
+
+    def _decay_idle_backoff(
+        self,
+        egress_key: str,
+        state: dict[str, Any],
+        now: float,
+        backoff: float,
+        last_submit: float,
+        last_finish: float,
+    ) -> float:
+        # After a quiet cooldown window the previous backoff gradually expires.
+        stored_ts = state.get("last_used_at")
+        last_activity = max(
+            last_submit,
+            last_finish,
+            float(stored_ts) if isinstance(stored_ts, (int, float)) else 0.0,
+        )
+        decay_unit_s = max(self._settings.egress_waf_cooldown_s, 180.0)
+        if backoff <= 1.0 or last_activity <= 0.0 or (now - last_activity) < decay_unit_s:
+            return backoff
+        quiet_windows = int((now - last_activity) // decay_unit_s)
+        decayed = (
+            1.0
+            if quiet_windows >= 3
+            else max(1.0, round(1.0 + (backoff - 1.0) * (0.5**quiet_windows), 2))
+        )
+        if decayed < backoff:
+            self._store.upsert_egress_state(
+                egress_key, backoff_multiplier=decayed, consecutive_successes=0
+            )
+        return decayed
+
     def get_sticky_project(self, profile: str) -> str | None:
         """Return the active non-expired, non-saturated sticky Flow project ID for ``profile``."""
         if not self._settings.sticky_project or self._settings.sticky_project_ttl_s <= 0:
@@ -474,13 +495,6 @@ class AccountPoolScheduler:
             sticky_project_uses=0,
         )
 
-    def clear_sticky_project(self, profile: str | None = None) -> int:
-        """Clear cached sticky Flow project for one profile or all profiles."""
-        if profile is None or profile == "*":
-            return self._store.clear_all_sticky_projects()
-        self._store.upsert_account_state(profile, clear_sticky_project=True)
-        return 1
-
     async def wait_stagger(self) -> float:
         """Stagger browser launches across profiles to avoid Windows focus theft."""
         gap = self._settings.stagger_seconds
@@ -509,6 +523,10 @@ class AccountPoolScheduler:
         if delay > 0:
             await self._sleep(delay)
         return delay
+
+
+class AccountPoolScheduler(_LaneScheduler):
+    """Coordinates profile health, account selection, and job outcome bookkeeping."""
 
     def _eligible_profiles(self) -> list[profile_store.ProfileMeta]:
         allow = self._settings.allowlist()
@@ -577,7 +595,7 @@ class AccountPoolScheduler:
                     disabled=disabled,
                     proxy=proxy,
                     egress_group=egress,
-                    egress_busy=self.is_egress_busy(egress),
+                    egress_busy=self._is_egress_busy(egress),
                     egress_cooldown_until=(
                         float(eg_cd_until) if isinstance(eg_cd_until, (int, float)) else None
                     ),
@@ -682,12 +700,9 @@ class AccountPoolScheduler:
                 )
                 eg_st = egress_states.get(acc.egress_group, {})
                 raw_mult = eg_st.get("backoff_multiplier")
-                backoff = (
-                    round(float(raw_mult), 2) if isinstance(raw_mult, (int, float)) else 1.0
-                )
-                sticky_prof = (
-                    self._egress_last_profile.get(acc.egress_group)
-                    or eg_st.get("last_profile")
+                backoff = round(float(raw_mult), 2) if isinstance(raw_mult, (int, float)) else 1.0
+                sticky_prof = self._egress_last_profile.get(acc.egress_group) or eg_st.get(
+                    "last_profile"
                 )
                 active_map = self._egress_active_profiles.get(acc.egress_group, {})
                 prof_list: list[str] = []
@@ -729,9 +744,9 @@ class AccountPoolScheduler:
             **(
                 {
                     "scheduling_hint": (
-                        "All profiles share one IP: omit `profile` on submit so the pool "
-                        "stays on one sticky primary account and fails over automatically "
-                        "(avoid manual round-robin switching across accounts on the same IP)."
+                        "All profiles share one IP. Omit `profile` to let the pool prefer "
+                        "the last-used eligible account, use other free lanes, and observe "
+                        "the shared pacing and cooldown."
                     )
                 }
                 if shared_single_ip
@@ -739,6 +754,13 @@ class AccountPoolScheduler:
             ),
             "profiles": [a.to_dict(now=now) for a in accounts],
         }
+
+    def clear_sticky_project(self, profile: str | None = None) -> int:
+        """Clear cached sticky Flow project for one profile or all profiles."""
+        if profile is None or profile == "*":
+            return self._store.clear_all_sticky_projects()
+        self._store.upsert_account_state(profile, clear_sticky_project=True)
+        return 1
 
     def clear_cooldown(self, profile: str | None = None) -> int:
         """Clear cooldown state for one profile (and its egress group) or every stored profile."""
@@ -853,11 +875,11 @@ class AccountPoolScheduler:
         if preferred_hit is not None or pin_preferred:
             return preferred_hit
 
-        if kind == "video":
-            min_need = max(self._settings.min_video_credits, required_credits or 0)
-            candidates = [a for a in candidates if a.credits is None or a.credits >= min_need]
-            if not candidates:
-                return None
+        candidates = [
+            a for a in candidates if self._has_required_credits(a, kind, required_credits)
+        ]
+        if not candidates:
+            return None
 
         egress_states = (
             self._store.list_egress_states() if self._settings.sticky_profile_per_egress else {}
@@ -893,6 +915,43 @@ class AccountPoolScheduler:
         )
         return candidates[0].profile
 
+    def _has_required_credits(
+        self, account: AccountHealth, kind: JobKind, required_credits: int | None
+    ) -> bool:
+        return (
+            kind != "video"
+            or account.credits is None
+            or account.credits >= max(self._settings.min_video_credits, required_credits or 0)
+        )
+
+    def lane_cooldown_wait(
+        self,
+        kind: JobKind,
+        *,
+        preferred: str | None,
+        exclude: frozenset[str],
+        required_credits: int | None,
+        pin_preferred: bool,
+    ) -> float | None:
+        """Seconds until the first otherwise eligible account and egress can run."""
+        now = self._clock()
+        ready_at: list[float] = []
+        for account in self.snapshot_health():
+            egress_until = account.egress_cooldown_until or 0.0
+            account_until = account.cooldown_until or 0.0
+            if (
+                account.disabled
+                or not account.cookies_present
+                or account.profile in exclude
+                or (account.cooldown_reason == "auth_required" and account_until > now)
+            ):
+                continue
+            if account.profile == preferred or (
+                not pin_preferred and self._has_required_credits(account, kind, required_credits)
+            ):
+                ready_at.append(max(egress_until, account_until))
+        return max(0.0, min(ready_at) - now) if ready_at else None
+
     def record_attempt(
         self,
         profile: str,
@@ -907,66 +966,9 @@ class AccountPoolScheduler:
         raw_mult = eg_st.get("backoff_multiplier")
         cur_mult = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
         cur_streak = int(eg_st.get("consecutive_successes") or 0)
-        cur_vids = int(eg_st.get("videos_since_breather") or 0)
 
         if outcome.status == "succeeded":
-            new_streak = cur_streak + 1
-            new_mult = cur_mult
-            if cur_mult > 1.0 and new_streak >= 5:
-                new_mult = max(1.0, round(cur_mult * 0.8, 2))
-                new_streak = 0
-            new_vids = cur_vids + (1 if kind in ("video", "extend") else 0)
-
-            # Local credit deduction for paid video/extend completions so we don't
-            # hammer Flow with extra balance checks on every clip.
-            acc_st = self._store.get_account_state(profile)
-            updated_credits: int | None = None
-            updated_checked_at: float | None = None
-            if kind in ("video", "extend") and not outcome.skipped_existing:
-                cached_credits = acc_st.get("credits")
-                if isinstance(cached_credits, int):
-                    spent = (
-                        outcome.quoted_credits
-                        if outcome.quoted_credits is not None
-                        else self._settings.min_video_credits
-                    )
-                    updated_credits = max(0, cached_credits - max(0, spent))
-                    updated_checked_at = now
-
-            sticky_pid = (
-                outcome.project_id
-                if (self._settings.sticky_project and outcome.project_id)
-                else None
-            )
-            sticky_uses: int | None = None
-            if sticky_pid:
-                prev_pid = acc_st.get("sticky_project_id")
-                prev_uses = int(acc_st.get("sticky_project_uses") or 0)
-                if outcome.skipped_existing:
-                    sticky_uses = prev_uses if prev_pid == sticky_pid else 0
-                else:
-                    sticky_uses = (prev_uses + 1) if prev_pid == sticky_pid else 1
-            self._store.upsert_account_state(
-                profile,
-                credits=updated_credits,
-                credits_checked_at=updated_checked_at,
-                last_used_at=now,
-                last_error="",
-                clear_cooldown=True,
-                sticky_project_id=sticky_pid,
-                sticky_project_updated_at=now if sticky_pid else None,
-                sticky_project_uses=sticky_uses,
-            )
-            self._store.upsert_egress_state(
-                egress,
-                last_used_at=now,
-                last_profile=profile,
-                backoff_multiplier=new_mult,
-                consecutive_successes=new_streak,
-                videos_since_breather=new_vids,
-                clear_cooldown=True,
-            )
-            self._egress_last_profile[egress] = profile
+            self._record_success(profile, outcome, kind, now, egress, eg_st, cur_mult, cur_streak)
             return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
         decision = classify_failover(outcome, self._settings)
@@ -1028,3 +1030,71 @@ class AccountPoolScheduler:
             backoff_multiplier=new_mult,
         )
         return decision
+
+    def _record_success(
+        self,
+        profile: str,
+        outcome: ExecutionOutcome,
+        kind: JobKind,
+        now: float,
+        egress: str,
+        eg_st: dict[str, Any],
+        cur_mult: float,
+        cur_streak: int,
+    ) -> None:
+        cur_vids = int(eg_st.get("videos_since_breather") or 0)
+        new_streak = cur_streak + 1
+        new_mult = cur_mult
+        if cur_mult > 1.0 and new_streak >= 5:
+            new_mult = max(1.0, round(cur_mult * 0.8, 2))
+            new_streak = 0
+        new_vids = cur_vids + (1 if kind in ("video", "extend") else 0)
+
+        # Local credit deduction for paid video/extend completions so we don't
+        # hammer Flow with extra balance checks on every clip.
+        acc_st = self._store.get_account_state(profile)
+        updated_credits: int | None = None
+        updated_checked_at: float | None = None
+        if kind in ("video", "extend") and not outcome.skipped_existing:
+            cached_credits = acc_st.get("credits")
+            if isinstance(cached_credits, int):
+                spent = (
+                    outcome.quoted_credits
+                    if outcome.quoted_credits is not None
+                    else self._settings.min_video_credits
+                )
+                updated_credits = max(0, cached_credits - max(0, spent))
+                updated_checked_at = now
+
+        sticky_pid = (
+            outcome.project_id if (self._settings.sticky_project and outcome.project_id) else None
+        )
+        sticky_uses: int | None = None
+        if sticky_pid:
+            prev_pid = acc_st.get("sticky_project_id")
+            prev_uses = int(acc_st.get("sticky_project_uses") or 0)
+            if outcome.skipped_existing:
+                sticky_uses = prev_uses if prev_pid == sticky_pid else 0
+            else:
+                sticky_uses = (prev_uses + 1) if prev_pid == sticky_pid else 1
+        self._store.upsert_account_state(
+            profile,
+            credits=updated_credits,
+            credits_checked_at=updated_checked_at,
+            last_used_at=now,
+            last_error="",
+            clear_cooldown=(acc_st.get("cooldown_until") or 0) <= now,
+            sticky_project_id=sticky_pid,
+            sticky_project_updated_at=now if sticky_pid else None,
+            sticky_project_uses=sticky_uses,
+        )
+        self._store.upsert_egress_state(
+            egress,
+            last_used_at=now,
+            last_profile=profile,
+            backoff_multiplier=new_mult,
+            consecutive_successes=new_streak,
+            videos_since_breather=new_vids,
+            clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
+        )
+        self._egress_last_profile[egress] = profile

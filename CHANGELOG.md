@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-11-30
+
+### Changed
+
+- Allow pooled jobs on the same egress to overlap by default. The shared submission interval and cooldown still apply.
+- Skip the browser launch delay when the pool can reuse a warm browser.
+
+### Fixed
+
+- Register newly signed-in accounts in the local catalog before their first pooled generation job is queued.
+- Keep pooled jobs queued during temporary account or egress cooldowns and preserve active cooldowns when an earlier render completes.
+- Recheck cooldowns before starting a job that has been waiting for its submission slot.
+- Reconnect dependencies between jobs retried together in a batch.
+- Allow bounded failover for unanswered reference uploads and browser timeouts confirmed to precede submission. Keep indeterminate video submissions out of automatic retries.
+
 ## [1.4.1] - 2026-11-28
 
 ### Fixed

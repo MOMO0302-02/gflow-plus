@@ -44,9 +44,7 @@ def _make_manager(tmp_path: Path, executor: Any) -> PoolJobManager:
         egress_jitter_ratio=0.0,
         egress_breather_every=0,
         profile_proxies=(
-            "acc_a=http://127.0.0.1:7891,"
-            "acc_b=http://127.0.0.1:7892,"
-            "acc_c=http://127.0.0.1:7893"
+            "acc_a=http://127.0.0.1:7891,acc_b=http://127.0.0.1:7892,acc_c=http://127.0.0.1:7893"
         ),
         rate_limit_cooldown_s=60.0,
         transient_cooldown_s=15.0,

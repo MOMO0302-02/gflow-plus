@@ -91,6 +91,8 @@ gflow plus health                                      # 检查所有账号（�
 
 **推荐用法：** 用 `gflow_plus_submit_*` 提交任务，拿到 `job_id` 后用 `gflow_plus_wait_jobs` 等结果。花积分之前先确认模型、数量和预计积分，视频任务建议设置 `max_credits`。
 
+账号或共享出口临时冷却时，只要有符合条件的候选账号，任务会保持 `queued`，等冷却结束后继续。可通过 `gflow_plus_pool_status` 查看剩余冷却时间。整批重试时，同次重试的上下游任务会重新关联，已经成功的依赖仍会复用。
+
 ## 命令行
 
 | 命令 | 作用 |

@@ -50,6 +50,8 @@ _OUT_FILE_ONLY = {
     "image generate",
     "video generate",
     "image gen",
+    "plus extend",
+    "plus upscale",
     "video gen",
     "video assemble",
     "video transcribe",

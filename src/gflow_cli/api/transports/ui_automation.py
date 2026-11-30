@@ -131,6 +131,13 @@ except ImportError:  # pragma: no cover — Playwright is an install dependency
 log = structlog.get_logger(__name__)
 
 
+async def _initial_flow_navigation(page: Page) -> None:
+    try:
+        await page.goto(FLOW_URL, wait_until="networkidle", timeout=45_000)
+    except Exception as e:
+        log.warning("ui_automation.flow_initial_goto_failed", error=str(e))
+
+
 class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
     """D.2.4 — Playwright UI mimicry strategy.
 
@@ -260,10 +267,7 @@ class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
             self._ctx = ctx
             page = cast("Page", ctx.pages[0] if ctx.pages else await ctx.new_page())
             self._page = page
-            try:
-                await page.goto(FLOW_URL, wait_until="networkidle", timeout=45_000)
-            except Exception as e:
-                log.warning("ui_automation.flow_initial_goto_failed", error=str(e))
+            await _initial_flow_navigation(page)
             self._owns_playwright = True
             self._setup_done = True
             log.info(

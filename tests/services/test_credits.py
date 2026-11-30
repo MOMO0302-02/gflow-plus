@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from gflow_cli.api.dto import CreditsInfo
+from gflow_cli.config import Settings
 from gflow_cli.errors import AisandboxAuthError, AuthExpiredError, SecurityError
 from gflow_cli.profile_store import ProfileMeta
 
@@ -13,7 +14,9 @@ from gflow_cli.profile_store import ProfileMeta
 class _FakeClient:
     responses: dict[str, CreditsInfo | Exception] = {}
 
-    def __init__(self, profile_dir: Path, *, headless: bool = False) -> None:
+    def __init__(
+        self, profile_dir: Path, *, headless: bool = False, settings: Settings | None = None
+    ) -> None:
         self.profile_dir = profile_dir
         self.headless = headless
 
@@ -179,7 +182,9 @@ def _install_expiring_fast_path(
             return CreditsInfo(credits=7, sku="G1_FREEMIUM")
         raise AuthExpiredError(detail="signed out", remediation_hint="the accurate one")
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         assert source == "credits_refresh"
         renewals.append(profile_dir.name)
         return _verdict(renewed)
@@ -248,7 +253,9 @@ async def test_refresh_does_not_renew_a_non_auth_failure(
     async def fast(profile_dir: Path) -> CreditsInfo:
         raise SecurityError(detail="refused")
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         renewals.append(profile_dir.name)
         return _verdict("authenticated")
 
@@ -294,7 +301,9 @@ async def test_refresh_list_records_a_profile_in_use_and_carries_on(
     _install_expiring_fast_path(monkeypatch, [_meta("one"), _meta("two")])
     calls: list[str] = []
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         calls.append(profile_dir.name)
         if profile_dir.name == "one":
             raise ProfileLockedError(detail="held")
@@ -322,7 +331,9 @@ async def test_a_renewal_that_cannot_launch_keeps_the_fast_paths_diagnosis(
 
     _install_expiring_fast_path(monkeypatch, [_meta("one")])
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         raise PlaywrightError("ProcessSingleton: profile in use")
 
     monkeypatch.setattr(credits, "renew_profile", renew)
@@ -349,7 +360,9 @@ async def test_an_about_account_is_not_re_asked(
         asked.append(profile_dir.name)
         return await real_fast(profile_dir)
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         renewals.append(profile_dir.name)
         return _verdict("authenticated", landing=landing, labs_stale=labs_stale)
 
@@ -371,7 +384,9 @@ async def test_an_unverified_labs_state_is_still_re_asked(
 
     renewals = _install_expiring_fast_path(monkeypatch, [_meta("one")])
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         renewals.append(profile_dir.name)
         return _verdict("authenticated", labs_stale=None)
 
@@ -400,7 +415,9 @@ async def test_a_flow_verified_renewal_lifts_the_wire_signed_out_mark(
     _install_expiring_fast_path(monkeypatch, [_meta("one")])
     recovered: list[str] = []
 
-    async def renew(profile_dir: Path, *, source: str = "renew") -> object:
+    async def renew(
+        profile_dir: Path, *, source: str = "renew", proxy: str | None = None
+    ) -> object:
         return _verdict(verdict, labs_stale=labs_stale)
 
     monkeypatch.setattr(credits, "renew_profile", renew)

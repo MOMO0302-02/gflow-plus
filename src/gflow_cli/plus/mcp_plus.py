@@ -78,9 +78,8 @@ _Profile = Annotated[
     str | None,
     Field(
         description=(
-            "Run on this saved profile only; omit by default so the pool stays on one "
-            "sticky primary account per IP and fails over automatically (manual round-robin "
-            "switching across accounts on a shared IP increases WAF risk)."
+            "Prefer this saved profile. Media edits are pinned to the owning profile. "
+            "Omit to let the pool select an eligible lane and apply shared egress pacing."
         )
     ),
 ]
@@ -328,7 +327,7 @@ async def gflow_plus_submit_video(
     name="gflow_plus_submit_batch",
     description=(
         "Submit a list or dependency DAG of image/video/upscale/extend items to run across all "
-        "healthy accounts (1 lane per account, warm browser reuse, Windows taskbar hidden, "
+        "available account lanes (shared egress pacing, warm browser reuse, "
         "skips already-built output files). Items can chain from earlier items via "
         "'job:<label>' in start_image, end_image, ref_paths, reference_images, or media_id "
         "(e.g. generate keyframe -> auto upscale 2k or auto i2v video) and explicit depends_on. "

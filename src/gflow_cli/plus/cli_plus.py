@@ -16,6 +16,7 @@ from gflow_cli._cli_helpers import spends_credits
 from gflow_cli.plus.mcp_plus_ops import query_cross_account_media
 from gflow_cli.plus.pool.manager import get_pool_manager
 from gflow_cli.plus.pool.models import JobKind, JobStatus
+from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
 from gflow_cli.plus.win_stealth import hide_offscreen_chrome_windows
 
 console = Console()
@@ -78,6 +79,24 @@ def plus_health(refresh: bool, renew: bool, as_json: bool) -> None:
         f"Recommended image: [cyan]{report['recommended_image_profile']}[/cyan] | "
         f"Recommended video: [cyan]{report['recommended_video_profile']}[/cyan]"
     )
+
+
+async def _set_pool_profile_proxy(
+    scheduler: AccountPoolScheduler, profile: str, proxy: str | None
+) -> dict[str, Any]:
+    if not proxy or not proxy.strip():
+        raise click.BadParameter("action='set_proxy' requires --proxy <scheme://host:port>")
+    try:
+        normalized = await scheduler.set_proxy(profile, proxy)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--proxy'") from exc
+    return {
+        "status": "ok",
+        "action": "set_proxy",
+        "profile": profile,
+        "proxy": normalized,
+        "egress_group": normalized,
+    }
 
 
 @plus.group("pool")
@@ -310,33 +329,18 @@ def pool_profile_control(
         if not profile or profile == "*":
             raise click.BadParameter(f"action={action!r} requires --profile <name>")
         if action == "set_proxy":
-            if not proxy or not proxy.strip():
-                raise click.BadParameter("action='set_proxy' requires --proxy <scheme://host:port>")
-            try:
-                normalized = await scheduler.set_proxy(profile, proxy)
-            except ValueError as exc:
-                raise click.BadParameter(str(exc), param_hint="'--proxy'") from exc
-            return {
-                "status": "ok",
-                "action": action,
-                "profile": profile,
-                "proxy": normalized,
-                "egress_group": normalized,
-            }
-        if action == "exclude":
-            scheduler.set_disabled(profile, disabled=True)
-            await scheduler.close_warm_browsers(profile)
-            return {"status": "ok", "action": action, "profile": profile, "disabled": True}
-        if action == "include":
-            scheduler.set_disabled(profile, disabled=False)
-            return {"status": "ok", "action": action, "profile": profile, "disabled": False}
+            return await _set_pool_profile_proxy(scheduler, profile, proxy)
+        if action in ("include", "exclude"):
+            disabled = action == "exclude"
+            scheduler.set_disabled(profile, disabled=disabled)
+            if disabled:
+                await scheduler.close_warm_browsers(profile)
+            return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
         return {"status": "ok", "action": action, "account": await scheduler.renew_profile(profile)}
 
     result = asyncio.run(_run())
-    if as_json:
-        click.echo(json_output.dumps(result))
-        return
-    console.print(json_output.dumps(result))
+    output = json_output.dumps(result)
+    (click.echo if as_json else console.print)(output)
 
 
 @spends_credits(False)

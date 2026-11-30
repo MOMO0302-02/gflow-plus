@@ -129,6 +129,30 @@ def _get_window_process_image(user32: object, kernel32: object, hwnd: int) -> st
         kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
 
 
+def _read_chrome_window(user32: Any, kernel32: Any, hwnd: int) -> tuple[int, int, int, int] | None:
+    if not user32.IsWindowVisible(hwnd):
+        return None
+    # Minimized Windows apps report GetWindowRect == (-32000, -32000) while
+    # remaining WS_VISIBLE; never hide minimized user windows.
+    if user32.IsIconic(hwnd):
+        return None
+    class_buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, class_buf, 64)
+    if class_buf.value != "Chrome_WidgetWin_1":
+        return None
+
+    image_path = _get_window_process_image(user32, kernel32, hwnd)
+    if not image_path or not is_allowed_process_image(image_path):
+        return None
+
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    owner = int(user32.GetWindow(hwnd, _GW_OWNER) or 0)
+    left, top = int(rect.left), int(rect.top)
+    return int(hwnd), owner, left, top
+
+
 def _win32_hide_offscreen_chrome() -> int:
     # Windows-only ctypes members are unknown to a type checker on Linux and macOS.
     windll: Any = getattr(ctypes, "windll")  # noqa: B009
@@ -153,29 +177,11 @@ def _win32_hide_offscreen_chrome() -> int:
     enum_proc_type = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        # Minimized Windows apps report GetWindowRect == (-32000, -32000) while
-        # remaining WS_VISIBLE; never hide minimized user windows.
-        if user32.IsIconic(hwnd):
-            return True
-        class_buf = ctypes.create_unicode_buffer(64)
-        user32.GetClassNameW(hwnd, class_buf, 64)
-        if class_buf.value != "Chrome_WidgetWin_1":
-            return True
-
-        image_path = _get_window_process_image(user32, kernel32, hwnd)
-        if not image_path or not is_allowed_process_image(image_path):
-            return True
-
-        rect = wintypes.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return True
-        owner = int(user32.GetWindow(hwnd, _GW_OWNER) or 0)
-        left, top = int(rect.left), int(rect.top)
-        chrome_windows.append((int(hwnd), owner, left, top))
-        if is_offscreen_rect(left, top):
-            offscreen_owners.add(int(hwnd))
+        window = _read_chrome_window(user32, kernel32, hwnd)
+        if window is not None:
+            chrome_windows.append(window)
+            if is_offscreen_rect(window[2], window[3]):
+                offscreen_owners.add(hwnd)
         return True
 
     try:

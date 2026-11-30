@@ -108,11 +108,11 @@ class PlusSettings(BaseSettings):
         ),
     )
     max_concurrent_per_egress: int = Field(
-        default=1,
+        default=0,
         ge=0,
         description=(
-            "Maximum concurrent jobs sharing the same egress IP/proxy group "
-            "(1 prevents same-IP WAF cascading across accounts; 0 disables the cap)."
+            "Optional local concurrency cap for jobs sharing an egress IP/proxy group "
+            "(0 leaves it uncapped)."
         ),
     )
     egress_min_interval_s: float = Field(
@@ -168,9 +168,7 @@ class PlusSettings(BaseSettings):
     sticky_profile_per_egress: bool = Field(
         default=True,
         description=(
-            "Keep using the same primary healthy account on an egress IP/proxy instead of "
-            "round-robin switching across accounts on the same IP, cutting multi-account "
-            "farm signals while preserving automatic failover when the primary hits limits."
+            "Prefer the last-used healthy account on an egress group when it has a free slot."
         ),
     )
     sticky_project: bool = Field(

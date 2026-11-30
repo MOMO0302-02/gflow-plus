@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from gflow_cli.errors import AuthExpiredError, ProfileLockedError
+from gflow_cli.errors import AuthExpiredError, MediaUploadRejectedError, ProfileLockedError
 from gflow_cli.plus.config import PlusSettings
 from gflow_cli.plus.pool.models import ExecutionOutcome
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler, classify_failover
@@ -129,6 +129,29 @@ async def test_stagger_spaces_concurrent_launches(tmp_path: Path) -> None:
     assert waits.count(0.0) == 1
     assert len(sleeps) == 2
     assert all(pytest.approx(2.5) == s for s in sleeps)
+
+
+@pytest.mark.parametrize(
+    ("detail", "may_retry"),
+    [
+        ("no maseQ reply: the request left the page and Flow did not answer in time", True),
+        ("no maseQ reply: no upload request ever left the page", False),
+        ("maseQ answered 200 without a media id", False),
+    ],
+)
+def test_only_sent_upload_timeout_is_eligible_for_failover(detail: str, may_retry: bool) -> None:
+    settings = PlusSettings()
+    outcome = ExecutionOutcome(
+        status="failed",
+        profile="acc_a",
+        error_type=MediaUploadRejectedError.problem_type,
+        error_detail=detail,
+        charged="no",
+    )
+    decision = classify_failover(outcome, settings)
+
+    assert decision.retry_other_profile is may_retry
+    assert decision.cooldown_s == (settings.transient_cooldown_s if may_retry else 0)
 
 
 def test_failover_classifier_never_retries_charged_failures() -> None:

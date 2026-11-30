@@ -47,6 +47,7 @@ _TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
 )
 _MAX_SAFE_WAIT_S = 35.0
 _LANE_POLL_S = 0.5
+_COOLDOWN_POLL_MAX_S = 5.0
 _JOB_POLL_S = 0.5
 
 
@@ -158,6 +159,11 @@ class PoolJobManager:
         self._tasks[job_id] = task
         task.add_done_callback(lambda t, jid=job_id: self._finished(jid, t))
 
+    def _start_queued(self, jobs: Sequence[PoolJob]) -> None:
+        for job in jobs:
+            if job.status == "queued":
+                self._start(job.job_id)
+
     def _finished(self, job_id: str, task: asyncio.Task[None]) -> None:
         """Close out a job whose runner crashed, so no poller waits on it forever."""
         self._tasks.pop(job_id, None)
@@ -250,9 +256,7 @@ class PoolJobManager:
                 start_background=False,
             )
             jobs.append(job)
-        for job in jobs:
-            if job.status == "queued":
-                self._start(job.job_id)
+        self._start_queued(jobs)
         return {
             "batch_id": resolved_batch,
             "total": len(jobs),
@@ -436,7 +440,7 @@ class PoolJobManager:
         else:
             return {"status": "error", "error": "Provide job_id or batch_id to retry."}
 
-        retried: list[dict[str, Any]] = []
+        retryable: list[PoolJob] = []
         skipped: list[dict[str, Any]] = []
         for orig in targets:
             if orig.status not in ("failed", "cancelled", "indeterminate"):
@@ -455,17 +459,31 @@ class PoolJobManager:
                     }
                 )
                 continue
+            retryable.append(orig)
+
+        replacements = {orig.job_id: f"job-{uuid.uuid4().hex[:10]}" for orig in retryable}
+
+        def remap(job_id: str) -> str:
+            return replacements.get(job_id, job_id)
+
+        retried: list[dict[str, Any]] = []
+        new_jobs: list[PoolJob] = []
+        for orig in retryable:
             new_job = await self.submit_job(
+                job_id=replacements[orig.job_id],
                 kind=orig.kind,
                 task_type=orig.task_type,
-                payload=dict(orig.payload),
+                payload=rewrite_payload_refs(orig.payload, remap),
                 batch_id=orig.batch_id,
                 label=orig.label,
                 preferred_profile=preferred_profile or orig.preferred_profile,
-                depends_on=orig.depends_on,
+                depends_on=[remap(dep_id) for dep_id in orig.depends_on],
                 skip_if_exists=True,
+                start_background=False,
             )
+            new_jobs.append(new_job)
             retried.append({"original_job_id": orig.job_id, "new_job": new_job.to_brief_dict()})
+        self._start_queued(new_jobs)
         return {
             "status": "ok",
             "retried_count": len(retried),
@@ -541,7 +559,12 @@ class PoolJobManager:
         if job.depends_on and not await self._resolve_dependencies_for_run(job):
             return
 
-        tried: set[str] = set()
+        # Deferred jobs carry attempts across process restarts.
+        tried = {
+            str(attempt["profile"])
+            for attempt in job.attempts
+            if attempt["status"] == "failed" and attempt["charged"] == "no"
+        }
         pinned = job.kind in ("upscale", "extend")
         max_attempts = 1 if pinned else self._settings.max_failover_attempts
         required_credits = _required_credits(job)
@@ -549,8 +572,9 @@ class PoolJobManager:
             # Video picks by balance; a balance older than the cache TTL is read again.
             await self._scheduler.refresh_credits()
 
-        for _ in range(max_attempts):
+        while len(tried) < max_attempts:
             acquired = await self._acquire_profile(
+                job_id,
                 job.kind,
                 preferred=job.preferred_profile if not tried else None,
                 exclude=frozenset(tried),
@@ -573,41 +597,21 @@ class PoolJobManager:
                 return
 
             profile, egress = acquired
-            if self._is_cancelled(job_id):
-                self._scheduler.release_lane(profile, egress, kind=job.kind)
-                return
-
-            tried.add(profile)
             outcome = await self._execute_on_lane(job, profile, egress)
+            if outcome is None:
+                continue
+            tried.add(profile)
             decision = self._scheduler.record_attempt(profile, outcome, kind=job.kind)
-            if outcome.status == "succeeded":
-                if self._settings.sticky_project and job.batch_id and outcome.project_id:
-                    self._batch_projects[(job.batch_id, profile)] = outcome.project_id
-                job.status = "succeeded"
-                job.assigned_profile = profile
-                job.result = outcome.ledger_dict()
-                job.error = None
-                self._store.save_job(job)
+            self._update_batch_project(job, outcome)
+            if self._finish_attempt(
+                job, outcome, can_retry=decision.retry_other_profile and not pinned
+            ):
                 return
 
-            if job.batch_id:
-                err_text = (outcome.error_detail or outcome.error_type or "").lower()
-                if any(tok in err_text for tok in ("project not found", "no project found", "404")):
-                    self._batch_projects.pop((job.batch_id, profile), None)
-
-            if pinned or outcome.charged != "no" or not decision.retry_other_profile:
-                job.status = "indeterminate" if outcome.status == "indeterminate" else "failed"
-                job.assigned_profile = profile
-                job.may_have_spent = outcome.charged != "no"
-                job.error = {
-                    "type": outcome.error_type,
-                    "detail": outcome.error_detail,
-                    "charged": outcome.charged,
-                    "media_id": outcome.media_id,
-                    "exit_code": outcome.exit_code,
-                }
+            if len(tried) < max_attempts:
+                job.status = "queued"
+                job.assigned_profile = None
                 self._store.save_job(job)
-                return
 
         job.status = "failed"
         job.error = {
@@ -617,8 +621,44 @@ class PoolJobManager:
         }
         self._store.save_job(job)
 
+    def _finish_attempt(self, job: PoolJob, outcome: ExecutionOutcome, *, can_retry: bool) -> bool:
+        if outcome.status == "succeeded":
+            job.status = "succeeded"
+            job.assigned_profile = outcome.profile
+            job.result = outcome.ledger_dict()
+            job.error = None
+        elif can_retry and outcome.charged == "no":
+            return False
+        else:
+            job.status = "indeterminate" if outcome.status == "indeterminate" else "failed"
+            job.assigned_profile = outcome.profile
+            job.may_have_spent = outcome.charged != "no"
+            job.error = {
+                "type": outcome.error_type,
+                "detail": outcome.error_detail,
+                "charged": outcome.charged,
+                "media_id": outcome.media_id,
+                "exit_code": outcome.exit_code,
+            }
+        self._store.save_job(job)
+        return True
+
+    def _update_batch_project(self, job: PoolJob, outcome: ExecutionOutcome) -> None:
+        if not job.batch_id or not self._settings.sticky_project:
+            return
+        key = (job.batch_id, outcome.profile)
+        if outcome.status == "succeeded":
+            if outcome.project_id:
+                self._batch_projects[key] = outcome.project_id
+            return
+
+        err_text = (outcome.error_detail or outcome.error_type or "").lower()
+        if any(token in err_text for token in ("project not found", "no project found", "404")):
+            self._batch_projects.pop(key, None)
+
     async def _acquire_profile(
         self,
+        job_id: str,
         kind: JobKind,
         *,
         preferred: str | None,
@@ -626,8 +666,8 @@ class PoolJobManager:
         required_credits: int | None,
         pin_preferred: bool = False,
     ) -> tuple[str, str] | None:
-        """Pick and reserve an idle healthy profile + egress slot."""
-        while True:
+        """Pick an idle lane, waiting while an eligible lane is busy or cooling down."""
+        while not self._is_cancelled(job_id):
             picked = self._scheduler.pick_profile(
                 kind,
                 preferred=preferred,
@@ -639,17 +679,17 @@ class PoolJobManager:
             if picked is not None:
                 egress = self._scheduler.reserve_lane(picked, kind=kind)
                 return picked, egress
-            any_candidate = self._scheduler.pick_profile(
+            remaining = self._scheduler.lane_cooldown_wait(
                 kind,
                 preferred=preferred,
                 exclude=exclude,
                 required_credits=required_credits,
-                allow_busy=True,
                 pin_preferred=pin_preferred,
             )
-            if any_candidate is None:
+            if remaining is None:
                 return None
-            await asyncio.sleep(_LANE_POLL_S)
+            await asyncio.sleep(min(max(_LANE_POLL_S, remaining), _COOLDOWN_POLL_MAX_S))
+        return None
 
     def _prepare_execution_payload(self, job: PoolJob, profile: str) -> dict[str, Any]:
         """Adapt payload for ``profile``: strip cross-account refs on failover and
@@ -697,17 +737,25 @@ class PoolJobManager:
                 exec_payload["project_id"] = sticky_pid
         return exec_payload
 
+    async def _wait_to_start(self, job: PoolJob, profile: str, egress: str) -> bool:
+        if profile not in self._scheduler.browser_pool.warm_profiles():
+            await self._scheduler.wait_stagger()
+        await self._scheduler.wait_egress_pacing(egress, profile, kind=job.kind)
+        await self._scheduler.wait_lane_jitter(profile)
+        return not self._is_cancelled(job.job_id) and any(
+            account.profile == profile and account.healthy
+            for account in self._scheduler.snapshot_health()
+        )
+
     async def _execute_on_lane(
         self,
         job: PoolJob,
         profile: str,
         egress: str,
-    ) -> ExecutionOutcome:
+    ) -> ExecutionOutcome | None:
         lock = self._scheduler.lane_lock(profile)
         proxy = self._scheduler.resolve_profile_proxy(profile)
-        use_pipeline = (
-            job.kind == "video" and self._settings.max_inflight_videos_per_profile > 1
-        )
+        use_pipeline = job.kind == "video" and self._settings.max_inflight_videos_per_profile > 1
         lock_held = False
         submit_released = False
 
@@ -724,15 +772,16 @@ class PoolJobManager:
             await lock.acquire()
             lock_held = True
             started_at = utc_now_iso()
+            execution_started = False
             try:
+                if not await self._wait_to_start(job, profile, egress):
+                    return None
+                exec_payload = self._prepare_execution_payload(job, profile)
                 job.status = "running"
                 job.assigned_profile = profile
                 self._store.save_job(job)
-                await self._scheduler.wait_stagger()
-                await self._scheduler.wait_egress_pacing(egress, profile, kind=job.kind)
-                await self._scheduler.wait_lane_jitter(profile)
-                exec_payload = self._prepare_execution_payload(job, profile)
                 started_at = utc_now_iso()
+                execution_started = True
                 submit_hook = _release_submit_gate if use_pipeline else None
                 if self._executor is execute_via_worker:
                     outcome = await execute_via_worker(
@@ -762,7 +811,8 @@ class PoolJobManager:
                 )
             finally:
                 _release_submit_gate()
-                self._scheduler.note_egress_finished(egress, profile)
+                if execution_started:
+                    self._scheduler.note_egress_finished(egress, profile)
 
             attempt = AttemptRecord(
                 profile=profile,

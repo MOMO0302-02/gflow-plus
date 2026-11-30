@@ -486,6 +486,35 @@ async def _submit_video_with_evidence(
         raise
 
 
+async def _attach_video_frames(
+    composer: MigratedComposer, page: Page, pid: str, request: GenerateVideoRequest
+) -> tuple[str | None, str | None]:
+    media_id: str | None = None
+    end_media_id: str | None = None
+    frame = request.start_image
+    if request.start_image_ref_id and request.start_image_ref_display_name:
+        media_id = await composer.attach_existing_or_upload_start_frame(
+            page,
+            pid,
+            media_id=request.start_image_ref_id,
+            display_name=request.start_image_ref_display_name,
+            fallback_path=request.start_image_ref_local_path or frame,
+        )
+    elif frame is not None:
+        media_id = await composer.attach_start_frame(page, pid, frame)
+    if request.end_image_ref_id and request.end_image_ref_display_name:
+        end_media_id = await composer.attach_existing_or_upload_end_frame(
+            page,
+            pid,
+            media_id=request.end_image_ref_id,
+            display_name=request.end_image_ref_display_name,
+            fallback_path=request.end_image_ref_local_path or request.end_image,
+        )
+    elif request.end_image is not None:
+        end_media_id = await composer.attach_end_frame(page, pid, request.end_image)
+    return media_id, end_media_id
+
+
 async def run_video(
     page: Page,
     request: GenerateVideoRequest,
@@ -531,28 +560,8 @@ async def run_video(
         end_media_id: str | None = None
         reference_ids: tuple[str, ...] = ()
         entity_ids: tuple[str, ...] = ()
-        frame = request.start_image
         if request.mode is Mode.I2V:
-            if request.start_image_ref_id and request.start_image_ref_display_name:
-                media_id = await composer.attach_existing_or_upload_start_frame(
-                    page,
-                    pid,
-                    media_id=request.start_image_ref_id,
-                    display_name=request.start_image_ref_display_name,
-                    fallback_path=request.start_image_ref_local_path or frame,
-                )
-            elif frame is not None:
-                media_id = await composer.attach_start_frame(page, pid, frame)
-            if request.end_image_ref_id and request.end_image_ref_display_name:
-                end_media_id = await composer.attach_existing_or_upload_end_frame(
-                    page,
-                    pid,
-                    media_id=request.end_image_ref_id,
-                    display_name=request.end_image_ref_display_name,
-                    fallback_path=request.end_image_ref_local_path or request.end_image,
-                )
-            elif request.end_image is not None:
-                end_media_id = await composer.attach_end_frame(page, pid, request.end_image)
+            media_id, end_media_id = await _attach_video_frames(composer, page, pid, request)
         if request.mode is Mode.R2V and request.reference_images:
             reference_ids = await composer.attach_references(page, pid, request.reference_images)
         if request.reference_entities:

@@ -793,11 +793,14 @@ class GenerationSurface(WorkspaceSurface):
         try:
             # Kwarg passed only when set — same #546 compat rule as
             # _drive_images_generation.
-            extra_kw: dict[str, Any] = {}
-            if name_resolver is not None:
-                extra_kw["name_resolver"] = name_resolver
-            if on_submit_done is not None:
-                extra_kw["on_submit_done"] = on_submit_done
+            extra_kw: dict[str, Any] = {
+                key: callback
+                for key, callback in (
+                    ("name_resolver", name_resolver),
+                    ("on_submit_done", on_submit_done),
+                )
+                if callback is not None
+            }
             return await self.transport.generate_video(
                 request=req,
                 project_id=project_id,

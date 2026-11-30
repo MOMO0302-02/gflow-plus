@@ -109,6 +109,69 @@ def _build_single_ip_pool(
 
 @pytest.mark.asyncio
 @pytest.mark.sharpit(allow_n_plus_one=True)
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_shared_egress_cooldown_keeps_batch_queued(tmp_path: Path, cancel: bool) -> None:
+    now = [1000.0]
+    calls: list[tuple[str, str, float]] = []
+
+    async def execute(profile: str, _task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        calls.append((profile, payload["prompt"], now[0]))
+        if len(calls) == 1:
+            return ExecutionOutcome(status="failed", profile=profile, error_type="waf-rejection")
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager, _ = _build_single_ip_pool(
+        tmp_path, execute, now_ref=now, settings_overrides={"egress_waf_cooldown_s": 0.2}
+    )
+    batch = await manager.submit_batch(
+        [
+            {"kind": "image", "label": "first", "prompt": "root"},
+            {"kind": "image", "prompt": "child", "depends_on": ["first"]},
+        ]
+    )
+    try:
+        waiting = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=0.05)
+        assert waiting["counts"]["queued"] == 2
+        assert len(calls) == 1
+
+        if cancel:
+            root_id = batch["jobs"][0]["job_id"]
+            assert manager.cancel_job(root_id)["changed"] is True
+            finished = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=3)
+            assert finished["counts"]["cancelled"] == 1
+            assert finished["counts"]["failed"] == 1
+            assert len(calls) == 1
+            return
+
+        now[0] += 1.0
+
+        finished = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=3)
+        assert finished["counts"]["succeeded"] == 2
+        assert [(prompt, at) for _, prompt, at in calls] == [
+            ("root", 1000.0),
+            ("root", 1001.0),
+            ("child", 1001.0),
+        ]
+        assert calls[0][0] != calls[1][0]
+    finally:
+        for job in batch["jobs"]:
+            manager.cancel_job(job["job_id"])
+
+
+def test_inflight_success_does_not_clear_active_egress_cooldown(tmp_path: Path) -> None:
+    _, scheduler = _build_single_ip_pool(tmp_path, None)
+    scheduler.record_attempt(
+        "acc_a", ExecutionOutcome(status="failed", profile="acc_a", error_type="waf-rejection")
+    )
+    scheduler.record_attempt("acc_a", ExecutionOutcome(status="succeeded", profile="acc_a"))
+
+    assert scheduler.store.get_egress_state("direct")["cooldown_until"] == 1180.0
+    assert scheduler.store.get_account_state("acc_a")["cooldown_until"] == 1600.0
+    assert scheduler.pick_profile("video") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.sharpit(allow_n_plus_one=True)
 async def test_sticky_profile_stays_on_primary_account_and_fails_over_on_cooldown(
     tmp_path: Path,
 ) -> None:
@@ -627,9 +690,7 @@ async def test_sticky_project_rotates_at_max_uses_and_quiet_time_decays_backoff(
     seen_projects: list[str | None] = []
     proj_counter = 0
 
-    async def fake_exec(
-        profile: str, _task_type: str, payload: dict[str, Any]
-    ) -> ExecutionOutcome:
+    async def fake_exec(profile: str, _task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
         nonlocal proj_counter
         pid = payload.get("project_id")
         seen_projects.append(pid)
@@ -737,9 +798,7 @@ def test_outcome_from_task_marks_free_image_and_explicit_waf_refusal_uncharged(
         },
         flow_media_id=None,
     )
-    unknown_outcome = _outcome_from_task(
-        unknown_vid, profile="acc_a", db_path=tmp_path / "none.db"
-    )
+    unknown_outcome = _outcome_from_task(unknown_vid, profile="acc_a", db_path=tmp_path / "none.db")
     assert unknown_outcome.charged == "maybe"
 
 

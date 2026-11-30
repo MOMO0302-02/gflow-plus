@@ -179,8 +179,7 @@ class WarmBrowserPool:
             if existing is not None:
                 self._cancel_reap(existing)
                 expired = (
-                    existing.active_leases == 0
-                    and (self._clock() - existing.last_used_at) > ttl
+                    existing.active_leases == 0 and (self._clock() - existing.last_used_at) > ttl
                 )
                 matches = (
                     existing.headless == headless

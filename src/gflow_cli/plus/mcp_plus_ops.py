@@ -18,6 +18,7 @@ from gflow_cli.errors import QueueSchemaError
 from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.server import server
 from gflow_cli.plus import mcp_plus as core
+from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
 
 _MediaKind = Annotated[
     Literal["image", "video"],
@@ -170,6 +171,27 @@ def _matches_query(rec: dict[str, Any], full_prompt: str | None, needle: str | N
         if part
     ).lower()
     return needle in haystack
+
+
+async def _set_pool_profile_proxy(
+    scheduler: AccountPoolScheduler, profile: str, proxy: str | None
+) -> dict[str, Any]:
+    if not proxy or not proxy.strip():
+        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
+            "Proxy Required",
+            "action='set_proxy' requires a proxy URL (scheme://host:port).",
+        )
+    try:
+        normalized = await scheduler.set_proxy(profile, proxy)
+    except ValueError as exc:
+        return common._bad_param("Invalid Proxy", str(exc))  # pyright: ignore[reportPrivateUsage]
+    return {
+        "status": "ok",
+        "action": "set_proxy",
+        "profile": profile,
+        "proxy": normalized,
+        "egress_group": normalized,
+    }
 
 
 @server.tool(
@@ -370,29 +392,13 @@ async def gflow_plus_profile_control(
             f"action={action!r} requires a specific profile name.",
         )
     if action == "set_proxy":
-        if not proxy or not proxy.strip():
-            return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-                "Proxy Required",
-                "action='set_proxy' requires a proxy URL (scheme://host:port).",
-            )
-        try:
-            normalized = await scheduler.set_proxy(profile, proxy)
-        except ValueError as exc:
-            return common._bad_param("Invalid Proxy", str(exc))  # pyright: ignore[reportPrivateUsage]
-        return {
-            "status": "ok",
-            "action": action,
-            "profile": profile,
-            "proxy": normalized,
-            "egress_group": normalized,
-        }
-    if action == "exclude":
-        scheduler.set_disabled(profile, disabled=True)
-        await scheduler.close_warm_browsers(profile)
-        return {"status": "ok", "action": action, "profile": profile, "disabled": True}
-    if action == "include":
-        scheduler.set_disabled(profile, disabled=False)
-        return {"status": "ok", "action": action, "profile": profile, "disabled": False}
+        return await _set_pool_profile_proxy(scheduler, profile, proxy)
+    if action in ("include", "exclude"):
+        disabled = action == "exclude"
+        scheduler.set_disabled(profile, disabled=disabled)
+        if disabled:
+            await scheduler.close_warm_browsers(profile)
+        return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
     info = await scheduler.renew_profile(profile)
     return {"status": "ok", "action": action, "profile": profile, "account": info}
 

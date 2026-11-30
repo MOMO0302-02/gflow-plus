@@ -258,23 +258,11 @@ def _upstream_in_project_asset(
     return media_id, display_name.strip(), project_id.strip(), local_path, sha, profile
 
 
-def materialize_payload(
-    job: PoolJob,
-    dep_jobs: dict[str, PoolJob],
-) -> tuple[dict[str, Any], str | None]:
-    """Substitute ``job:<job_id>`` placeholders using succeeded upstream jobs.
-
-    When an upstream image job produced a catalogued asset in the same project
-    (``media_id`` + ``display_name`` + ``project_id``), downstream ``i2v`` and
-    ``i2i`` jobs automatically bind it in-place (zero re-upload, with local file
-    fallback) and inherit the upstream profile + project_id.
-
-    Returns ``(resolved_payload, inferred_profile)``.
-    """
-    payload = dict(job.payload)
+def _materialize_frame_refs(
+    payload: dict[str, Any], job: PoolJob, dep_jobs: dict[str, PoolJob]
+) -> str | None:
     inferred_profile: str | None = None
     explicit_project = payload.get("project_id")
-
     for key in _PATH_REF_FIELDS:
         val = payload.get(key)
         if not is_job_ref(val):
@@ -299,17 +287,39 @@ def materialize_payload(
                 continue
         payload[key] = _first_output_path(upstream, key)
 
+    return inferred_profile
+
+
+def materialize_payload(
+    job: PoolJob,
+    dep_jobs: dict[str, PoolJob],
+) -> tuple[dict[str, Any], str | None]:
+    """Substitute ``job:<job_id>`` placeholders using succeeded upstream jobs.
+
+    When an upstream image job produced a catalogued asset in the same project
+    (``media_id`` + ``display_name`` + ``project_id``), downstream ``i2v`` and
+    ``i2i`` jobs automatically bind it in-place (zero re-upload, with local file
+    fallback) and inherit the upstream profile + project_id.
+
+    Returns ``(resolved_payload, inferred_profile)``.
+    """
+    payload = dict(job.payload)
+    inferred_profile = _materialize_frame_refs(payload, job, dep_jobs)
+    explicit_project = payload.get("project_id")
+
     for key in _LIST_REF_FIELDS:
         raw = payload.get(key)
         if not isinstance(raw, list):
             continue
         entries = cast("list[object]", raw)
-        if job.kind == "image" and key == "ref_paths" and entries and all(
-            is_job_ref(e) for e in entries
+        if (
+            job.kind == "image"
+            and key == "ref_paths"
+            and entries
+            and all(is_job_ref(e) for e in entries)
         ):
             assets = [
-                _upstream_in_project_asset(_lookup_dep(dep_jobs, str(e), key), key)
-                for e in entries
+                _upstream_in_project_asset(_lookup_dep(dep_jobs, str(e), key), key) for e in entries
             ]
             if all(a is not None for a in assets):
                 typed_assets = [a for a in assets if a is not None]

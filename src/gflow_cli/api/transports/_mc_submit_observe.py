@@ -68,7 +68,7 @@ from gflow_cli.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from playwright.async_api import Locator, Page
 
@@ -188,6 +188,13 @@ def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[Genera
         )
         for record in records
     ]
+
+
+async def _remove_submit_route(page: Page, guard: Callable[..., Awaitable[None]]) -> None:
+    try:
+        await page.unroute(BATCHEXECUTE_GLOB, guard)
+    except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
+        log.debug("migrated.submit_unroute_failed", error=type(exc).__name__)
 
 
 class SubmitObserveMixin(MentionMixin):
@@ -620,10 +627,7 @@ class SubmitObserveMixin(MentionMixin):
             # tab quietly observes `jwpduf`/`as29s` until completion.
             if on_submit_done is not None:
                 page.remove_listener("request", on_request)
-                try:
-                    await page.unroute(BATCHEXECUTE_GLOB, guard)
-                except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
-                    log.debug("migrated.submit_unroute_failed", error=type(exc).__name__)
+                await _remove_submit_route(page, guard)
                 on_submit_done()
             final = await self._await_terminal(
                 terminal, done_no_url, deadline=deadline, workflow_id=first.workflow_id
@@ -644,10 +648,7 @@ class SubmitObserveMixin(MentionMixin):
                 submitted.exception()
             page.remove_listener("response", on_response)
             page.remove_listener("request", on_request)
-            try:
-                await page.unroute(BATCHEXECUTE_GLOB, guard)
-            except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
-                log.debug("migrated.submit_unroute_failed", error=type(exc).__name__)
+            await _remove_submit_route(page, guard)
 
     async def _read_listing(self, page: Page, project_id: str, *, budget_s: float) -> Any | None:
         """The project's ``Zzl0ze`` payload; see :func:`read_project_listing`."""

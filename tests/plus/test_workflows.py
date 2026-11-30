@@ -158,6 +158,41 @@ async def test_upstream_failure_propagates_to_dependent_jobs(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.sharpit(allow_n_plus_one=True)
+async def test_retry_batch_reconnects_failed_dependencies(tmp_path: Path) -> None:
+    image = tmp_path / "keyframe.png"
+    calls: list[str] = []
+
+    async def execute(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        calls.append(task_type)
+        if len(calls) == 1:
+            return ExecutionOutcome(status="failed", profile=profile, error_type="fixture-failure")
+        if task_type == "t2i":
+            image.write_bytes(b"keyframe")
+            return ExecutionOutcome(status="succeeded", profile=profile, output_paths=(str(image),))
+        assert task_type == "i2v"
+        assert payload["start_image"] == str(image)
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, execute)
+    # A forward reference also checks that all replacement IDs exist before runners start.
+    batch = await manager.submit_batch(
+        [
+            {"kind": "video", "label": "clip", "prompt": "animate", "start_image": "job:still"},
+            {"kind": "image", "label": "still", "prompt": "keyframe"},
+        ]
+    )
+    failed = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=5)
+    assert failed["counts"]["failed"] == 2
+    retried = await manager.retry_jobs(batch_id=batch["batch_id"])
+    replacement_ids = [entry["new_job"]["job_id"] for entry in retried["retried"]]
+    finished = await manager.wait_jobs(job_ids=replacement_ids, timeout_s=5)
+
+    assert finished["counts"]["succeeded"] == 2
+    assert calls == ["t2i", "t2i", "i2v"]
+
+
+@pytest.mark.asyncio
 async def test_batch_rejects_unknown_ref_and_cycle(tmp_path: Path) -> None:
     async def noop_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
         del task_type, payload

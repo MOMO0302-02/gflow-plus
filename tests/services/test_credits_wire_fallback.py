@@ -17,7 +17,7 @@ import structlog
 from gflow_cli.api import flow_wire
 from gflow_cli.api.dto import CreditsInfo
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
-from gflow_cli.config import get_settings, reset_settings
+from gflow_cli.config import Settings, get_settings, reset_settings
 from gflow_cli.errors import (
     AuthExpiredError,
     NetworkError,
@@ -53,7 +53,9 @@ class _Page:
     built = 0
     result: CreditsInfo | Exception = CreditsInfo(credits=11)
 
-    def __init__(self, profile_dir: Path, *, headless: bool = False) -> None:
+    def __init__(
+        self, profile_dir: Path, *, headless: bool = False, settings: Settings | None = None
+    ) -> None:
         type(self).built += 1
 
     async def __aenter__(self) -> _Page:
@@ -189,7 +191,7 @@ async def test_refresh_after_a_signed_out_wire_renews_and_reads_again(
     monkeypatch.setattr(credits, "FlowApiClient", Page)
     renewed: list[Path] = []
 
-    async def renew(profile_dir: Path, *, source: str) -> Any:
+    async def renew(profile_dir: Path, *, source: str, proxy: str | None = None) -> Any:
         renewed.append(profile_dir)
         return type("R", (), {"renewed": True, "result": "renewed"})()
 
@@ -373,7 +375,7 @@ async def test_a_renewed_profile_has_its_signed_out_mark_lifted_before_the_retry
 
     monkeypatch.setattr(flow_wire, "read_credits", wire)
 
-    async def renew(profile_dir: Path, *, source: str) -> Any:
+    async def renew(profile_dir: Path, *, source: str, proxy: str | None = None) -> Any:
         return type("R", (), {"renewed": renewed, "result": outcome})()
 
     monkeypatch.setattr(credits, "renew_profile", renew)

@@ -122,22 +122,26 @@ class PlusStateStore:
                     "ALTER TABLE plus_account_state ADD COLUMN "
                     "sticky_project_uses INTEGER NOT NULL DEFAULT 0"
                 )
-            eg_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_egress_state)")}
-            if "backoff_multiplier" not in eg_cols:
-                con.execute(
-                    "ALTER TABLE plus_egress_state ADD COLUMN "
-                    "backoff_multiplier REAL NOT NULL DEFAULT 1.0"
-                )
-            if "consecutive_successes" not in eg_cols:
-                con.execute(
-                    "ALTER TABLE plus_egress_state ADD COLUMN "
-                    "consecutive_successes INTEGER NOT NULL DEFAULT 0"
-                )
-            if "videos_since_breather" not in eg_cols:
-                con.execute(
-                    "ALTER TABLE plus_egress_state ADD COLUMN "
-                    "videos_since_breather INTEGER NOT NULL DEFAULT 0"
-                )
+            self._upgrade_egress_columns(con)
+
+    @staticmethod
+    def _upgrade_egress_columns(con: sqlite3.Connection) -> None:
+        eg_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_egress_state)")}
+        if "backoff_multiplier" not in eg_cols:
+            con.execute(
+                "ALTER TABLE plus_egress_state ADD COLUMN "
+                "backoff_multiplier REAL NOT NULL DEFAULT 1.0"
+            )
+        if "consecutive_successes" not in eg_cols:
+            con.execute(
+                "ALTER TABLE plus_egress_state ADD COLUMN "
+                "consecutive_successes INTEGER NOT NULL DEFAULT 0"
+            )
+        if "videos_since_breather" not in eg_cols:
+            con.execute(
+                "ALTER TABLE plus_egress_state ADD COLUMN "
+                "videos_since_breather INTEGER NOT NULL DEFAULT 0"
+            )
 
     @property
     def db_path(self) -> Path:
@@ -269,9 +273,7 @@ class PlusStateStore:
     def clear_all_proxies(self) -> int:
         """Clear persisted per-profile proxy overrides across every stored profile."""
         with self._connect() as con:
-            cur = con.execute(
-                "UPDATE plus_account_state SET proxy = NULL WHERE proxy IS NOT NULL"
-            )
+            cur = con.execute("UPDATE plus_account_state SET proxy = NULL WHERE proxy IS NOT NULL")
             return cur.rowcount
 
     # --- Egress state -------------------------------------------------------
