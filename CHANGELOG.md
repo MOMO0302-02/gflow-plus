@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-02
+
+### Added
+
+- **Reference video (`reference_videos` / `--ref-video`) for Flow R2V video generation**:
+  - Supports uploading a local reference video (`.mp4`, `.mov`, `.m4v`, `.3gp`, `.avi`, up to 100 MiB, at most 1 video per job) via Flow's resumable upload endpoint (`/upload/v1/flow/upload/video/<project_id>`), auto-accepting the one-time upload rights dialog (`<flow-upload-consent-dialog>`), polling transcode readiness in the `@` mention picker, attaching the video chip, and submitting via Flow's `jIps6` RPC (`macaron_cookie_edit`).
+  - Mixable with `reference_images` and `reference_entities` in R2V mode across `gflow_plus_submit_video`, `gflow_generate_video`, `gflow_plus_submit_batch`, `gflow video r2v --ref-video`, and `gflow video generate --ref-video`.
+  - Reuses existing Flow video `media_id` UUIDs in-project without re-uploading (`Zzl0ze` project listing lookup + automatic owning profile/project routing, with local file fallback cross-project/cross-profile).
+  - Supports `job:<label>` DAG chaining in `gflow_plus_submit_batch` (`reference_videos: ["job:<label>"]`), inheriting upstream `media_id`, `project_id`, and `profile` when in the same account/project and falling back to the upstream local MP4 otherwise.
+  - Fails fast before browser launch when `duration` is combined with `reference_videos` (Flow locks output duration to the reference video) or when `reference_videos` is mixed with `start_image`/`end_image`.
+  - Verified end-to-end against live `flow.google.com` (`omni-1.2-flash`, `9:16`, 4.03s reference clip -> 4.03s generated MP4).
+
 ## [1.4.2] - 2026-11-30
 
 ### Changed
