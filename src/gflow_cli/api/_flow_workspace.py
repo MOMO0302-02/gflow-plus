@@ -116,6 +116,51 @@ async def validate_image_file(image_path: Path) -> None:
         raise ValueError(msg)
 
 
+MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB safety ceiling for reference video uploads
+
+
+def _is_supported_video_header(header: bytes) -> bool:
+    """Magic-byte check matching Flow's accepted video containers (.mp4/.m4v/.mov/.3gp/.avi)."""
+    if len(header) < 12:
+        return False
+    # ISO Base Media File Format: MP4, MOV, M4V, 3GP carry 'ftyp' at offset 4.
+    if header[4:8] == b"ftyp":
+        return True
+    # QuickTime legacy containers may start with moov/wide/free/mdat at offset 4.
+    if header[4:8] in (b"moov", b"wide", b"free", b"mdat"):
+        return True
+    # AVI carries RIFF....AVI
+    return header[:4] == b"RIFF" and header[8:12] == b"AVI "
+
+
+async def validate_video_file(video_path: Path) -> None:
+    """Reject a reference video file before uploading bytes to Flow.
+
+    Verifies existence, non-zero size <= :data:`MAX_VIDEO_BYTES`, and a real
+    supported video container header (MP4/MOV/M4V/3GP/AVI).
+    """
+    if not video_path.exists():
+        raise FileNotFoundError(video_path)
+    size = video_path.stat().st_size
+    if size == 0:
+        msg = f"Video file is empty: {video_path.name}"
+        raise ValueError(msg)
+    if size > MAX_VIDEO_BYTES:
+        msg = (
+            f"Video too large: {size / 1_048_576:.1f} MB exceeds "
+            f"{MAX_VIDEO_BYTES // 1_048_576} MB limit"
+        )
+        raise ValueError(msg)
+
+    def _read_header(p: Path) -> bytes:
+        with p.open("rb") as fh:
+            return fh.read(12)
+
+    if not _is_supported_video_header(await asyncio.to_thread(_read_header, video_path)):
+        msg = f"Not a supported video format: {video_path.name}"
+        raise ValueError(msg)
+
+
 def _unwrap_trpc(data: Any) -> JsonObject:
     """Unwrap the tRPC envelope ``result.data.json`` and return the inner dict.
 

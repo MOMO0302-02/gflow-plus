@@ -39,7 +39,7 @@ from gflow_cli.api.image import Aspect as ImageAspect
 from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.model_catalog import retires_on
 from gflow_cli.api.video import Aspect as VideoAspect
-from gflow_cli.api.video import GenerateVideoRequest, VideoModel
+from gflow_cli.api.video import GenerateVideoRequest, VideoModel, is_media_uuid
 from gflow_cli.api.video import Mode as VideoMode
 from gflow_cli.api.video import Tier as VideoTier
 from gflow_cli.config import UiMode
@@ -315,6 +315,18 @@ def build_video_request(payload: dict[str, Any]) -> GenerateVideoRequest:
     )
     end_image_ref_local_sha256 = payload.get("end_image_ref_local_sha256", "")
     reference_images = tuple(Path(p) for p in payload.get("reference_images", []))
+    raw_ref_videos = cast("list[object]", payload.get("reference_videos") or [])
+    raw_ref_video_ids = cast("list[object]", payload.get("reference_video_ids") or [])
+    ref_video_paths: list[Path] = []
+    ref_video_ids: list[str] = [str(v) for v in raw_ref_video_ids]
+    for item in raw_ref_videos:
+        val = str(item)
+        if is_media_uuid(val):
+            ref_video_ids.append(val)
+        else:
+            ref_video_paths.append(Path(val))
+    reference_videos = tuple(ref_video_paths)
+    reference_video_ids = tuple(dict.fromkeys(ref_video_ids))
     ref_names = tuple(payload.get("ref_names", []))
     reference_entities = tuple(payload.get("reference_entities", []))
     reference_entity_names = tuple(payload.get("reference_entity_names", []))
@@ -347,6 +359,8 @@ def build_video_request(payload: dict[str, Any]) -> GenerateVideoRequest:
         end_image_ref_local_path=end_image_ref_local_path,
         end_image_ref_local_sha256=end_image_ref_local_sha256,
         reference_images=reference_images,
+        reference_videos=reference_videos,
+        reference_video_ids=reference_video_ids,
         ref_names=ref_names,
         reference_entities=reference_entities,
         reference_entity_names=reference_entity_names,

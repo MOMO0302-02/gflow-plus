@@ -405,7 +405,13 @@ async def _prepare_video_composer(
     return pid, composer, surface
 
 
-async def _refresh_credit_quote(page: Page, cap: int | None, initial: int | None) -> int | None:
+async def _refresh_credit_quote(
+    page: Page,
+    cap: int | None,
+    initial: int | None,
+    *,
+    allow_quote_change: bool = False,
+) -> int | None:
     if cap is None:
         return initial
     import inspect
@@ -423,7 +429,7 @@ async def _refresh_credit_quote(page: Page, cap: int | None, initial: int | None
             opened = True
     try:
         fresh = await _read_credit_quote(page, cap)
-        if fresh != initial:
+        if not allow_quote_change and fresh != initial:
             from gflow_cli.errors import CreditCapExceededError
 
             raise CreditCapExceededError(
@@ -440,6 +446,104 @@ async def _refresh_credit_quote(page: Page, cap: int | None, initial: int | None
     return fresh
 
 
+async def _verify_r2v_chips(
+    composer: MigratedComposer,
+    page: Page,
+    request: GenerateVideoRequest,
+    video_ref_ids: tuple[str, ...],
+) -> None:
+    from gflow_cli.api.transports._mc_video_ref import count_video_chips
+
+    n_images, n_chars = len(request.reference_images), len(request.reference_entities)
+    if n_images + n_chars > 0:
+        attached = await composer.read_chips(page)
+        if len(attached) != n_images + n_chars:
+            raise ReferenceNotFoundError(
+                detail=(
+                    f"migrated host: {n_images} image reference(s) + {n_chars} character(s) "
+                    f"= {n_images + n_chars} chip(s) requested but {len(attached)} on the "
+                    f"prompt at submit time — refusing to spend credits on a run that would "
+                    f"ignore them"
+                ),
+            )
+    if video_ref_ids:
+        v_total, v_errored = await count_video_chips(page)
+        if v_errored > 0 or v_total != len(video_ref_ids):
+            raise ReferenceNotFoundError(
+                detail=(
+                    f"migrated host: {len(video_ref_ids)} video reference(s) requested but "
+                    f"{v_total} video chip(s) ({v_errored} errored) attached at submit time — "
+                    "refusing to spend credits"
+                ),
+            )
+
+
+async def _attach_video_references(
+    composer: MigratedComposer,
+    page: Page,
+    pid: str,
+    request: GenerateVideoRequest,
+    uploaded_videos: list[tuple[str, str]],
+    *,
+    had_image_refs: bool,
+) -> tuple[str, ...]:
+    from gflow_cli.api.transports._mc_video_ref import (
+        attach_existing_video_refs,
+        mention_video_option,
+    )
+
+    if not uploaded_videos and not request.reference_video_ids:
+        return ()
+    if not had_image_refs:
+        await composer.clear_composer(page)
+    video_ids: list[str] = []
+    for idx, (mid, display_name) in enumerate(uploaded_videos, start=1):
+        await mention_video_option(page, composer, name=display_name, expect_video_chips=idx)
+        video_ids.append(mid)
+    if request.reference_video_ids:
+        existing_ids = await attach_existing_video_refs(
+            page,
+            composer,
+            pid,
+            request.reference_video_ids,
+            base_video_chips=len(video_ids),
+        )
+        video_ids.extend(existing_ids)
+    return tuple(video_ids)
+
+
+async def _attach_r2v_all(
+    composer: MigratedComposer,
+    page: Page,
+    pid: str,
+    request: GenerateVideoRequest,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Upload & bind R2V reference images/videos; return ``(img_ids, vid_ids, uploaded_vids)``."""
+    if request.mode is not Mode.R2V:
+        return (), (), ()
+    uploaded_videos: list[tuple[str, str]] = []
+    if request.reference_videos:
+        from gflow_cli.api.transports._mc_video_ref import upload_video_via_toolbar
+
+        for vpath in request.reference_videos:
+            uploaded_videos.append(await upload_video_via_toolbar(page, pid, vpath))
+    uploaded_video_ids = tuple(mid for mid, _ in uploaded_videos)
+    reference_ids = (
+        await composer.attach_references(page, pid, request.reference_images)
+        if request.reference_images
+        else ()
+    )
+    video_ref_ids = await _attach_video_references(
+        composer,
+        page,
+        pid,
+        request,
+        uploaded_videos,
+        had_image_refs=bool(reference_ids),
+    )
+    return reference_ids, video_ref_ids, uploaded_video_ids
+
+
 async def _submit_video_with_evidence(
     composer: MigratedComposer,
     page: Page,
@@ -454,6 +558,8 @@ async def _submit_video_with_evidence(
     reference_ids: tuple[str, ...],
     entity_ids: tuple[str, ...],
     on_submit_done: Callable[[], None] | None = None,
+    video_ref_ids: tuple[str, ...] = (),
+    uploaded_video_ids: tuple[str, ...] = (),
 ) -> GenerationRecord:
     started_ids: list[str] = []
 
@@ -470,7 +576,12 @@ async def _submit_video_with_evidence(
             expect_media_id=expect_media_id,
             expect_end_media_id=expect_end_media_id,
             expect_reference_ids=reference_ids + entity_ids,
-            adopt_ids=tuple(i for i in (expect_media_id, expect_end_media_id) if i) + reference_ids,
+            expect_video_ref_ids=video_ref_ids,
+            adopt_ids=(
+                tuple(i for i in (expect_media_id, expect_end_media_id) if i)
+                + reference_ids
+                + uploaded_video_ids
+            ),
             adopt_prompt=(
                 request.prompt if request.mode is Mode.T2V and request.count == 1 else None
             ),
@@ -555,42 +666,36 @@ async def run_video(
     # Everything up to the submit click spends nothing (#1320); a stray Enter while a
     # mention picker closes could submit, so the watch withholds the claim if one left.
     with SubmitWatch(page) as watch, nothing_submitted(sent=watch.seen):
+        if request.has_video_reference and callable(getattr(page, "locator", None)):
+            from gflow_cli.api.transports._mc_video_ref import clear_attached_chips
+
+            await clear_attached_chips(page)
         quoted_credits = await composer.apply_video_settings(page, request)
         media_id: str | None = None
         end_media_id: str | None = None
-        reference_ids: tuple[str, ...] = ()
         entity_ids: tuple[str, ...] = ()
         if request.mode is Mode.I2V:
             media_id, end_media_id = await _attach_video_frames(composer, page, pid, request)
-        if request.mode is Mode.R2V and request.reference_images:
-            reference_ids = await composer.attach_references(page, pid, request.reference_images)
+        reference_ids, video_ref_ids, uploaded_video_ids = await _attach_r2v_all(
+            composer, page, pid, request
+        )
         if request.reference_entities:
-            # #723: characters attach through the SAME `@` picker as media, so they go on
-            # after any uploads (whose file chooser steals keyboard focus) and must not clear
-            # mentions those uploads already placed.
             entity_ids = await composer.attach_character_entities(
                 page,
                 entity_ids=tuple(request.reference_entities),
                 names=tuple(request.reference_entity_names),
-                clear=not reference_ids,
+                clear=not (reference_ids or video_ref_ids),
             )
-        # The prompt is appended whenever mentions are already in the document: clicking the
-        # composer would move the caret away from where the last one left it.
         has_mentions = bool(request.reference_entities) or request.mode is Mode.R2V
         await composer.send_prompt(page, request.prompt, append=has_mentions)
         if request.mode is Mode.R2V:
-            attached = await composer.read_chips(page)
-            n_images, n_chars = len(request.reference_images), len(request.reference_entities)
-            if len(attached) != n_images + n_chars:
-                raise ReferenceNotFoundError(
-                    detail=(
-                        f"migrated host: {n_images} image reference(s) + {n_chars} character(s) "
-                        f"= {n_images + n_chars} chip(s) requested but {len(attached)} on the "
-                        f"prompt at submit time — refusing to spend credits on a run that would "
-                        f"ignore them"
-                    ),
-                )
-        quoted_credits = await _refresh_credit_quote(page, request.max_credits, quoted_credits)
+            await _verify_r2v_chips(composer, page, request, video_ref_ids)
+        quoted_credits = await _refresh_credit_quote(
+            page,
+            request.max_credits,
+            quoted_credits,
+            allow_quote_change=request.has_video_reference,
+        )
     record = await _submit_video_with_evidence(
         composer,
         page,
@@ -604,6 +709,8 @@ async def run_video(
         reference_ids=reference_ids,
         entity_ids=entity_ids,
         on_submit_done=on_submit_done,
+        video_ref_ids=video_ref_ids,
+        uploaded_video_ids=uploaded_video_ids,
     )
     status = VideoStatus(
         media_id=record.media_id,

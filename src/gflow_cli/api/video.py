@@ -146,6 +146,7 @@ class Aspect(StrEnum):
 # model is unknown; the model-aware check below enforces the exact per-model
 # limit (incl. the special cap=0 for QUALITY) when the model is known.
 MAX_REFERENCE_IMAGES = 7
+MAX_REFERENCE_VIDEOS = 1
 _VIDEO_REFERENCE_CAP: Mapping[VideoModel, int] = MappingProxyType(
     {
         VideoModel.OMNI_FLASH: 7,
@@ -306,6 +307,8 @@ class GenerateVideoRequest:
     # derives a name from the live page.
     project_name: str | None = None
     reference_images: tuple[Path, ...] = ()  # R2V (local file paths)
+    reference_videos: tuple[Path, ...] = ()  # R2V (local reference video paths)
+    reference_video_ids: tuple[str, ...] = ()  # R2V (existing Flow video media UUIDs)
     ref_names: tuple[str, ...] = ()  # R2V (remote asset display names)
     reference_entities: tuple[str, ...] = ()  # R2V — Flow CHARACTER entity ids
     reference_entity_names: tuple[
@@ -326,6 +329,11 @@ class GenerateVideoRequest:
     resolution: str | None = None
     max_credits: int | None = None
 
+    @property
+    def has_video_reference(self) -> bool:
+        """True when the request carries a local or existing-Flow reference video."""
+        return bool(self.reference_videos or self.reference_video_ids)
+
     def __post_init__(self) -> None:
         self._validate_prompt()
         if self.max_credits is not None and self.max_credits < 0:
@@ -334,6 +342,7 @@ class GenerateVideoRequest:
         self._validate_resolution()
         self._validate_count()
         self._validate_frame_ref_ids()
+        self._validate_video_refs()
         self._validate_mode_symmetry()
         self._validate_r2v_caps()
         self._validate_model_capabilities()
@@ -460,6 +469,22 @@ class GenerateVideoRequest:
             msg = f"count must be 1-4, got {self.count}"
             raise ValueError(msg)
 
+    def _validate_video_refs(self) -> None:
+        for vid in self.reference_video_ids:
+            if not is_media_uuid(vid):
+                msg = f"reference_video_id {vid!r} is not a valid media UUID"
+                raise ValueError(msg)
+        total_vids = len(self.reference_videos) + len(self.reference_video_ids)
+        if total_vids > MAX_REFERENCE_VIDEOS:
+            msg = f"at most {MAX_REFERENCE_VIDEOS} reference video allowed; got {total_vids}"
+            raise ValueError(msg)
+        if total_vids > 0 and self.duration is not None:
+            msg = (
+                "duration cannot be specified with reference_videos: "
+                "Flow fixes output clip length to match the reference video"
+            )
+            raise ValueError(msg)
+
     def _validate_i2v_symmetry(self) -> None:
         if (
             self.start_image is None
@@ -468,13 +493,29 @@ class GenerateVideoRequest:
         ):
             msg = "I2V request requires start_image, start_image_ref_name, or start_image_ref_id"
             raise ValueError(msg)
-        if self.reference_images or self.ref_names or self.reference_entities:
-            msg = "I2V request must not carry reference_images, ref_names, or reference_entities"
+        if (
+            self.reference_images
+            or self.ref_names
+            or self.reference_entities
+            or self.has_video_reference
+        ):
+            msg = (
+                "I2V request must not carry reference_images, reference_videos, "
+                "ref_names, or reference_entities"
+            )
             raise ValueError(msg)
 
     def _validate_r2v_symmetry(self) -> None:
-        if not self.reference_images and not self.ref_names and not self.reference_entities:
-            msg = "R2V request requires reference_images, ref_names, or reference_entities"
+        if (
+            not self.reference_images
+            and not self.ref_names
+            and not self.reference_entities
+            and not self.has_video_reference
+        ):
+            msg = (
+                "R2V request requires reference_images, ref_names, or reference_entities "
+                "(or reference_videos)"
+            )
             raise ValueError(msg)
         if self._has_frame_input():
             msg = "R2V request must not carry start/end images"
@@ -482,9 +523,12 @@ class GenerateVideoRequest:
 
     def _validate_mode_symmetry(self) -> None:
         if self.mode is Mode.T2V and (
-            self._has_frame_input() or self.reference_images or self.ref_names
+            self._has_frame_input()
+            or self.reference_images
+            or self.ref_names
+            or self.has_video_reference
         ):
-            msg = "T2V request must not carry image inputs"
+            msg = "T2V request must not carry image inputs (or reference videos)"
             raise ValueError(msg)
         if self.mode is Mode.I2V:
             self._validate_i2v_symmetry()
@@ -512,10 +556,11 @@ class GenerateVideoRequest:
                 raise ValueError(
                     msg,
                 )
-            total_refs = total_img_refs + len(self.reference_entities)
+            total_vids = len(self.reference_videos) + len(self.reference_video_ids)
+            total_refs = total_img_refs + len(self.reference_entities) + total_vids
             if total_refs > cap:
                 msg = (
-                    f"reference cap exceeded: {total_refs} refs (images+entities) "
+                    f"reference cap exceeded: {total_refs} refs (images+videos+entities) "
                     f"> {cap} for {self.model.value}"
                 )
                 raise ValueError(msg)

@@ -855,6 +855,17 @@ class VideoGenerationMixin(FrameAttachMixin):
         flow_host = get_settings().flow_host
         prefer = migrated_can_serve(request, project_id)
         route = migrated_route(page.url, flow_host, prefer_migrated=prefer)
+        if route == "labs" and request.has_video_reference:
+            raise ConfigurationError(
+                detail=(
+                    "Reference videos are only supported on flow.google.com "
+                    "(not the legacy labs.google editor)"
+                ),
+                remediation_hint=(
+                    "Unset GFLOW_CLI_FLOW_HOST=labs.google or use an account served "
+                    "flow.google.com."
+                ),
+            )
         if route == "labs":
             await self._enter_editor(page, out_dir, project_id=project_id)
             await VideoGenerationMixin._wait_video_editor_ready(page)

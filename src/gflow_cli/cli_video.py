@@ -651,6 +651,7 @@ async def _run_r2v(
     profile_dir: Path,
     prompt: str,
     refs: tuple[str, ...],
+    reference_videos: tuple[str, ...] = (),
     aspect: str,
     out_dir: Path | None,
     model: str | None = None,
@@ -669,8 +670,10 @@ async def _run_r2v(
     tool_specs: tuple[str, ...] = (),
     max_credits: int | None = None,
 ) -> None:
-    from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel
+    from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel, is_media_uuid
 
+    ref_video_paths = tuple(Path(v) for v in reference_videos if not is_media_uuid(v))
+    ref_video_ids = tuple(v for v in reference_videos if is_media_uuid(v))
     effective_title = project_name or slugify_project_name(prompt, prefix="gflow-r2v")
     request = GenerateVideoRequest(
         prompt=prompt,
@@ -681,6 +684,8 @@ async def _run_r2v(
         resolution=resolution,
         count=count,
         reference_images=tuple(Path(r) for r in refs),
+        reference_videos=ref_video_paths,
+        reference_video_ids=ref_video_ids,
         reference_entities=reference_entities,
         reference_entity_names=reference_entity_names,
         original_prompt=original_prompt,
@@ -1624,11 +1629,22 @@ def i2v(  # NOSONAR
     "--ref",
     "refs",
     multiple=True,
-    required=True,
+    required=False,
     type=click.Path(exists=True, dir_okay=False, path_type=str),
     help=(
         "Reference image (repeat per ref). Per-model cap enforced by --model: "
         "omni-flash/omni-1.2-flash=7, veo-lite/veo-fast/veo-lite-lp=3, veo-quality rejects R2V."
+    ),
+)
+@click.option(
+    "--ref-video",
+    "reference_videos",
+    multiple=True,
+    required=False,
+    type=str,
+    help=(
+        "Reference video (at most 1): local .mp4/.mov/.m4v/.3gp/.avi path or existing Flow "
+        "video media UUID. Cannot be combined with --duration."
     ),
 )
 @click.option(
@@ -1693,6 +1709,7 @@ def i2v(  # NOSONAR
 def r2v(
     prompt: str,
     refs: tuple[str, ...],
+    reference_videos: tuple[str, ...],
     aspect: str,
     model: str | None,
     duration: str | None,
@@ -1710,28 +1727,22 @@ def r2v(
     as_json: bool,
     output_format: str = "table",
 ) -> None:
-    """Generate a video from reference images (--ref) + PROMPT."""
-    # Reject over-cap ref counts (and the unsupported model+R2V combo) at the
-    # CLI boundary with a clear message (exit 2) rather than letting the domain
-    # ValueError surface as a generic error. GenerateVideoRequest.__post_init__
-    # enforces the same caps as an invariant. Mirrors the i2i pattern.
-    # r2v carries --duration too, so it needs the same CLI-edge guard t2v/i2v
-    # get; without it the DTO's ValueError surfaces as "Unexpected error." exit 1
-    # and the explanation is lost (refs #451/#288).
+    """Generate a video from reference images/videos (--ref / --ref-video) + PROMPT."""
+    from gflow_cli.mcp._video_ref_helpers import validate_cli_r2v_inputs
+
+    if err := validate_cli_r2v_inputs(refs, reference_videos, reference_entities, duration):
+        raise click.UsageError(err)
     _reject_duration_without_control(model, duration)
     if model is not None:
         model_enum = VideoModel.from_cli(model)
-        assert model_enum is not None  # narrows for type-checkers; from_cli only
-        # returns None for input None — we just guarded against that.
+        assert model_enum is not None
         cap = reference_cap_for(model_enum)
         if cap == 0:
-            msg = f"{model} does not support R2V (reference-to-video)."
-            raise click.UsageError(msg)
-        if len(refs) > cap:
-            msg = f"{model} allows at most {cap} reference image(s); got {len(refs)}."
-            raise click.UsageError(
-                msg,
-            )
+            raise click.UsageError(f"{model} does not support R2V (reference-to-video).")
+        total_refs = len(refs) + len(reference_videos)
+        if total_refs > cap:
+            noun = "reference image(s)" if not reference_videos else "reference(s)"
+            raise click.UsageError(f"{model} allows at most {cap} {noun}; got {total_refs}.")
 
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
@@ -1743,6 +1754,7 @@ def r2v(
             profile_dir=provider_dir,
             prompt=prompt,
             refs=refs,
+            reference_videos=reference_videos,
             aspect=aspect,
             model=model,
             duration=int(duration) if duration is not None else None,

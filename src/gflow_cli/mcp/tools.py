@@ -41,7 +41,7 @@ from gflow_cli.api import flow_wire, routes
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.image import AgentInstruction
 from gflow_cli.api.image_upscale import TargetResolution
-from gflow_cli.api.video import VIDEO_DURATION_CHOICES, is_media_uuid
+from gflow_cli.api.video import is_media_uuid
 from gflow_cli.auth import verification
 from gflow_cli.cli_data import collect_usage_stats
 from gflow_cli.cli_image import lookup_project_in_catalog
@@ -52,6 +52,11 @@ from gflow_cli.data.queries import list_projects
 from gflow_cli.data.repository import DataRepository, verified_local_path
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import GFlowError, exit_code_for, is_retryable, outcome_members
+from gflow_cli.mcp._video_ref_helpers import (
+    resolve_video_ref_ids,
+    resolve_video_references,
+    validate_mcp_video_duration,
+)
 from gflow_cli.mcp.auth_status_errors import auth_status_error
 from gflow_cli.mcp.out_file import OutFileParam
 from gflow_cli.mcp.rate_limit import _TokenBucket  # pyright: ignore[reportPrivateUsage]
@@ -887,6 +892,7 @@ def _resolve_payload_refs(
             resolved_paths.append(path)
         payload["reference_images"] = list(payload.get("reference_images", [])) + resolved_paths
         del payload["refs"]
+    resolve_video_ref_ids(data_repo, profile, payload)
     return None
 
 
@@ -946,35 +952,35 @@ def _build_video_media_inputs(
     initial_frame: str | None,
     end_frame: str | None,
     reference_images: list[str] | None,
+    reference_videos: list[str] | None = None,
     reference_entities: list[str] | None = None,
+    duration: int | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate + resolve the media inputs (start/end/reference frames) for a
-    video request. Returns ``(payload_fragment, None)`` or ``(None, error)``.
-
-    Enforces mutual exclusivity (r2v refs vs i2v frames) and the mode-specific
-    required inputs at the tool boundary, so a missing frame fails fast with a
-    clear 400 instead of a cryptic worker ``ValueError``.
-    """
-    if reference_images and (initial_frame or end_frame):
+    """Validate + resolve the media inputs (start/end/reference frames & videos)."""
+    has_r2v_media = bool(reference_images or reference_videos)
+    if has_r2v_media and (initial_frame or end_frame):
         return None, _bad_param(
             "Mutually Exclusive Arguments",
-            "reference_images (for r2v) cannot be used alongside initial_frame or "
-            "end_frame (for i2v).",
+            "reference_images/reference_videos (for r2v) cannot be used alongside "
+            "initial_frame or end_frame (for i2v).",
         )
     if mode == "i2v" and initial_frame is None:
         return None, _bad_param(
             "Missing Start Image", "i2v (image-to-video) requires 'initial_frame'."
         )
-    # A saved CHARACTER entity is a reference in its own right: GenerateVideoRequest
-    # accepts "reference_images, ref_names, OR reference_entities" for r2v, so this
-    # guard must not be stricter than the domain rule it fronts (#689).
-    if mode == "r2v" and not reference_images and not reference_entities:
+    if mode == "r2v" and not (has_r2v_media or reference_entities):
         return None, _bad_param(
             "Missing References",
-            "r2v (reference-to-video) requires 'reference_images' or 'reference_entities'.",
+            "r2v (reference-to-video) requires 'reference_images', 'reference_videos', "
+            "or 'reference_entities'.",
         )
-
-    media: dict[str, Any] = {}
+    vid_media, vid_err = resolve_video_references(
+        reference_videos, duration=duration, bad_param=_bad_param
+    )
+    if vid_err is not None:
+        return None, vid_err
+    assert vid_media is not None
+    media: dict[str, Any] = dict(vid_media)
     for frame, ref_key, path_key, noun in (
         (initial_frame, "start_image_ref", "start_image", "Start"),
         (end_frame, "end_image_ref", "end_image", "End"),
@@ -995,10 +1001,8 @@ def _build_video_media_inputs(
         if err is not None:
             return None, err
         assert ref_data is not None
-        if ref_data["ref_paths"]:
-            media["reference_images"] = ref_data["ref_paths"]
-        if ref_data["refs"]:
-            media["refs"] = ref_data["refs"]
+        pairs = (("reference_images", ref_data["ref_paths"]), ("refs", ref_data["refs"]))
+        media.update({k: v for k, v in pairs if v})
     return media, None
 
 
@@ -1324,6 +1328,7 @@ async def gflow_generate_video(  # NOSONAR
     initial_frame: str | None = None,
     end_frame: str | None = None,
     reference_images: list[str] | None = None,
+    reference_videos: list[str] | None = None,
     reference_entities: _VideoEntitiesParam = None,
     reference_entity_names: _EntityNamesParam = None,
     model: str | None = None,
@@ -1470,7 +1475,7 @@ async def gflow_generate_video(  # NOSONAR
                 "or 'auto'.",
             )
 
-    from gflow_cli.api.video import I2V_DEFAULT_MODEL, VideoModel, validate_duration_for_model
+    from gflow_cli.api.video import VideoModel
 
     # Validate the model alias up front (mirrors the CLI's pre-spend check) so an
     # unknown model fails fast with a 400 instead of dying deep in the worker.
@@ -1480,29 +1485,18 @@ async def gflow_generate_video(  # NOSONAR
         except ValueError as exc:
             return _bad_param("Invalid Video Model", str(exc))
 
-    # Centralized duration validation: validate_duration_for_model rejects an
-    # invalid duration before queuing the job so the agent gets a clean 400
-    # instead of a ValueError inside the worker. Mirrors the CLI's pre-spend
-    # checks: i2v binds I2V_DEFAULT_MODEL when `model` is omitted (so "no model"
-    # is not "no opinion" there), while t2v/r2v inherit Flow's sticky UI default,
-    # which is unknowable here, so they are held to the legacy 4/6/8/10 set.
-    if duration is not None:
-        # #659: the CLI's --duration is a click.Choice, so 99 never reaches the
-        # transport there; here it did, and queued a browser run that died at claim.
-        if duration not in VIDEO_DURATION_CHOICES:
-            return _bad_param(
-                "Unsupported duration",
-                f"duration must be one of {list(VIDEO_DURATION_CHOICES)} seconds; got {duration}",
-            )
-        effective = VideoModel.from_cli(model) if model is not None else None
-        if effective is None and mode == "i2v" and (initial_frame or end_frame):
-            effective = I2V_DEFAULT_MODEL
-        try:
-            validate_duration_for_model(
-                effective, duration, end_frame=mode == "i2v" and bool(end_frame)
-            )
-        except ValueError as exc:
-            return _bad_param("Unsupported duration for model", str(exc))
+    if (
+        dur_err := validate_mcp_video_duration(
+            duration=duration,
+            model=model,
+            mode=mode,
+            initial_frame=initial_frame,
+            end_frame=end_frame,
+            reference_videos=reference_videos,
+            bad_param=_bad_param,
+        )
+    ) is not None:
+        return dur_err
 
     if not await _rate_limiter.acquire():
         log.warning("mcp.tool.rate_limited", tool="gflow_generate_video")
@@ -1536,7 +1530,9 @@ async def gflow_generate_video(  # NOSONAR
         initial_frame=initial_frame,
         end_frame=end_frame,
         reference_images=reference_images,
+        reference_videos=reference_videos,
         reference_entities=reference_entities,
+        duration=duration,
     )
     if media_err is not None:
         return media_err
@@ -1574,6 +1570,7 @@ async def gflow_generate_video(  # NOSONAR
         "initial_frame": initial_frame,
         "end_frame": end_frame,
         "reference_images": reference_images or [],
+        "reference_videos": reference_videos or [],
         "model": model,
         "duration": duration,
         "resolution": resolution,

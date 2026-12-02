@@ -267,6 +267,17 @@ async def gflow_plus_submit_video(
     reference_images: Annotated[
         list[str] | None, Field(description="Local reference image paths (r2v).")
     ] = None,
+    reference_videos: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Reference video (r2v, at most 1): local .mp4/.mov/.m4v/.3gp/.avi path or "
+                "existing Flow video media_id UUID (reused without re-uploading when in the "
+                "owning project). Cannot be combined with start_image/end_image or duration "
+                "(Flow fixes output length to the reference video)."
+            )
+        ),
+    ] = None,
     reference_entities: _EntityIds = None,
     reference_entity_names: _EntityNames = None,
     out_file: _OutFile = None,
@@ -284,7 +295,7 @@ async def gflow_plus_submit_video(
     resolved_mode: str = mode or (
         "i2v"
         if (start_image or end_image)
-        else ("r2v" if (reference_images or reference_entities) else "t2v")
+        else ("r2v" if (reference_images or reference_videos or reference_entities) else "t2v")
     )
     payload: dict[str, Any] = {
         "prompt": prompt,
@@ -299,6 +310,7 @@ async def gflow_plus_submit_video(
         ("start_image", start_image),
         ("end_image", end_image),
         ("reference_images", reference_images),
+        ("reference_videos", reference_videos),
         ("reference_entities", reference_entities),
         ("reference_entity_names", reference_entity_names),
         ("output_file", outputs["output_file"]),
@@ -329,8 +341,9 @@ async def gflow_plus_submit_video(
         "Submit a list or dependency DAG of image/video/upscale/extend items to run across all "
         "available account lanes (shared egress pacing, warm browser reuse, "
         "skips already-built output files). Items can chain from earlier items via "
-        "'job:<label>' in start_image, end_image, ref_paths, reference_images, or media_id "
-        "(e.g. generate keyframe -> auto upscale 2k or auto i2v video) and explicit depends_on. "
+        "'job:<label>' in start_image, end_image, ref_paths, reference_images, reference_videos, "
+        "or media_id (e.g. generate keyframe -> auto upscale 2k or auto i2v/r2v video) and "
+        "explicit depends_on. "
         "Returns batch_id immediately; poll with gflow_plus_wait_jobs. Each item's out_file / "
         "out_dir must resolve inside the configured output directory (GFLOW_CLI_OUTPUT_DIR)."
     ),
@@ -343,7 +356,7 @@ async def gflow_plus_submit_batch(
             description=(
                 'Items to run. Each is {"kind": "image"|"video"|"upscale_image"|"upscale_video"|'
                 '"upscale"|"extend_video", ...}. Reference earlier items via "job:<label>" in '
-                "start_image/end_image/ref_paths/reference_images/media_id, e.g. "
+                "start_image/end_image/ref_paths/reference_images/reference_videos/media_id, e.g. "
                 '[{"kind":"image","label":"kf1","prompt":"..."}, '
                 '{"kind":"video","label":"v1","prompt":"...","start_image":"job:kf1"}].'
             )

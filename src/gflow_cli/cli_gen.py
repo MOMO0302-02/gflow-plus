@@ -148,7 +148,7 @@ def video_gen(ctx: click.Context, positionals: tuple[str, ...], **values: Any) -
     mode, why = resolve_video_mode(
         initial=values["initial_frame"] is not None,
         end=values["end_frame"] is not None,
-        refs=bool(values["refs"]),
+        refs=bool(values["refs"] or values.get("reference_videos")),
     )
     run_bridged(ctx, mode, why)
 

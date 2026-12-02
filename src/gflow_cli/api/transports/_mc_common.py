@@ -207,10 +207,11 @@ COOKIE_BAR_ACCEPT = "button.glue-cookie-notification-bar__accept"
 
 #: ``YhhmEf`` is the text-to-video submit; ``eb1hJf`` the image-to-video one (a bound
 #: Start chip switches the app between them — 2026-09-05 frames spike).
-#: t2v submits on ``YhhmEf``, i2v on ``eb1hJf``, and an Ingredients (r2v) run on
-#: ``MZZa6b`` — measured 2026-09-05. Watching only the first is why r2v looked
-#: for several rounds like it never submitted at all.
-SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif")
+#: t2v submits on ``YhhmEf``, i2v on ``eb1hJf``, Ingredients (r2v) on ``MZZa6b``,
+#: start+end interpolation on ``nprQif``, and reference-video (solo or mixed with images)
+#: on ``jIps6`` (measured 2026-12-02).
+VIDEO_REF_SUBMIT_RPC = "jIps6"
+SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif", VIDEO_REF_SUBMIT_RPC)
 #: The start+end (interpolation) submit. Same composer, different contract: the model
 #: key is ``veo_3_1_interpolation_lite``, the body carries BOTH frame ids, and the rpc
 #: name travels in the ``f.req`` body — the URL carries no ``rpcids`` query param
@@ -576,11 +577,12 @@ def _unported_form(request: GenerateVideoRequest) -> str | None:
     if request.mode is Mode.T2V:
         return None
     if request.mode is Mode.R2V:
-        # Local files only, for the same reason i2v is: the picker lists assets by
-        # display name and exposes no media id, so a reference gflow did not upload
-        # itself has nothing to anchor on. Character entities are the exception above:
-        # they are addressed by name on purpose, and verified by entity id after the fact.
-        if not request.reference_images and not request.reference_entities:
+        # Local files, existing Flow video UUIDs (resolved via Zzl0ze), or character entities.
+        if (
+            not request.reference_images
+            and not request.reference_entities
+            and not request.has_video_reference
+        ):
             return "references given by name rather than a local file"
         return None
     if request.mode is not Mode.I2V:  # pragma: no cover - a fourth Mode would land here
@@ -1338,11 +1340,18 @@ def _submit_body_problem(
     expect_media_id: str | None,
     expect_end_media_id: str | None,
     expect_reference_ids: tuple[str, ...],
+    expect_video_ref_ids: tuple[str, ...] = (),
 ) -> str | None:
     """Why this video submit body is not the run asked for, or ``None``. No side effects:
     the route guard and the request observer both call it on the same request."""
     if rpcid == INTERPOLATION_SUBMIT_RPC:
         return _interpolation_body_problem(body, rpcid, expect_media_id, expect_end_media_id)
+    if expect_video_ref_ids:
+        from gflow_cli.api.transports._mc_video_ref import (  # noqa: PLC0415
+            video_ref_body_problem,
+        )
+
+        return video_ref_body_problem(body, rpcid, expect_video_ref_ids, expect_reference_ids)
     if expect_reference_ids:
         return _r2v_body_problem(body, rpcid, expect_reference_ids)
     if expect_media_id is not None:

@@ -23,7 +23,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports.migrated_video_upscale import VALID_VIDEO_SCALES
-from gflow_cli.api.video import is_media_uuid
+from gflow_cli.api.video import MAX_REFERENCE_VIDEOS, is_media_uuid
 from gflow_cli.cli_image import lookup_project_in_catalog
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.data.repository import DataRepository
@@ -145,6 +145,39 @@ def lookup_media_owner(
     return profile_name, project_id
 
 
+def lookup_media_local_path(
+    media_id: str,
+    *,
+    db_path: Path | None = None,
+) -> Path | None:
+    """Resolve an existing on-disk local path for a catalogued Flow ``media_id``."""
+    settings = get_settings()
+    resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
+    if not resolved_db.is_file():
+        return None
+    con = sqlite3.connect(f"file:{resolved_db.as_posix()}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            """
+            SELECT lf.path
+            FROM local_files lf
+            JOIN assets a ON a.id = lf.asset_id
+            WHERE a.flow_media_id = ?
+            ORDER BY lf.id DESC
+            """,
+            (media_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        con.close()
+    for row in rows:
+        raw = str(row[0]) if row and row[0] else ""
+        if raw and (candidate := Path(raw)).is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
 def _validate_media_id(raw: object, *, allow_job_refs: bool) -> str:
     media_id = str(raw or "").strip()
     if allow_job_refs and is_job_ref(media_id):
@@ -216,6 +249,30 @@ def _validate_local_media_paths(payload: dict[str, Any], *, allow_job_refs: bool
             _require_local_image(Path(str(entry)), f"{field_name}[{idx}]")
 
 
+def _validate_reference_videos(payload: dict[str, Any], *, allow_job_refs: bool) -> None:
+    """Reject invalid reference_videos shape, duration conflict, or missing local files."""
+    raw_list = payload.get("reference_videos")
+    raw_ids = payload.get("reference_video_ids")
+    has_videos = bool(raw_list or raw_ids)
+    if has_videos and payload.get("duration") is not None:
+        raise QueueSchemaError(
+            "duration cannot be set when reference_videos is provided "
+            "(Flow fixes output duration to the reference video)"
+        )
+    if not raw_list:
+        return
+    if not isinstance(raw_list, (list, tuple)):
+        raise QueueSchemaError("reference_videos must be a list of file paths or media UUIDs")
+    entries = cast("Sequence[object]", raw_list)
+    if len(entries) > MAX_REFERENCE_VIDEOS:
+        raise QueueSchemaError(f"reference_videos accepts at most {MAX_REFERENCE_VIDEOS} video")
+    for idx, entry in enumerate(entries):
+        text = str(entry).strip()
+        if (allow_job_refs and is_job_ref(text)) or is_media_uuid(text):
+            continue
+        _require_local_image(Path(text), f"reference_videos[{idx}]")
+
+
 def _validate_pre_submit_semantics(
     task_type: str,
     payload: dict[str, Any],
@@ -248,12 +305,17 @@ def _validate_pre_submit_semantics(
             raise QueueSchemaError("i2v video mode requires start_image")
         if task_type == "r2v" and not (
             payload.get("reference_images")
+            or payload.get("reference_videos")
+            or payload.get("reference_video_ids")
             or payload.get("ref_names")
             or payload.get("reference_entities")
         ):
-            raise QueueSchemaError("r2v video mode requires reference_images or reference_entities")
+            raise QueueSchemaError(
+                "r2v video mode requires reference_images, reference_videos, or reference_entities"
+            )
 
     _validate_local_media_paths(payload, allow_job_refs=allow_job_refs)
+    _validate_reference_videos(payload, allow_job_refs=allow_job_refs)
 
 
 def validate_payload(

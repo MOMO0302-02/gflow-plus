@@ -17,11 +17,13 @@ from typing import Any, cast
 
 import structlog
 
+from gflow_cli.api.video import is_media_uuid
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
 from gflow_cli.plus.pool.executor import (
     check_existing_output,
     execute_via_worker,
     ledger_duration,
+    lookup_media_local_path,
     lookup_media_owner,
     validate_payload,
 )
@@ -113,6 +115,8 @@ class PoolJobManager:
                     resolved_profile = owner_profile
                 if owner_project and not normalized.get("project_id"):
                     normalized["project_id"] = owner_project
+        elif kind == "video":
+            resolved_profile = _route_video_ref_owner(normalized, resolved_profile)
 
         resolved_job_id = job_id or f"job-{uuid.uuid4().hex[:10]}"
 
@@ -866,6 +870,43 @@ def _skipped_ledger(payload: dict[str, Any], profile: str, existing: Path) -> di
         duration=ledger_duration((str(existing),), payload.get("duration")),
         skipped_existing=True,
     ).ledger_dict()
+
+
+def _route_video_ref_owner(
+    payload: dict[str, Any],
+    preferred_profile: str | None,
+) -> str | None:
+    """Route an existing video UUID reference to its owning profile/project, or local fallback."""
+    raw_vids = payload.get("reference_videos")
+    if not isinstance(raw_vids, list):
+        return preferred_profile
+    resolved_profile = preferred_profile
+    updated: list[object] = []
+    for entry in cast("list[object]", raw_vids):
+        val = str(entry)
+        if not is_media_uuid(val):
+            updated.append(entry)
+            continue
+        owner_profile, owner_project = lookup_media_owner(val)
+        same_profile = (
+            not resolved_profile or not owner_profile or resolved_profile == owner_profile
+        )
+        same_project = (
+            not payload.get("project_id")
+            or not owner_project
+            or payload.get("project_id") == owner_project
+        )
+        if same_profile and same_project:
+            if owner_profile and not resolved_profile:
+                resolved_profile = owner_profile
+            if owner_project and not payload.get("project_id"):
+                payload["project_id"] = owner_project
+            updated.append(val)
+        else:
+            local_fallback = lookup_media_local_path(val)
+            updated.append(str(local_fallback) if local_fallback is not None else val)
+    payload["reference_videos"] = updated
+    return resolved_profile
 
 
 def _required_credits(job: PoolJob) -> int | None:

@@ -115,7 +115,7 @@ class SettingsPaneMixin(EditorGateMixin):
                 await self._select_omni12_duration(page, pane, request.duration)
             else:
                 await self._select(page, pane, axis="duration", text=f"{request.duration}s")
-        elif request.mode is Mode.R2V:
+        elif request.mode is Mode.R2V and not request.has_video_reference:
             if model is VideoModel.OMNI_1_2_FLASH:
                 await self._select_omni12_duration(page, pane, R2V_DURATION_S)
             else:

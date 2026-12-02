@@ -19,7 +19,7 @@ from gflow_cli.plus.pool.models import JobKind, PoolJob
 
 JOB_REF_PREFIX = "job:"
 _PATH_REF_FIELDS = ("start_image", "end_image")
-_LIST_REF_FIELDS = ("ref_paths", "reference_images")
+_LIST_REF_FIELDS = ("ref_paths", "reference_images", "reference_videos")
 
 _COMMON_BATCH_KEYS: frozenset[str] = frozenset(
     {
@@ -62,6 +62,7 @@ _VIDEO_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
         "initial_frame",
         "end_image",
         "reference_images",
+        "reference_videos",
         "reference_entities",
         "reference_entity_names",
         "resolution",
@@ -290,67 +291,137 @@ def _materialize_frame_refs(
     return inferred_profile
 
 
+def _resolve_video_ref_entry(
+    raw: object,
+    dep_jobs: dict[str, PoolJob],
+    payload: dict[str, Any],
+    preferred_profile: str | None,
+) -> tuple[object, str | None]:
+    """Resolve one ``reference_videos`` entry; prefer in-project ``media_id`` reuse over upload."""
+    if not is_job_ref(raw):
+        return raw, None
+    upstream = _lookup_dep(dep_jobs, str(raw), "reference_videos")
+    media_id = (upstream.result or {}).get("media_id")
+    upstream_proj = (upstream.result or {}).get("project_id") or upstream.payload.get("project_id")
+    upstream_prof = upstream.assigned_profile
+    same_profile = not preferred_profile or preferred_profile == upstream_prof
+    same_project = not payload.get("project_id") or payload.get("project_id") == upstream_proj
+    if (
+        isinstance(media_id, str)
+        and is_media_uuid(media_id)
+        and upstream_proj
+        and upstream_prof
+        and upstream_prof != "cached"
+        and same_profile
+        and same_project
+    ):
+        if not payload.get("project_id"):
+            payload["project_id"] = str(upstream_proj)
+        return media_id, upstream_prof
+    return _first_output_path(upstream, "reference_videos"), None
+
+
+def _materialize_video_ref_list(
+    entries: list[object],
+    dep_jobs: dict[str, PoolJob],
+    payload: dict[str, Any],
+    preferred_profile: str | None,
+) -> tuple[list[object], str | None]:
+    resolved_videos: list[object] = []
+    inferred: str | None = None
+    for entry in entries:
+        resolved_val, prof = _resolve_video_ref_entry(entry, dep_jobs, payload, preferred_profile)
+        resolved_videos.append(resolved_val)
+        if prof and inferred is None:
+            inferred = prof
+    return resolved_videos, inferred
+
+
+def _try_reuse_in_project_image_refs(
+    entries: list[object],
+    dep_jobs: dict[str, PoolJob],
+    payload: dict[str, Any],
+    *,
+    key: str,
+    explicit_project: object,
+    inferred_profile: str | None,
+) -> tuple[bool, str | None]:
+    """Bind all-upstream ``ref_paths`` in-place when they share one project & profile."""
+    if not entries or not all(is_job_ref(e) for e in entries):
+        return False, None
+    assets = [_upstream_in_project_asset(_lookup_dep(dep_jobs, str(e), key), key) for e in entries]
+    if not all(a is not None for a in assets):
+        return False, None
+    typed_assets = [a for a in assets if a is not None]
+    projs = {a[2] for a in typed_assets}
+    profs = {a[5] for a in typed_assets}
+    if (
+        len(projs) != 1
+        or len(profs) != 1
+        or (explicit_project and str(explicit_project) not in projs)
+        or (inferred_profile and inferred_profile not in profs)
+    ):
+        return False, None
+    proj_id = next(iter(projs))
+    up_profile = next(iter(profs))
+    existing_refs = list(payload.get("refs") or [])
+    ref_meta: dict[str, dict[str, str]] = dict(payload.get("ref_meta") or {})
+    for media_id, display_name, pid, local_path, sha, _prof in typed_assets:
+        existing_refs.append(media_id)
+        ref_meta[media_id] = {
+            "display_name": display_name,
+            "local_path": local_path,
+            "local_sha256": sha,
+            "flow_project_id": pid,
+        }
+    payload["refs"] = existing_refs
+    payload["ref_meta"] = ref_meta
+    payload.pop(key, None)
+    if not payload.get("project_id"):
+        payload["project_id"] = proj_id
+    return True, up_profile
+
+
 def materialize_payload(
     job: PoolJob,
     dep_jobs: dict[str, PoolJob],
 ) -> tuple[dict[str, Any], str | None]:
     """Substitute ``job:<job_id>`` placeholders using succeeded upstream jobs.
 
-    When an upstream image job produced a catalogued asset in the same project
-    (``media_id`` + ``display_name`` + ``project_id``), downstream ``i2v`` and
-    ``i2i`` jobs automatically bind it in-place (zero re-upload, with local file
-    fallback) and inherit the upstream profile + project_id.
+    When an upstream image or video job produced a catalogued asset in the same project
+    (``media_id`` + ``project_id``), downstream ``i2v``, ``i2i``, and ``r2v``
+    (``reference_videos``) jobs automatically bind it in-place (zero re-upload, with
+    local file fallback) and inherit the upstream profile + project_id.
 
     Returns ``(resolved_payload, inferred_profile)``.
     """
     payload = dict(job.payload)
     inferred_profile = _materialize_frame_refs(payload, job, dep_jobs)
-    explicit_project = payload.get("project_id")
 
     for key in _LIST_REF_FIELDS:
         raw = payload.get(key)
         if not isinstance(raw, list):
             continue
         entries = cast("list[object]", raw)
-        if (
-            job.kind == "image"
-            and key == "ref_paths"
-            and entries
-            and all(is_job_ref(e) for e in entries)
-        ):
-            assets = [
-                _upstream_in_project_asset(_lookup_dep(dep_jobs, str(e), key), key) for e in entries
-            ]
-            if all(a is not None for a in assets):
-                typed_assets = [a for a in assets if a is not None]
-                projs = {a[2] for a in typed_assets}
-                profs = {a[5] for a in typed_assets}
-                if (
-                    len(projs) == 1
-                    and len(profs) == 1
-                    and (not explicit_project or str(explicit_project) in projs)
-                    and (not inferred_profile or inferred_profile in profs)
-                ):
-                    proj_id = next(iter(projs))
-                    up_profile = next(iter(profs))
-                    existing_refs = list(payload.get("refs") or [])
-                    ref_meta: dict[str, dict[str, str]] = dict(payload.get("ref_meta") or {})
-                    for media_id, display_name, pid, local_path, sha, _prof in typed_assets:
-                        existing_refs.append(media_id)
-                        ref_meta[media_id] = {
-                            "display_name": display_name,
-                            "local_path": local_path,
-                            "local_sha256": sha,
-                            "flow_project_id": pid,
-                        }
-                    payload["refs"] = existing_refs
-                    payload["ref_meta"] = ref_meta
-                    payload.pop(key, None)
-                    if not payload.get("project_id"):
-                        payload["project_id"] = proj_id
-                        explicit_project = proj_id
-                    inferred_profile = up_profile
-                    continue
+        if key == "reference_videos":
+            resolved_vids, vid_prof = _materialize_video_ref_list(
+                entries, dep_jobs, payload, job.preferred_profile
+            )
+            payload[key] = resolved_vids
+            inferred_profile = inferred_profile or vid_prof
+            continue
+        if job.kind == "image" and key == "ref_paths":
+            reused, img_prof = _try_reuse_in_project_image_refs(
+                entries,
+                dep_jobs,
+                payload,
+                key=key,
+                explicit_project=payload.get("project_id"),
+                inferred_profile=inferred_profile,
+            )
+            if reused:
+                inferred_profile = img_prof
+                continue
         payload[key] = [
             _first_output_path(_lookup_dep(dep_jobs, str(e), key), key) if is_job_ref(e) else e
             for e in entries
@@ -428,7 +499,11 @@ def _infer_upscale_task_type(
 def _infer_video_mode(item: dict[str, Any]) -> str:
     if item.get("start_image") or item.get("initial_frame") or item.get("end_image"):
         return "i2v"
-    if item.get("reference_images") or item.get("reference_entities"):
+    if (
+        item.get("reference_images")
+        or item.get("reference_videos")
+        or item.get("reference_entities")
+    ):
         return "r2v"
     return "t2v"
 
@@ -481,6 +556,7 @@ def _extract_video_payload(item: dict[str, Any], mode: str) -> dict[str, Any]:
         "duration",
         "max_credits",
         "reference_images",
+        "reference_videos",
         "reference_entities",
         "reference_entity_names",
         "project_id",

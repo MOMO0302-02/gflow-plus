@@ -230,6 +230,7 @@ class SubmitObserveMixin(MentionMixin):
         expect_media_id: str | None = None,
         expect_end_media_id: str | None = None,
         expect_reference_ids: tuple[str, ...] = (),
+        expect_video_ref_ids: tuple[str, ...] = (),
         submit_rpcs: tuple[str, ...] = SUBMIT_RPCS,
         submit_selector: str | None = None,
         request_check: Callable[[str, str], GFlowError | None] | None = None,
@@ -312,6 +313,7 @@ class SubmitObserveMixin(MentionMixin):
                         expect_media_id=expect_media_id,
                         expect_end_media_id=expect_end_media_id,
                         expect_reference_ids=expect_reference_ids,
+                        expect_video_ref_ids=expect_video_ref_ids,
                     )
                 except Exception:  # noqa: BLE001 - a listener must not raise; the route
                     return  # guard runs the same check and aborts the submit on failure
@@ -508,6 +510,7 @@ class SubmitObserveMixin(MentionMixin):
                         expect_media_id=expect_media_id,
                         expect_end_media_id=expect_end_media_id,
                         expect_reference_ids=expect_reference_ids,
+                        expect_video_ref_ids=expect_video_ref_ids,
                     )
                     if rpcid is not None and rpcid in submit_rpcs
                     else None
