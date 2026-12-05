@@ -771,9 +771,12 @@ class FakePage:
 
             loc.filter = _filter  # type: ignore[method-assign]
             return loc
-        if css == "button":
+        if css in ("button", "button:not(.aspect-ratio-menu-trigger)"):
             # only ever narrowed by a ligature: arrow_drop_down (model) or arrow_forward (submit)
             return _ButtonLocator(self)
+        if css == "button.aspect-ratio-menu-trigger":
+            # This fake is the legacy pane: aspect radios, no 2026-12 aspect menu.
+            return FakeLocator(self, "aspect_menu_trigger", [])
         if css == "[role='radiogroup'], [role='menuitem']":
             # `_close_pane` narrows to overlays that are OURS — the settings pane and the
             # model menu — so a snackbar or tooltip in the same CDK container is left

@@ -299,7 +299,11 @@ async def _visible_model_picker(page: Page, pane: Any, *, what: str) -> Any:
     its text read: that text "matched" the requested model, so the run went on and billed
     whatever Flow had bound (#788). A hidden control is refused, never read.
     """
-    button = pane.locator("button").filter(has=_ligature(page, "arrow_drop_down")).first
+    button = (
+        pane.locator(f"button:not({ASPECT_MENU_TRIGGER_CLASS})")
+        .filter(has=_ligature(page, "arrow_drop_down"))
+        .first
+    )
     try:
         await button.wait_for(state="visible", timeout=4000)
     except Exception:
@@ -522,6 +526,22 @@ IMAGE_ASPECT_LIGATURE: dict[ImageAspect, str] = {
 #: 2026-09-17, when ``crop_portrait`` (3:4) appeared between ``crop_square`` and
 #: ``crop_9_16`` (scripts/dev/spike_migrated_aspect_radios.py, #864).
 IMAGE_ASPECT_LIGATURE_MEASURED: frozenset[ImageAspect] = frozenset(IMAGE_ASPECT_LIGATURE)
+
+#: 2026-12-04/05 rollout: the image pane's aspect radios became a menu behind a second
+#: ``arrow_drop_down`` button that renders BEFORE the model picker, so "the first
+#: arrow_drop_down button" opened the aspect menu and the model wait timed out
+#: (scripts/dev/spike_image_model_menu.py). Entries are ``menuitemradio`` buttons
+#: whose text starts with the locale-invariant ratio ("9:16 故事"); the trigger reads
+#: the bound ratio back. The video pane kept its radios.
+ASPECT_MENU_TRIGGER_CLASS = ".aspect-ratio-menu-trigger"
+MENU_ITEM_RADIO = "[role='menuitemradio']"
+IMAGE_ASPECT_MENU_RATIO: dict[ImageAspect, str] = {
+    ImageAspect.LANDSCAPE: "16:9",
+    ImageAspect.PORTRAIT: "9:16",
+    ImageAspect.SQUARE: "1:1",
+    ImageAspect.LANDSCAPE_FOUR_THREE: "4:3",
+    ImageAspect.PORTRAIT_THREE_FOUR: "3:4",
+}
 IMAGE_MODEL_MENU_MATCHERS: dict[ImageModel, ModelMenuMatcher] = {
     # Exact enough to exclude the separate "Nano Banana 2 Lite" entry without
     # depending on the decorative banana glyph that precedes both live labels.
