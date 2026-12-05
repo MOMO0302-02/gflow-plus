@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-05
+
+### Fixed
+
+- **Eliminated asyncio event-loop starvation under large queued batches (100% CPU hang)**:
+  - Replaced per-job `while ...: await asyncio.sleep(0.5)` busy-polling in `PoolJobManager._acquire_profile` with an O(1) event-driven FIFO `LaneWaitQueue` backed by a single shared monitor coroutine and baton-relay wakeup (prevents head-of-line blocking for pinned/excluded jobs without thundering herds).
+  - Wired synchronous state-change notifications from `AccountPoolScheduler` (`release_lane`, `release_submit_gate`, `mark_busy`, `set_disabled`, `clear_cooldown`, `refresh_credits`, `record_attempt`) and shared a single `snapshot_health()` call across `pick_profile` + `lane_cooldown_wait`.
+  - Updated `PlusStateStore` to set `PRAGMA journal_mode=WAL` once during `__init__`, use lightweight read-only connections without write-transaction wrappers for reads, and check cancellation via single-column `get_job_status()`.
+  - Measured on a 347-job backlog: event-loop polling overhead dropped from **2,710.6 ms / 0.5s (542% CPU saturation)** to **2.24 ms / 0.5s (0.45%)**; live MCP process CPU dropped from **91.4%** to **1.1%**, eliminating 12–20 min `jHPbke`/`ogiZ0b` timeouts caused by starved Playwright callbacks.
+
 ## [1.6.0] - 2026-12-05
 
 ### Added
