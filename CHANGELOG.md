@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-05
+
+### Added
+
+- **All 14 `flow.google.com` image aspect ratios supported**:
+  - Adds `2:3`, `3:2`, `4:5`, `5:4`, `21:9`, `1:4`, `4:1`, `1:8`, and `8:1` alongside the 5 classic ratios (`9:16`, `16:9`, `1:1`, `4:3`, `3:4`) across the domain enum, `ogiZ0b` direct frame builder (measured `entry[4]` wire values `1`–`14`), CLI `--aspect` choices, MCP tools/resources, and docs.
+  - Fails fast before browser launch when any of the 9 menu-only ratios is paired with a model other than `nano2` (Flow hides the model picker and locks Nano Banana 2.1 / `BELUGA` for them) or requested on routes that never offered the menu (legacy 5-radio panes, `labs.google`, agent-only composer, agentic driver).
+
+### Fixed
+
+- **Migrated image settings pane (2026-12 Flow UI rollout)**:
+  - Skips the new `.aspect-ratio-menu-trigger` dropdown when locating the image model picker so `_select_image_model` no longer opens the aspect menu and times out waiting for `[role='menuitem']`.
+  - Binds image aspect ratios through the new `menuitemradio` aspect menu with read-back (retaining the legacy radio fallback for unmigrated accounts), and binds aspect *before* model so a previously bound menu-only ratio restores the model picker cleanly.
+  - Wraps pre-submit timeouts in image model and aspect menu selection as `UiSelectorDriftError(charged="no")` instead of leaving pooled jobs `indeterminate`.
+
 ## [1.5.0] - 2026-12-02
 
 ### Added
