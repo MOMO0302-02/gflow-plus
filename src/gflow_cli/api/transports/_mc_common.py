@@ -541,6 +541,15 @@ IMAGE_ASPECT_MENU_RATIO: dict[ImageAspect, str] = {
     ImageAspect.SQUARE: "1:1",
     ImageAspect.LANDSCAPE_FOUR_THREE: "4:3",
     ImageAspect.PORTRAIT_THREE_FOUR: "3:4",
+    ImageAspect.PORTRAIT_TWO_THREE: "2:3",
+    ImageAspect.LANDSCAPE_THREE_TWO: "3:2",
+    ImageAspect.PORTRAIT_FOUR_FIVE: "4:5",
+    ImageAspect.LANDSCAPE_FIVE_FOUR: "5:4",
+    ImageAspect.LANDSCAPE_TWENTY_ONE_NINE: "21:9",
+    ImageAspect.PORTRAIT_ONE_FOUR: "1:4",
+    ImageAspect.LANDSCAPE_FOUR_ONE: "4:1",
+    ImageAspect.PORTRAIT_ONE_EIGHT: "1:8",
+    ImageAspect.LANDSCAPE_EIGHT_ONE: "8:1",
 }
 IMAGE_MODEL_MENU_MATCHERS: dict[ImageModel, ModelMenuMatcher] = {
     # Exact enough to exclude the separate "Nano Banana 2 Lite" entry without
@@ -672,10 +681,10 @@ def _unported_image_form(request: GenerateImageRequest) -> str | None:
         return "Agent instructions"
     if request.model not in IMAGE_MODEL_MENU_MATCHERS:
         return f"the {request.model.value} model"
-    if request.aspect not in IMAGE_ASPECT_LIGATURE_MEASURED:
-        # Every aspect gflow knows is measured today (#864). Kept so a new aspect
-        # added to the enum is refused as unported (exit 36), never left to miss its
-        # radio and report frontend drift (exit 23) about a frontend behaving fine.
+    if request.aspect not in IMAGE_ASPECT_MENU_RATIO:
+        # Every aspect gflow knows has a menu entry today. Kept so a new aspect added to
+        # the enum is refused as unported (exit 36), never left to miss its entry and
+        # report frontend drift (exit 23) about a frontend behaving fine.
         return f"the {request.aspect.value} aspect ratio"
     return None
 

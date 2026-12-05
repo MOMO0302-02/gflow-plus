@@ -70,6 +70,18 @@ class Aspect(StrEnum):
     LANDSCAPE_FOUR_THREE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE"
     # inferred by naming pattern; verify on first capture
     PORTRAIT_THREE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"
+    # The 2026-12 flow.google.com aspect menu's other nine ratios (MENU_ONLY_ASPECTS).
+    # Flow sends them as integers (frame_builder._ASPECT_WIRE), so these strings are
+    # gflow's names only: no labs ``imageAspectRatio`` value was ever measured for them.
+    PORTRAIT_TWO_THREE = "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"
+    LANDSCAPE_THREE_TWO = "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"
+    PORTRAIT_FOUR_FIVE = "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"
+    LANDSCAPE_FIVE_FOUR = "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"
+    LANDSCAPE_TWENTY_ONE_NINE = "IMAGE_ASPECT_RATIO_LANDSCAPE_TWENTY_ONE_NINE"
+    PORTRAIT_ONE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"
+    LANDSCAPE_FOUR_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"
+    PORTRAIT_ONE_EIGHT = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"
+    LANDSCAPE_EIGHT_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"
 
     @classmethod
     def from_cli(cls, cli: str | None) -> Aspect:
@@ -175,8 +187,57 @@ _ASPECT_FROM_CLI: Mapping[str, Aspect] = MappingProxyType(
         "1:1": Aspect.SQUARE,
         "4:3": Aspect.LANDSCAPE_FOUR_THREE,
         "3:4": Aspect.PORTRAIT_THREE_FOUR,
+        "2:3": Aspect.PORTRAIT_TWO_THREE,
+        "3:2": Aspect.LANDSCAPE_THREE_TWO,
+        "4:5": Aspect.PORTRAIT_FOUR_FIVE,
+        "5:4": Aspect.LANDSCAPE_FIVE_FOUR,
+        "21:9": Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+        "1:4": Aspect.PORTRAIT_ONE_FOUR,
+        "4:1": Aspect.LANDSCAPE_FOUR_ONE,
+        "1:8": Aspect.PORTRAIT_ONE_EIGHT,
+        "8:1": Aspect.LANDSCAPE_EIGHT_ONE,
     },
 )
+
+#: Ratios only flow.google.com's 2026-12 image aspect MENU offers. Selecting one hides the
+#: model picker and binds Nano Banana 2.1 (every route-aborted ogiZ0b capture carried
+#: BELUGA, scripts/dev/spike_image_aspect_wire.py, 2026-12-05), so they run with ``nano2``
+#: only, and nowhere but that composer: the legacy radios, labs, the agent-only composer
+#: and the agentic driver never offered them.
+MENU_ONLY_ASPECTS: frozenset[Aspect] = frozenset(
+    {
+        Aspect.PORTRAIT_TWO_THREE,
+        Aspect.LANDSCAPE_THREE_TWO,
+        Aspect.PORTRAIT_FOUR_FIVE,
+        Aspect.LANDSCAPE_FIVE_FOUR,
+        Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+        Aspect.PORTRAIT_ONE_FOUR,
+        Aspect.LANDSCAPE_FOUR_ONE,
+        Aspect.PORTRAIT_ONE_EIGHT,
+        Aspect.LANDSCAPE_EIGHT_ONE,
+    }
+)
+
+
+def aspect_ratio_label(aspect: Aspect) -> str:
+    """The ``W:H`` string a user passes for ``aspect``."""
+    return next(ratio for ratio, value in _ASPECT_FROM_CLI.items() if value is aspect)
+
+
+def refuse_menu_only_aspect(aspect: Aspect, *, route: str) -> None:
+    """Refuse, before anything is sent, a menu-only ratio on a route that never offered it."""
+    if aspect not in MENU_ONLY_ASPECTS:
+        return
+    from gflow_cli.errors import ConfigurationError  # noqa: PLC0415 - keeps this module import-light
+
+    raise ConfigurationError(
+        detail=(
+            f"the {aspect_ratio_label(aspect)} aspect ratio exists only in flow.google.com's "
+            f"image aspect menu; {route} does not offer it"
+        ),
+        remediation_hint="Use 9:16, 16:9, 1:1, 4:3 or 3:4 here, or generate on flow.google.com.",
+    )
+
 
 _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
     {
@@ -553,6 +614,13 @@ class GenerateImageRequest:
             raise ValueError(
                 msg,
             )
+        if self.aspect in MENU_ONLY_ASPECTS and self.model is not Model.NARWHAL:
+            msg = (
+                f"the {aspect_ratio_label(self.aspect)} aspect ratio runs on Nano Banana 2.1 "
+                f"only (Flow hides the model picker for it); use --model nano2, not "
+                f"{self.model.value}"
+            )
+            raise ValueError(msg)
 
 
 def _client_context(*, project_id: str, recaptcha_token: str, session_id: str) -> dict[str, Any]:
@@ -586,6 +654,7 @@ def _build_batch_generate_images_body(
     attach a freshly minted token via ``dataclasses.replace(req,
     recaptcha_token=token)`` before calling this function.
     """
+    refuse_menu_only_aspect(req.aspect, route="the labs batchGenerateImages REST path")
     cc = _client_context(
         project_id=project_id,
         recaptcha_token=req.recaptcha_token,

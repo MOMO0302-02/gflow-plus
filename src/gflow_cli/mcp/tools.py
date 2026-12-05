@@ -1056,7 +1056,8 @@ def _validate_image_ui_and_thinking(
         "Models: nano2 (Nano Banana 2.1, fast; 'nano2.1' also accepted), "
         "nano2-lite (Nano Banana 2 Lite), "
         "nano-pro (Nano Banana Pro), image4 (Imagen 4, no longer in Flow's menu). "
-        "Aspects: 1:1, 9:16, 16:9, 4:3, 3:4. "
+        "Aspects: 1:1, 9:16, 16:9, 4:3, 3:4; on flow.google.com also 2:3, 3:2, 4:5, 5:4, "
+        "21:9, 1:4, 4:1, 1:8 and 8:1 (nano2 only: Flow locks Nano Banana 2.1 for them). "
         "The prompt supports @AssetName mentions to tag saved project characters/assets by name "
         "(resolves to referenceEntities/referenceImages). Reference a SAVED named asset via "
         "@Name; reference an arbitrary one-off image via reference_images. See "
@@ -1102,7 +1103,8 @@ async def gflow_generate_image(
             one-off image. See ``docs/REFERENCE_STRATEGIES.md``.
         model: Model to use — 'nano2' (Nano Banana 2.1; 'nano2.1' also accepted), 'nano2-lite',
             'nano-pro', or 'image4'.
-        aspect: Aspect ratio — '1:1', '9:16', '16:9', '4:3', '3:4'.
+        aspect: Aspect ratio — '1:1', '9:16', '16:9', '4:3', '3:4'; on flow.google.com
+            also '2:3', '3:2', '4:5', '5:4', '21:9', '1:4', '4:1', '1:8', '8:1' (nano2 only).
         count: Number of images to generate (1-4).
         reference_images: Optional list of reference images for image-to-image generation.
             Can be local file paths or UUIDs of previously uploaded assets.

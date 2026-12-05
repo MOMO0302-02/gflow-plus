@@ -28,6 +28,17 @@ _ASPECT_WIRE: dict[Aspect, int] = {
     Aspect.LANDSCAPE: 3,
     Aspect.PORTRAIT_THREE_FOUR: 4,
     Aspect.LANDSCAPE_FOUR_THREE: 5,
+    # The 2026-12 aspect menu's other nine: every one captured route-aborted from Flow's
+    # own submit (scripts/dev/spike_image_aspect_wire.py, 2026-12-05; 1-5 re-confirmed).
+    Aspect.PORTRAIT_TWO_THREE: 6,
+    Aspect.LANDSCAPE_THREE_TWO: 7,
+    Aspect.PORTRAIT_FOUR_FIVE: 8,
+    Aspect.LANDSCAPE_FIVE_FOUR: 9,
+    Aspect.LANDSCAPE_TWENTY_ONE_NINE: 10,
+    Aspect.PORTRAIT_ONE_FOUR: 11,
+    Aspect.LANDSCAPE_FOUR_ONE: 12,
+    Aspect.PORTRAIT_ONE_EIGHT: 13,
+    Aspect.LANDSCAPE_EIGHT_ONE: 14,
 }
 
 

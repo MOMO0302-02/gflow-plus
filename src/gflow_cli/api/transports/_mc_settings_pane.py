@@ -16,9 +16,9 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.credit_cap import enforce_credit_cap, parse_credit_quote
+from gflow_cli.api.image import MENU_ONLY_ASPECTS, ThinkingLevel
 from gflow_cli.api.image import Aspect as ImageAspect
 from gflow_cli.api.image import Model as ImageModel
-from gflow_cli.api.image import ThinkingLevel
 from gflow_cli.api.model_catalog import retires_on
 from gflow_cli.api.transports._mc_common import (
     AGENT_MODE_REMEDIATION,
@@ -193,10 +193,17 @@ class SettingsPaneMixin(EditorGateMixin):
         pane = await self._open_pane(page)
         try:
             await self._select(page, pane, axis="mode", lig="image")
-            await self._select_image_model(page, pane, request.model)
+            # Aspect FIRST: a menu-only ratio still bound from an earlier run hides the
+            # model picker, which only reappears once a classic ratio is picked.
+            await self._select_image_aspect(page, pane, request.aspect)
+            if request.aspect in MENU_ONLY_ASPECTS:
+                # Flow hides the picker and binds Nano Banana 2.1; the request already
+                # refused any other model, and the ogiZ0b guard checks the wire token.
+                log.info("migrated.image_model_locked_by_aspect", aspect=request.aspect.value)
+            else:
+                await self._select_image_model(page, pane, request.model)
             if request.thinking_level is not None:
                 await self._select_image_thinking_level(page, pane, request.thinking_level)
-            await self._select_image_aspect(page, pane, request.aspect)
             await self._select(page, pane, axis="count", text=f"x{request.count}")
             log.info(
                 "migrated.image_settings_applied",
@@ -599,6 +606,14 @@ class SettingsPaneMixin(EditorGateMixin):
         """Bind the image aspect: the 2026-12 menu when rendered, else the legacy radios."""
         trigger = pane.locator(f"button{ASPECT_MENU_TRIGGER_CLASS}")
         if not await trigger.count():
+            if aspect not in IMAGE_ASPECT_LIGATURE:
+                raise ConfigurationError(
+                    detail=(
+                        f"this account's Flow still shows the five-ratio image pane, which "
+                        f"has no {IMAGE_ASPECT_MENU_RATIO[aspect]} option"
+                    ),
+                    remediation_hint="Use 9:16, 16:9, 1:1, 4:3 or 3:4 on this account.",
+                )
             await self._select(page, pane, axis="aspect", lig=IMAGE_ASPECT_LIGATURE[aspect])
             return
         ratio = IMAGE_ASPECT_MENU_RATIO[aspect]

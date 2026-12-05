@@ -51,8 +51,8 @@ from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api.credit_cap import parse_credit_quote
 from gflow_cli.api.dto import GeneratedImage
+from gflow_cli.api.image import MENU_ONLY_ASPECTS, ThinkingLevel, aspect_ratio_label
 from gflow_cli.api.image import Aspect as ImageAspect
-from gflow_cli.api.image import ThinkingLevel
 from gflow_cli.api.transports._mc_common import (
     AGENT_PANEL,
     AGENT_PANEL_OPEN,
@@ -250,13 +250,8 @@ FINISHED_VIDEO_TILE = "flow-video-tile:not(:has(flow-pending-tile))"
 #: `/asb/` clips redirect to Google's video CDN (measured: `*.googlevideo.com`).
 _VIDEO_REDIRECT_HOST = "googlevideo.com"
 
-_IMAGE_ASPECT_LABEL = {
-    ImageAspect.PORTRAIT: "9:16",
-    ImageAspect.LANDSCAPE: "16:9",
-    ImageAspect.SQUARE: "1:1",
-    ImageAspect.LANDSCAPE_FOUR_THREE: "4:3",
-    ImageAspect.PORTRAIT_THREE_FOUR: "3:4",
-}
+# The agent-only pane's five ratios: none of the 2026-12 menu-only ones.
+_IMAGE_ASPECT_LABEL = {a: aspect_ratio_label(a) for a in ImageAspect if a not in MENU_ONLY_ASPECTS}
 _VIDEO_ASPECT_LABEL = {Aspect.PORTRAIT: "9:16", Aspect.LANDSCAPE: "16:9"}
 
 
@@ -1746,6 +1741,8 @@ def unported_image(request: GenerateImageRequest) -> str | None:
         return "Agent instructions"
     if request.model not in IMAGE_MODEL_MENU_MATCHERS:
         return f"the {request.model.value} model"
+    if request.aspect not in _IMAGE_ASPECT_LABEL:
+        return f"the {request.aspect.value} aspect ratio"
     if not 1 <= request.count <= 4:
         return f"a count of {request.count}"
     return None

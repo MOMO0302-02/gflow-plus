@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 
+from gflow_cli.api.image import refuse_menu_only_aspect
 from gflow_cli.errors import (
     ContentPolicyError,
     FlowAgentUiError,
@@ -709,6 +710,7 @@ class AgenticFlowUiDriver:
         :meth:`await_images` — threading the request's model / aspect straight
         into the built ``GeneratedImage`` DTOs.
         """
+        refuse_menu_only_aspect(request.aspect, route="the labs agentic composer")
         aspect = _ASPECT_PROMPT_LABEL.get(str(request.aspect))
         await self.send_prompt(
             page, request.prompt, out_dir=out_dir, count=request.count, aspect=aspect

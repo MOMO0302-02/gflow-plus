@@ -96,12 +96,15 @@ class ClassicFlowUiDriver:
         same way :meth:`UiAutomationTransport._generate_images_locked` does,
         then delegates to :meth:`UiAutomationTransport._configure_generation_settings`.
         """
+        from gflow_cli.api.image import refuse_menu_only_aspect  # noqa: PLC0415
         from gflow_cli.api.transports.ui_automation import (  # noqa: PLC0415
             UiAutomationTransport,
             aspect_cli_from_enum,
         )
 
         aspect_cli = aspect_cli_from_enum(request.aspect)
+        if aspect_cli is None:
+            refuse_menu_only_aspect(request.aspect, route="the labs classic composer")
         await UiAutomationTransport._configure_generation_settings(  # type: ignore[reportPrivateUsage]
             page,
             aspect_cli,

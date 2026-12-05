@@ -149,12 +149,12 @@ class TestBatchConfigValidation:
     def test_invalid_aspect_ratio_raises_with_valid_list(self, tmp_path: Path) -> None:
         path = _write_config(
             tmp_path,
-            {"prompts": [{"text": "x", "aspect_ratio": "21:9"}]},
+            {"prompts": [{"text": "x", "aspect_ratio": "7:3"}]},
         )
         with pytest.raises(ConfigurationError) as exc:
             BatchConfig.from_json_path(path)
         msg = str(exc.value)
-        assert "21:9" in msg
+        assert "7:3" in msg
         assert "9:16" in msg  # valid options listed
 
     def test_invalid_model_raises_with_valid_list(self, tmp_path: Path) -> None:

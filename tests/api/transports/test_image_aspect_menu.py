@@ -118,3 +118,100 @@ async def test_an_aspect_that_never_reads_back_is_refused_uncharged(
     with pytest.raises(UiSelectorDriftError, match="reads '16:9'") as ei:
         await MigratedComposer()._select_image_aspect(page, pane, ImageAspect.PORTRAIT)  # noqa: SLF001
     assert ei.value.charged == "no"
+
+
+# --- the 14 ratios of the 2026-12 menu ---------------------------------------------------
+
+#: ``ogiZ0b`` ``entry[4]`` per ratio, route-aborted from Flow's own submit on 2026-12-05
+#: (scripts/dev/spike_image_aspect_wire.py); every capture carried model ``BELUGA``.
+_MEASURED_WIRE = {
+    "1:1": 1, "9:16": 2, "16:9": 3, "3:4": 4, "4:3": 5, "2:3": 6, "3:2": 7,
+    "4:5": 8, "5:4": 9, "21:9": 10, "1:4": 11, "4:1": 12, "1:8": 13, "8:1": 14,
+}  # fmt: skip
+_CLASSIC = {"1:1", "9:16", "16:9", "3:4", "4:3"}
+
+
+def test_every_menu_ratio_is_accepted_and_maps_to_its_measured_wire_int() -> None:
+    from gflow_cli.api.image import aspect_choices
+    from gflow_cli.api.transports.frame_builder import _ASPECT_WIRE  # noqa: PLC2701
+
+    assert set(aspect_choices()) == set(_MEASURED_WIRE)
+    for ratio, wire in _MEASURED_WIRE.items():
+        aspect = ImageAspect.from_cli(ratio)
+        assert _ASPECT_WIRE[aspect] == wire, ratio
+        assert _mc_common.IMAGE_ASPECT_MENU_RATIO[aspect] == ratio
+
+
+def test_menu_only_ratios_are_exactly_the_nine_new_ones() -> None:
+    from gflow_cli.api.image import MENU_ONLY_ASPECTS
+
+    assert {r for r in _MEASURED_WIRE if ImageAspect.from_cli(r) in MENU_ONLY_ASPECTS} == (
+        set(_MEASURED_WIRE) - _CLASSIC
+    )
+
+
+@pytest.mark.parametrize("model", [ImageModel.GEM_PIX_2, ImageModel.HARBOR_SEAL])
+def test_a_menu_only_ratio_with_another_model_is_refused_up_front(model: ImageModel) -> None:
+    from gflow_cli.api.image import GenerateImageRequest
+
+    with pytest.raises(ValueError, match=r"21:9 aspect ratio runs on Nano Banana 2\.1 only"):
+        GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("21:9"), model=model)
+    GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("21:9"), model=ImageModel.NARWHAL)
+
+
+def _settings_composer() -> tuple[MigratedComposer, list[str]]:
+    calls: list[str] = []
+    composer = MigratedComposer()
+
+    async def record(name: str, *_: Any, **kw: Any) -> None:
+        calls.append(f"{name}:{kw.get('axis', '')}")
+
+    composer._open_pane = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]  # noqa: SLF001
+    composer._close_pane = AsyncMock()  # type: ignore[method-assign]  # noqa: SLF001
+    composer._select = lambda *a, **kw: record("select", *a, **kw)  # type: ignore[method-assign]  # noqa: SLF001
+    composer._select_image_aspect = lambda *a, **kw: record("aspect", *a, **kw)  # type: ignore[method-assign]  # noqa: SLF001
+    composer._select_image_model = lambda *a, **kw: record("model", *a, **kw)  # type: ignore[method-assign]  # noqa: SLF001
+    return composer, calls
+
+
+@pytest.mark.asyncio
+async def test_the_aspect_is_bound_before_the_model() -> None:
+    from gflow_cli.api.image import GenerateImageRequest
+
+    composer, calls = _settings_composer()
+    await composer.apply_image_settings(MagicMock(), GenerateImageRequest(prompt="x"))
+    assert calls == ["select:mode", "aspect:", "model:", "select:count"]
+
+
+@pytest.mark.asyncio
+async def test_a_menu_only_ratio_never_touches_the_hidden_model_picker() -> None:
+    from gflow_cli.api.image import GenerateImageRequest
+
+    composer, calls = _settings_composer()
+    request = GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("8:1"))
+    await composer.apply_image_settings(MagicMock(), request)
+    assert calls == ["select:mode", "aspect:", "select:count"]
+
+
+@pytest.mark.asyncio
+async def test_a_menu_only_ratio_on_a_legacy_pane_is_refused() -> None:
+    from gflow_cli.errors import ConfigurationError
+
+    page, pane, _, _ = _aspect_page([], present=False)
+    with pytest.raises(ConfigurationError, match="five-ratio image pane"):
+        await MigratedComposer()._select_image_aspect(  # noqa: SLF001
+            page, pane, ImageAspect.from_cli("4:5")
+        )
+
+
+def test_routes_that_never_offered_the_menu_refuse_its_ratios() -> None:
+    from gflow_cli.api.image import GenerateImageRequest, _build_batch_generate_images_body  # noqa: PLC2701
+    from gflow_cli.api.transports.agent_only_composer import unported_image
+    from gflow_cli.errors import ConfigurationError
+
+    request = GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("3:2"))
+    assert unported_image(request) == f"the {request.aspect.value} aspect ratio"
+    with pytest.raises(ConfigurationError, match="3:2 aspect ratio exists only"):
+        _build_batch_generate_images_body(
+            request, project_id="p", batch_id="b", seed=1, session_id="s"
+        )

@@ -131,7 +131,7 @@ For the full 10-minute walkthrough with troubleshooting and multi-account setup,
 
 For the three models Flow retires on 2026-12-05, use `veo-lite` or `omni-1.2` instead ([known issue](KNOWN_ISSUES.md#flow-retires-omni-11-flash-veo-31-fast-and-veo-31-quality-on-2026-12-05)).
 
-Video comes in 16:9 and 9:16; images in 16:9, 4:3, 1:1, 3:4 and 9:16. Which models and durations your account sees depends on your Flow plan; `gflow capabilities` reports what this install can drive.
+Video comes in 16:9 and 9:16; images in 16:9, 4:3, 1:1, 3:4 and 9:16, and on flow.google.com also 2:3, 3:2, 4:5, 5:4, 21:9, 1:4, 4:1, 1:8 and 8:1 with `nano2` (Flow locks Nano Banana 2.1 for those). Which models and durations your account sees depends on your Flow plan; `gflow capabilities` reports what this install can drive.
 
 ## How does gflow-cli protect my Flow credits and my account?
 

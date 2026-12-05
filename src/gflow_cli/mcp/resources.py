@@ -83,7 +83,8 @@ Generate images using Google Flow's image models.
 - **Models:** nano2 (Nano Banana 2.1, fastest; `nano2.1` also accepted), nano2-lite
   (Nano Banana 2 Lite), nano-pro (Nano Banana Pro), image4 (Imagen 4, no longer in
   Flow's menu)
-- **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4
+- **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4; on flow.google.com also 2:3, 3:2, 4:5, 5:4,
+  21:9, 1:4, 4:1, 1:8, 8:1 (nano2 only: Flow locks Nano Banana 2.1 for them)
 - **Count:** 1-4 images per call
 
 ### gflow_generate_video

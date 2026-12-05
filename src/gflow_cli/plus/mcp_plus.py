@@ -31,7 +31,13 @@ PLUS_SPEND_TOOLS: tuple[str, ...] = (
 )
 
 _ImageAspect = Annotated[
-    str, Field(description="Aspect ratio: 9:16 (portrait), 16:9, 1:1, 4:3 or 3:4.")
+    str,
+    Field(
+        description=(
+            "Aspect ratio: 9:16 (portrait), 16:9, 1:1, 4:3 or 3:4; also 2:3, 3:2, 4:5, 5:4, "
+            "21:9, 1:4, 4:1, 1:8 or 8:1 with model nano2 (Flow locks Nano Banana 2.1 for them)."
+        )
+    ),
 ]
 _VideoAspect = Annotated[str, Field(description="Aspect ratio: 9:16 (portrait) or 16:9.")]
 _ImageModel = Annotated[

@@ -142,19 +142,22 @@ def test_unported_image_forms_are_named_and_refused_pre_submit() -> None:
 
 
 def test_every_image_aspect_flow_renders_is_offered() -> None:
-    """All five of gflow's image aspects are served on flow.google.com.
+    """Every gflow image aspect is served on flow.google.com.
 
     The 2026-09-08 enumeration found four radios and 3:4 was refused (exit 36). The
     2026-09-17 re-enumeration (scripts/dev/spike_migrated_aspect_radios.py) found five:
-    ``crop_16_9, crop_landscape, crop_square, crop_portrait, crop_9_16``.
+    ``crop_16_9, crop_landscape, crop_square, crop_portrait, crop_9_16``. Since the
+    2026-12 rollout an aspect menu offers those five plus nine more
+    (scripts/dev/spike_image_model_menu.py); the legacy radios keep the original five.
     """
+    from gflow_cli.api.image import MENU_ONLY_ASPECTS
     from gflow_cli.api.transports.migrated_composer import (
         IMAGE_ASPECT_LIGATURE,
         IMAGE_ASPECT_LIGATURE_MEASURED,
         _unported_image_form,
     )
 
-    assert set(Aspect) == IMAGE_ASPECT_LIGATURE_MEASURED
+    assert set(Aspect) - MENU_ONLY_ASPECTS == IMAGE_ASPECT_LIGATURE_MEASURED
     assert IMAGE_ASPECT_LIGATURE[Aspect.PORTRAIT_THREE_FOUR] == "crop_portrait"
     for aspect in Aspect:
         assert _unported_image_form(_request(aspect=aspect)) is None, aspect
