@@ -19,6 +19,7 @@ import structlog
 
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
+from gflow_cli.plus.pool._lane_wait import LaneWaitQueue, probe_scheduler_availability
 from gflow_cli.plus.pool.executor import (
     check_existing_output,
     execute_via_worker,
@@ -49,7 +50,6 @@ _TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
 )
 _MAX_SAFE_WAIT_S = 35.0
 _LANE_POLL_S = 0.5
-_COOLDOWN_POLL_MAX_S = 5.0
 _JOB_POLL_S = 0.5
 
 
@@ -80,6 +80,13 @@ class PoolJobManager:
         self._owners = OwnerRegistry(self._store.db_path.parent / "plus_owners")
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._batch_projects: dict[tuple[str, str], str] = {}
+        self._lane_queue = LaneWaitQueue(
+            poll_interval_fn=lambda: _LANE_POLL_S,
+            probe_fn=lambda kinds: probe_scheduler_availability(self._scheduler, kinds),
+        )
+        self._scheduler.add_state_listener(
+            lambda all_waiters: self._lane_queue.notify(all_waiters=all_waiters)
+        )
 
     @property
     def scheduler(self) -> AccountPoolScheduler:
@@ -497,8 +504,7 @@ class PoolJobManager:
         }
 
     def _is_cancelled(self, job_id: str) -> bool:
-        current = self._store.get_job(job_id)
-        return current is not None and current.status == "cancelled"
+        return self._store.get_job_status(job_id) == "cancelled"
 
     async def _wait_dependencies(self, job: PoolJob) -> dict[str, PoolJob] | None:
         """Wait for all upstream dependencies; fail this job immediately if any fails."""
@@ -660,6 +666,29 @@ class PoolJobManager:
         if any(token in err_text for token in ("project not found", "no project found", "404")):
             self._batch_projects.pop(key, None)
 
+    def _has_free_lane_in(self, accounts: Sequence[Any], kind: JobKind) -> bool:
+        return any(
+            a.healthy and self._scheduler.can_schedule_profile_now(a.profile, a.egress_group, kind)
+            for a in accounts
+        )
+
+    async def _wait_for_lane_turn(
+        self,
+        job_id: str,
+        *,
+        kind: JobKind,
+        unfiltered: bool,
+        seen_epoch: int,
+    ) -> int | None:
+        """Sleep until woken by a lane/state signal; periodic wakeups only check cancellation."""
+        while not self._is_cancelled(job_id):
+            woken, epoch = await self._lane_queue.wait(
+                kind=kind, unfiltered=unfiltered, seen_epoch=seen_epoch
+            )
+            if woken:
+                return epoch
+        return None
+
     async def _acquire_profile(
         self,
         job_id: str,
@@ -670,8 +699,20 @@ class PoolJobManager:
         required_credits: int | None,
         pin_preferred: bool = False,
     ) -> tuple[str, str] | None:
-        """Pick an idle lane, waiting while an eligible lane is busy or cooling down."""
+        """Pick an idle lane via event-driven FIFO waiting (O(1) monitor, zero busy-polling)."""
+        unfiltered = (
+            preferred is None and not exclude and not pin_preferred and required_credits is None
+        )
+        seen_epoch = 0
+        if unfiltered and self._lane_queue.has_unfiltered_waiter(kind):
+            next_epoch = await self._wait_for_lane_turn(
+                job_id, kind=kind, unfiltered=True, seen_epoch=seen_epoch
+            )
+            if next_epoch is None:
+                return None
+            seen_epoch = next_epoch
         while not self._is_cancelled(job_id):
+            accounts = self._scheduler.snapshot_health()
             picked = self._scheduler.pick_profile(
                 kind,
                 preferred=preferred,
@@ -679,9 +720,12 @@ class PoolJobManager:
                 required_credits=required_credits,
                 allow_busy=False,
                 pin_preferred=pin_preferred,
+                accounts=accounts,
             )
             if picked is not None:
                 egress = self._scheduler.reserve_lane(picked, kind=kind)
+                if self._has_free_lane_in(accounts, kind):
+                    self._lane_queue.notify(all_waiters=False)
                 return picked, egress
             remaining = self._scheduler.lane_cooldown_wait(
                 kind,
@@ -689,10 +733,19 @@ class PoolJobManager:
                 exclude=exclude,
                 required_credits=required_credits,
                 pin_preferred=pin_preferred,
+                accounts=accounts,
             )
             if remaining is None:
                 return None
-            await asyncio.sleep(min(max(_LANE_POLL_S, remaining), _COOLDOWN_POLL_MAX_S))
+            if seen_epoch > 0 and self._has_free_lane_in(accounts, kind):
+                # This waiter could not use the freed lane (e.g. pinned/excluded); pass the baton.
+                self._lane_queue.wake_next(seen_epoch)
+            next_epoch = await self._wait_for_lane_turn(
+                job_id, kind=kind, unfiltered=unfiltered, seen_epoch=seen_epoch
+            )
+            if next_epoch is None:
+                return None
+            seen_epoch = next_epoch
         return None
 
     def _prepare_execution_payload(self, job: PoolJob, profile: str) -> dict[str, Any]:

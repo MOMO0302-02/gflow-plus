@@ -174,6 +174,11 @@ class _LaneScheduler:
         self._stagger_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_launch_ts: float = 0.0
+        self._state_listeners: list[Callable[[bool], None]] = []
+
+    def _notify_state_changed(self, *, all_waiters: bool = False) -> None:
+        for callback in list(self._state_listeners):
+            callback(all_waiters)
 
     @property
     def store(self) -> PlusStateStore:
@@ -209,6 +214,7 @@ class _LaneScheduler:
             self._busy_profiles.add(profile)
         else:
             self._busy_profiles.discard(profile)
+            self._notify_state_changed()
 
     def resolve_profile_proxy(
         self,
@@ -294,6 +300,7 @@ class _LaneScheduler:
                 self._egress_active.pop(egress_key, None)
             else:
                 self._egress_active[egress_key] = cur - 1
+            self._notify_state_changed()
 
     def release_lane(
         self,
@@ -323,6 +330,7 @@ class _LaneScheduler:
                 per_egress[profile] = cur_p - 1
             if not per_egress:
                 self._egress_active_profiles.pop(egress_key, None)
+        self._notify_state_changed()
 
     def note_egress_finished(self, egress_key: str, profile: str) -> None:
         """Record completion timestamp on ``egress_key`` for cross-account spacing."""
@@ -528,6 +536,10 @@ class _LaneScheduler:
 class AccountPoolScheduler(_LaneScheduler):
     """Coordinates profile health, account selection, and job outcome bookkeeping."""
 
+    def add_state_listener(self, callback: Callable[[bool], None]) -> None:
+        """Register a synchronous callback invoked when lane or account availability changes."""
+        self._state_listeners.append(callback)
+
     def _eligible_profiles(self) -> list[profile_store.ProfileMeta]:
         allow = self._settings.allowlist()
         block = self._settings.blocklist()
@@ -623,6 +635,7 @@ class AccountPoolScheduler(_LaneScheduler):
                 if m.cookies_present and not self.is_busy(m.name)
             ]
             await asyncio.gather(*(self._refresh_one(name, renew=renew) for name in idle))
+        self._notify_state_changed(all_waiters=True)
         return self.health_report()
 
     async def _refresh_one(self, name: str, *, renew: bool) -> None:
@@ -765,7 +778,9 @@ class AccountPoolScheduler(_LaneScheduler):
     def clear_cooldown(self, profile: str | None = None) -> int:
         """Clear cooldown state for one profile (and its egress group) or every stored profile."""
         if profile is None or profile == "*":
-            return self._store.clear_all_cooldowns()
+            cleared = self._store.clear_all_cooldowns()
+            self._notify_state_changed()
+            return cleared
         egress = self.egress_group(profile)
         self._store.upsert_account_state(profile, clear_cooldown=True, last_error="")
         self._store.upsert_egress_state(
@@ -774,6 +789,7 @@ class AccountPoolScheduler(_LaneScheduler):
             backoff_multiplier=1.0,
             consecutive_successes=0,
         )
+        self._notify_state_changed()
         return 1
 
     async def set_proxy(self, profile: str, proxy: str) -> str:
@@ -799,6 +815,7 @@ class AccountPoolScheduler(_LaneScheduler):
     def set_disabled(self, profile: str, *, disabled: bool) -> None:
         """Persist a manual disable/enable toggle for ``profile``."""
         self._store.upsert_account_state(profile, disabled=disabled)
+        self._notify_state_changed(all_waiters=disabled)
 
     async def renew_profile(self, profile: str) -> dict[str, Any]:
         """Headlessly renew one profile's session and refresh its credit balance."""
@@ -852,6 +869,7 @@ class AccountPoolScheduler(_LaneScheduler):
         required_credits: int | None = None,
         allow_busy: bool = False,
         pin_preferred: bool = False,
+        accounts: Sequence[AccountHealth] | None = None,
     ) -> str | None:
         """Select the best available profile for a job.
 
@@ -861,7 +879,8 @@ class AccountPoolScheduler(_LaneScheduler):
           accounts on the same IP; automatically fails over when that primary cools
           down or runs low on credits.
         """
-        candidates = [a for a in self.snapshot_health() if a.healthy and a.profile not in exclude]
+        snapshot = accounts if accounts is not None else self.snapshot_health()
+        candidates = [a for a in snapshot if a.healthy and a.profile not in exclude]
         if not allow_busy:
             candidates = [
                 a
@@ -932,11 +951,13 @@ class AccountPoolScheduler(_LaneScheduler):
         exclude: frozenset[str],
         required_credits: int | None,
         pin_preferred: bool,
+        accounts: Sequence[AccountHealth] | None = None,
     ) -> float | None:
         """Seconds until the first otherwise eligible account and egress can run."""
         now = self._clock()
         ready_at: list[float] = []
-        for account in self.snapshot_health():
+        snapshot = accounts if accounts is not None else self.snapshot_health()
+        for account in snapshot:
             egress_until = account.egress_cooldown_until or 0.0
             account_until = account.cooldown_until or 0.0
             if (
@@ -969,6 +990,7 @@ class AccountPoolScheduler(_LaneScheduler):
 
         if outcome.status == "succeeded":
             self._record_success(profile, outcome, kind, now, egress, eg_st, cur_mult, cur_streak)
+            self._notify_state_changed()
             return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
         decision = classify_failover(outcome, self._settings)
@@ -1029,6 +1051,7 @@ class AccountPoolScheduler(_LaneScheduler):
             cooldown_s=decision.cooldown_s,
             backoff_multiplier=new_mult,
         )
+        self._notify_state_changed(all_waiters=decision.cooldown_reason == "auth_required")
         return decision
 
     def _record_success(

@@ -72,19 +72,27 @@ def utc_now_iso() -> str:
 
 
 @contextmanager
-def _open(db_path: Path) -> Generator[sqlite3.Connection]:
-    """One transaction on a connection that is closed afterwards.
+def _open(
+    db_path: Path, *, init_wal: bool = False, readonly: bool = False
+) -> Generator[sqlite3.Connection]:
+    """One short-lived SQLite connection that is always closed afterwards.
 
     ``with sqlite3.connect(...)`` only commits; the connection lives on until GC, which
     leaks handles in a long-running MCP server and prints a ResourceWarning wherever
-    the collector happens to run.
+    the collector happens to run. WAL mode persists in the database header once set
+    during ``__init__``, so ordinary reads skip ``PRAGMA journal_mode=WAL`` and avoid
+    unnecessary write-lock contention.
     """
     con = sqlite3.connect(db_path, timeout=10.0)
     try:
         con.row_factory = sqlite3.Row
-        con.execute("PRAGMA journal_mode=WAL")
-        with con:
+        if init_wal:
+            con.execute("PRAGMA journal_mode=WAL")
+        if readonly:
             yield con
+        else:
+            with con:
+                yield con
     finally:
         con.close()
 
@@ -95,7 +103,7 @@ class PlusStateStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as con:
+        with self._connect(init_wal=True) as con:
             con.executescript(_SCHEMA_SQL)
             columns = {r["name"] for r in con.execute("PRAGMA table_info(plus_jobs)")}
             if "owner" not in columns:
@@ -147,20 +155,22 @@ class PlusStateStore:
     def db_path(self) -> Path:
         return self._db_path
 
-    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
-        return _open(self._db_path)
+    def _connect(
+        self, *, init_wal: bool = False, readonly: bool = False
+    ) -> AbstractContextManager[sqlite3.Connection]:
+        return _open(self._db_path, init_wal=init_wal, readonly=readonly)
 
     # --- Account state ------------------------------------------------------
 
     def get_account_state(self, profile: str) -> dict[str, Any]:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             row = con.execute(
                 "SELECT * FROM plus_account_state WHERE profile = ?", (profile,)
             ).fetchone()
         return dict(row) if row is not None else {}
 
     def list_account_states(self) -> dict[str, dict[str, Any]]:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             rows = con.execute("SELECT * FROM plus_account_state").fetchall()
         return {str(r["profile"]): dict(r) for r in rows}
 
@@ -279,14 +289,14 @@ class PlusStateStore:
     # --- Egress state -------------------------------------------------------
 
     def get_egress_state(self, egress_key: str) -> dict[str, Any]:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             row = con.execute(
                 "SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,)
             ).fetchone()
         return dict(row) if row is not None else {}
 
     def list_egress_states(self) -> dict[str, dict[str, Any]]:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             rows = con.execute("SELECT * FROM plus_egress_state").fetchall()
         return {str(r["egress_key"]): dict(r) for r in rows}
 
@@ -425,8 +435,13 @@ class PlusStateStore:
                 ),
             )
 
+    def get_job_status(self, job_id: str) -> JobStatus | None:
+        with self._connect(readonly=True) as con:
+            row = con.execute("SELECT status FROM plus_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return cast("JobStatus", str(row["status"])) if row is not None else None
+
     def get_job(self, job_id: str) -> PoolJob | None:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             row = con.execute("SELECT * FROM plus_jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _row_to_job(row) if row is not None else None
 
@@ -435,7 +450,7 @@ class PlusStateStore:
         if not job_ids:
             return []
         marks = ",".join("?" * len(job_ids))
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             rows = con.execute(
                 f"SELECT * FROM plus_jobs WHERE job_id IN ({marks})",  # noqa: S608 — only placeholders
                 tuple(job_ids),
@@ -451,7 +466,7 @@ class PlusStateStore:
         limit: int = 50,
     ) -> list[PoolJob]:
         capped = max(1, min(limit, 500))
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             if batch_id is not None and status is not None:
                 rows = con.execute(
                     "SELECT * FROM plus_jobs WHERE batch_id = ? AND status = ? "
@@ -476,7 +491,7 @@ class PlusStateStore:
         return [_row_to_job(r) for r in rows]
 
     def list_unfinished_jobs(self) -> list[PoolJob]:
-        with self._connect() as con:
+        with self._connect(readonly=True) as con:
             rows = con.execute(
                 "SELECT * FROM plus_jobs WHERE status IN ('queued', 'running') ORDER BY created_at"
             ).fetchall()

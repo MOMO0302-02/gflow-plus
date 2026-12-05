@@ -384,3 +384,143 @@ async def test_a_crashed_runner_fails_its_job_instead_of_leaving_it_queued(
     assert final["status"] == "failed"
     assert final["error"]["type"] == "RuntimeError"
     assert final["may_have_spent"] is False
+
+
+@pytest.mark.asyncio
+async def test_hundreds_of_queued_jobs_do_not_starve_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: 350+ queued jobs behind a busy lane must stay O(1) and never starve asyncio."""
+    import time
+
+    monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.05)
+    gate = asyncio.Event()
+    started_first = asyncio.Event()
+
+    async def gated_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        started_first.set()
+        await gate.wait()
+        return ExecutionOutcome(status="succeeded", profile=profile, media_id=f"m-{profile}")
+
+    manager = _make_manager(tmp_path, gated_exec)
+    manager.scheduler.set_disabled("acc_b", disabled=True)
+    manager.scheduler.set_disabled("acc_c", disabled=True)
+    orig_snapshot = manager.scheduler.snapshot_health
+    snapshot_calls = 0
+
+    def counting_snapshot() -> Any:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot()
+
+    manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
+
+    submitted = await manager.submit_batch(
+        [{"kind": "image", "prompt": f"shot {i}"} for i in range(400)]
+    )
+    await asyncio.wait_for(started_first.wait(), timeout=2.0)
+
+    # While 399 jobs wait behind the 1 busy lane, snapshot_health must be O(1) (shared monitor),
+    # NOT 399x per tick, and event-loop timers must wake on time without starvation.
+    calls_before = snapshot_calls
+    max_lag = 0.0
+    for _ in range(4):
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.05)
+        max_lag = max(max_lag, time.perf_counter() - t0 - 0.05)
+    calls_during_wait = snapshot_calls - calls_before
+
+    assert max_lag < 0.2, f"event loop starved under 399 queued jobs: lag={max_lag:.3f}s"
+    assert calls_during_wait <= 12, f"busy-polling detected: {calls_during_wait} snapshots in 200ms"
+
+    gate.set()
+    waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
+    assert waited["done"] is True
+    assert waited["counts"]["succeeded"] == 400
+
+
+@pytest.mark.asyncio
+async def test_pinned_head_waiter_relays_freed_lane_to_unfiltered_job(tmp_path: Path) -> None:
+    """Head waiter pinned to busy acc_b must relay a freed acc_a slot to a later job."""
+    gate_a = asyncio.Event()
+    gate_b = asyncio.Event()
+    b_done = asyncio.Event()
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        if payload.get("prompt") == "hold-a":
+            await gate_a.wait()
+        elif payload.get("prompt") == "hold-b":
+            await gate_b.wait()
+        elif payload.get("prompt") == "free-runner":
+            b_done.set()
+        return ExecutionOutcome(status="succeeded", profile=profile, media_id=f"m-{profile}")
+
+    manager = _make_manager(tmp_path, fake_exec)
+    manager.scheduler.set_disabled("acc_c", disabled=True)
+    hold_a = await manager.submit_job(
+        kind="image", task_type="t2i", payload={"prompt": "hold-a"}, preferred_profile="acc_a"
+    )
+    hold_b = await manager.submit_job(
+        kind="image", task_type="t2i", payload={"prompt": "hold-b"}, preferred_profile="acc_b"
+    )
+    await asyncio.sleep(0.05)
+
+    # Head waiter is pinned to busy acc_b (upscale pins preferred); next waiter is unfiltered.
+    pinned_b = await manager.submit_job(
+        kind="upscale",
+        task_type="upscale_image",
+        payload={"media_id": "11111111-1111-1111-1111-111111111111", "scale": "2k"},
+        preferred_profile="acc_b",
+    )
+    unfiltered = await manager.submit_job(
+        kind="image", task_type="t2i", payload={"prompt": "free-runner"}
+    )
+    await asyncio.sleep(0.05)
+
+    # Free acc_a while acc_b stays busy: pinned_b cannot take acc_a and must relay to unfiltered.
+    gate_a.set()
+    await asyncio.wait_for(b_done.wait(), timeout=2.0)
+
+    gate_b.set()
+    waited = await manager.wait_jobs(
+        job_ids=[hold_a.job_id, hold_b.job_id, pinned_b.job_id, unfiltered.job_id], timeout_s=5.0
+    )
+    assert waited["done"] is True
+    by_id = {j["job_id"]: j for j in waited["jobs"]}
+    assert by_id[unfiltered.job_id]["profile"] == "acc_a"
+    assert by_id[pinned_b.job_id]["profile"] == "acc_b"
+
+
+@pytest.mark.asyncio
+async def test_external_db_disable_wakes_waiting_jobs_to_fail_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If another process disables every account in SQLite, the shared monitor wakes waiters."""
+    monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.02)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        started.set()
+        await gate.wait()
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, gated_exec)
+    manager.scheduler.set_disabled("acc_b", disabled=True)
+    manager.scheduler.set_disabled("acc_c", disabled=True)
+    first = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "first"})
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    second = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "second"})
+    await asyncio.sleep(0.05)
+
+    # Simulate an external CLI process disabling acc_a directly in SQLite (no in-process callback).
+    external_store = PlusStateStore(tmp_path / "plus_state.db")
+    external_store.upsert_account_state("acc_a", disabled=True)
+
+    waited_second = await manager.wait_jobs(job_ids=[second.job_id], timeout_s=2.0)
+    assert waited_second["done"] is True
+    assert waited_second["jobs"][0]["status"] == "failed"
+    assert waited_second["jobs"][0]["error"]["type"] == "no-healthy-profile"
+
+    gate.set()
+    await manager.wait_jobs(job_ids=[first.job_id], timeout_s=2.0)
