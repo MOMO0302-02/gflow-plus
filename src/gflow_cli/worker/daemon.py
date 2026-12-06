@@ -36,7 +36,7 @@ from gflow_cli.errors import (
     TaskCancelledError,
     outcome_members,
 )
-from gflow_cli.observability import exception_message_hash
+from gflow_cli.observability import exception_message_hash, exception_summary
 from gflow_cli.paths import image_output_path, numbered_path
 from gflow_cli.services.reference_uploads import generate_reusing_uploads
 from gflow_cli.storage import cloud_info_from_path
@@ -286,6 +286,8 @@ class FlowWorker:
                             )
 
                         # #772: a local ref goes into the project once; later tasks mention it.
+                        # `_generate` reads nothing about the refs, so a new one may be
+                        # uploaded inside the generation's own editor visit.
                         images, req = await generate_reusing_uploads(
                             client,
                             req,
@@ -294,6 +296,7 @@ class FlowWorker:
                             profile_dir=profile_dir,
                             project=project,
                             generate=_generate,
+                            upload_in_editor=True,
                         )
 
                         recorder.verify_media_attribution(
@@ -581,6 +584,9 @@ class FlowWorker:
                     # #1343: the qualified class is safe to share and tells a Playwright
                     # timeout from a builtin one, so an intermittent failure names its cause.
                     "class": f"{type(exc).__module__}.{type(exc).__qualname__}",
+                    # Where it failed (function, Playwright call and locator), never the
+                    # message: an operator can act on it without the redacted text.
+                    "summary": exception_summary(exc),
                     "exit_code": 1,
                     "exit_code_legacy": 1,
                     # #1201: same members as a typed failure; nothing is proven.

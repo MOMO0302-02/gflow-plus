@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS plus_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch ON plus_jobs(batch_id);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_status ON plus_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_status_updated ON plus_jobs(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch_status ON plus_jobs(batch_id, status);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_label ON plus_jobs(label);
 
 CREATE TABLE IF NOT EXISTS plus_account_state (
     profile TEXT PRIMARY KEY,
@@ -62,9 +65,22 @@ CREATE TABLE IF NOT EXISTS plus_egress_state (
     last_profile TEXT,
     backoff_multiplier REAL NOT NULL DEFAULT 1.0,
     consecutive_successes INTEGER NOT NULL DEFAULT 0,
-    videos_since_breather INTEGER NOT NULL DEFAULT 0
+    videos_since_breather INTEGER NOT NULL DEFAULT 0,
+    last_submit_ts REAL,
+    last_finish_ts REAL,
+    last_finish_profile TEXT,
+    current_cap INTEGER,
+    adaptive_clean_successes INTEGER NOT NULL DEFAULT 0
 );
 """
+
+_EGRESS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("last_submit_ts", "REAL"),
+    ("last_finish_ts", "REAL"),
+    ("last_finish_profile", "TEXT"),
+    ("current_cap", "INTEGER"),
+    ("adaptive_clean_successes", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def utc_now_iso() -> str:
@@ -91,13 +107,150 @@ def _open(
         if readonly:
             yield con
         else:
+            con.execute("PRAGMA synchronous=NORMAL")
             with con:
                 yield con
     finally:
         con.close()
 
 
-class PlusStateStore:
+class _StoreBase:
+    _db_path: Path
+
+    def _connect(
+        self, *, init_wal: bool = False, readonly: bool = False
+    ) -> AbstractContextManager[sqlite3.Connection]:
+        return _open(self._db_path, init_wal=init_wal, readonly=readonly)
+
+
+class _EgressPacingOps(_StoreBase):
+    """Submit cadence per egress shared by every gflow process using this database."""
+
+    def reserve_egress_submit(
+        self,
+        egress_key: str,
+        *,
+        earliest: float,
+        gap: float,
+        switch_gap: float,
+        profile: str,
+    ) -> float:
+        """Book the next submit slot on ``egress_key`` and return its timestamp.
+
+        In one ``BEGIN IMMEDIATE`` transaction, so two processes never book the same slot:
+        the slot is at least ``gap`` after the last booked submit and, when another profile
+        finished last on this egress, ``switch_gap`` after that finish.
+        """
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT last_submit_ts, last_finish_ts, last_finish_profile "
+                "FROM plus_egress_state WHERE egress_key = ?",
+                (egress_key,),
+            ).fetchone()
+            slot = earliest
+            if row is not None:
+                if row["last_submit_ts"] is not None and gap > 0:
+                    slot = max(slot, float(row["last_submit_ts"]) + gap)
+                finisher = row["last_finish_profile"]
+                if finisher and finisher != profile and row["last_finish_ts"] is not None:
+                    slot = max(slot, float(row["last_finish_ts"]) + switch_gap)
+            con.execute(
+                "INSERT INTO plus_egress_state (egress_key, last_submit_ts) VALUES (?, ?) "
+                "ON CONFLICT(egress_key) DO UPDATE SET last_submit_ts = "
+                "MAX(COALESCE(last_submit_ts, 0), excluded.last_submit_ts)",
+                (egress_key, slot),
+            )
+            return slot
+
+    def note_egress_finish(self, egress_key: str, profile: str, at: float) -> None:
+        """Record which profile last finished on ``egress_key``, for the switch gap."""
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO plus_egress_state (egress_key, last_finish_ts, last_finish_profile) "
+                "VALUES (?, ?, ?) ON CONFLICT(egress_key) DO UPDATE SET "
+                "last_finish_ts = excluded.last_finish_ts, "
+                "last_finish_profile = excluded.last_finish_profile",
+                (egress_key, at, profile),
+            )
+
+    def set_active_profiles(
+        self,
+        active: Collection[str],
+        all_profiles: Collection[str],
+    ) -> tuple[list[str], list[str]]:
+        """Atomically enable ``active`` and disable every other known profile in one transaction."""
+        active_set = set(active)
+        known = set(all_profiles) | active_set
+        enabled = sorted(active_set)
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            stored = {
+                str(r["profile"])
+                for r in con.execute("SELECT profile FROM plus_account_state").fetchall()
+            }
+            disabled = sorted((known | stored) - active_set)
+            for name in enabled:
+                con.execute(
+                    "INSERT INTO plus_account_state (profile, disabled) VALUES (?, 0) "
+                    "ON CONFLICT(profile) DO UPDATE SET disabled = 0",
+                    (name,),
+                )
+            for name in disabled:
+                con.execute(
+                    "INSERT INTO plus_account_state (profile, disabled) VALUES (?, 1) "
+                    "ON CONFLICT(profile) DO UPDATE SET disabled = 1",
+                    (name,),
+                )
+        return enabled, disabled
+
+
+class _JobStatusOps(_StoreBase):
+    """Targeted job-row updates and counts that never rewrite a whole row.
+
+    Kept apart from ``PlusStateStore`` (which inherits them) to bound each class's surface.
+    """
+
+    def claim_orphan(self, job_id: str, old_owner: str | None, new_owner: str) -> bool:
+        """Atomically take an unfinished job from ``old_owner``; False if another process won."""
+        with self._connect() as con:
+            cur = con.execute(
+                "UPDATE plus_jobs SET owner = ?, updated_at = ? "
+                "WHERE job_id = ? AND owner IS ? AND status IN ('queued', 'running')",
+                (new_owner, utc_now_iso(), job_id, old_owner),
+            )
+            return cur.rowcount == 1
+
+    def cancel_queued_job(self, job_id: str) -> bool:
+        """Mark a still-queued job cancelled without overwriting the rest of its row."""
+        with self._connect() as con:
+            cur = con.execute(
+                "UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "
+                "WHERE job_id = ? AND status = 'queued'",
+                (utc_now_iso(), job_id),
+            )
+            return cur.rowcount == 1
+
+    def count_job_statuses(self, batch_id: str | None = None) -> dict[str, int]:
+        """Job count per status, over one batch or every job, with no row limit."""
+        with self._connect(readonly=True) as con:
+            if batch_id is None:
+                rows = con.execute(
+                    "SELECT status, COUNT(*) AS n FROM plus_jobs GROUP BY status"
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? "
+                    "GROUP BY status",
+                    (batch_id,),
+                ).fetchall()
+        counts = dict.fromkeys(_ALL_STATUSES, 0)
+        for row in rows:
+            counts[str(row["status"])] = int(row["n"])
+        return counts
+
+
+class PlusStateStore(_JobStatusOps, _EgressPacingOps):
     """Thread-safe lightweight SQLite repository for Plus runtime state."""
 
     def __init__(self, db_path: Path) -> None:
@@ -150,15 +303,13 @@ class PlusStateStore:
                 "ALTER TABLE plus_egress_state ADD COLUMN "
                 "videos_since_breather INTEGER NOT NULL DEFAULT 0"
             )
+        for column, decl in _EGRESS_EXTRA_COLUMNS:
+            if column not in eg_cols:
+                con.execute(f"ALTER TABLE plus_egress_state ADD COLUMN {column} {decl}")
 
     @property
     def db_path(self) -> Path:
         return self._db_path
-
-    def _connect(
-        self, *, init_wal: bool = False, readonly: bool = False
-    ) -> AbstractContextManager[sqlite3.Connection]:
-        return _open(self._db_path, init_wal=init_wal, readonly=readonly)
 
     # --- Account state ------------------------------------------------------
 
@@ -263,9 +414,11 @@ class PlusStateStore:
             con.execute(
                 "UPDATE plus_egress_state "
                 "SET cooldown_until = NULL, cooldown_reason = NULL, "
-                "backoff_multiplier = 1.0, consecutive_successes = 0 "
+                "backoff_multiplier = 1.0, consecutive_successes = 0, "
+                "current_cap = NULL, adaptive_clean_successes = 0 "
                 "WHERE cooldown_until IS NOT NULL OR cooldown_reason IS NOT NULL "
-                "OR backoff_multiplier != 1.0"
+                "OR backoff_multiplier != 1.0 OR current_cap IS NOT NULL "
+                "OR adaptive_clean_successes != 0"
             )
             return cur.rowcount
 
@@ -311,15 +464,23 @@ class PlusStateStore:
         backoff_multiplier: float | None = None,
         consecutive_successes: int | None = None,
         videos_since_breather: int | None = None,
+        current_cap: int | None = None,
+        adaptive_clean_successes: int | None = None,
+        clear_current_cap: bool = False,
         clear_cooldown: bool = False,
     ) -> None:
+        cap_val = None if clear_current_cap else current_cap
         with self._connect() as con:
             con.execute(
                 """
                 INSERT INTO plus_egress_state (
                     egress_key, cooldown_until, cooldown_reason, last_used_at, last_profile,
-                    backoff_multiplier, consecutive_successes, videos_since_breather
-                ) VALUES (?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0))
+                    backoff_multiplier, consecutive_successes, videos_since_breather,
+                    current_cap, adaptive_clean_successes
+                ) VALUES (
+                    ?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0),
+                    ?, COALESCE(?, 0)
+                )
                 ON CONFLICT(egress_key) DO UPDATE SET
                     cooldown_until = CASE WHEN ? THEN NULL
                         ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
@@ -329,7 +490,10 @@ class PlusStateStore:
                     last_profile = COALESCE(excluded.last_profile, last_profile),
                     backoff_multiplier = COALESCE(?, backoff_multiplier),
                     consecutive_successes = COALESCE(?, consecutive_successes),
-                    videos_since_breather = COALESCE(?, videos_since_breather)
+                    videos_since_breather = COALESCE(?, videos_since_breather),
+                    current_cap = CASE WHEN ? THEN NULL
+                        ELSE COALESCE(?, current_cap) END,
+                    adaptive_clean_successes = COALESCE(?, adaptive_clean_successes)
                 """,
                 (
                     egress_key,
@@ -340,11 +504,16 @@ class PlusStateStore:
                     backoff_multiplier,
                     consecutive_successes,
                     videos_since_breather,
+                    cap_val,
+                    adaptive_clean_successes,
                     clear_cooldown,
                     clear_cooldown,
                     backoff_multiplier,
                     consecutive_successes,
                     videos_since_breather,
+                    clear_current_cap,
+                    cap_val,
+                    adaptive_clean_successes,
                 ),
             )
 
@@ -364,20 +533,16 @@ class PlusStateStore:
 
     # --- Jobs ---------------------------------------------------------------
 
-    def create_job(self, job: PoolJob) -> PoolJob:
+    def create_jobs(self, jobs: Sequence[PoolJob]) -> None:
+        """Persist multiple newly created jobs in one SQLite transaction."""
+        if not jobs:
+            return
         now = utc_now_iso()
-        job.created_at = job.created_at or now
-        job.updated_at = job.updated_at or now
-        with self._connect() as con:
-            con.execute(
-                """
-                INSERT INTO plus_jobs (
-                    job_id, batch_id, label, kind, task_type, status,
-                    preferred_profile, assigned_profile, payload_json,
-                    result_json, error_json, may_have_spent, attempts_json,
-                    depends_on_json, created_at, updated_at, owner
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+        rows: list[tuple[Any, ...]] = []
+        for job in jobs:
+            job.created_at = job.created_at or now
+            job.updated_at = job.updated_at or now
+            rows.append(
                 (
                     job.job_id,
                     job.batch_id,
@@ -396,8 +561,23 @@ class PlusStateStore:
                     job.created_at,
                     job.updated_at,
                     job.owner,
-                ),
+                )
             )
+        with self._connect() as con:
+            con.executemany(
+                """
+                INSERT INTO plus_jobs (
+                    job_id, batch_id, label, kind, task_type, status,
+                    preferred_profile, assigned_profile, payload_json,
+                    result_json, error_json, may_have_spent, attempts_json,
+                    depends_on_json, created_at, updated_at, owner
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+    def create_job(self, job: PoolJob) -> PoolJob:
+        self.create_jobs([job])
         return job
 
     def save_job(self, job: PoolJob) -> None:
@@ -463,9 +643,10 @@ class PlusStateStore:
         *,
         batch_id: str | None = None,
         status: JobStatus | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[PoolJob]:
-        capped = max(1, min(limit, 500))
+        """Newest jobs first, at most ``limit`` (capped at 500); ``None`` returns every match."""
+        capped = -1 if limit is None else max(1, min(limit, 500))
         with self._connect(readonly=True) as con:
             if batch_id is not None and status is not None:
                 rows = con.execute(
@@ -490,15 +671,31 @@ class PlusStateStore:
                 ).fetchall()
         return [_row_to_job(r) for r in rows]
 
-    def list_unfinished_jobs(self) -> list[PoolJob]:
+    def list_unfinished_jobs(self, batch_id: str | None = None) -> list[PoolJob]:
         with self._connect(readonly=True) as con:
-            rows = con.execute(
-                "SELECT * FROM plus_jobs WHERE status IN ('queued', 'running') ORDER BY created_at"
-            ).fetchall()
+            if batch_id is None:
+                rows = con.execute(
+                    "SELECT * FROM plus_jobs WHERE status IN ('queued', 'running') "
+                    "ORDER BY created_at"
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT * FROM plus_jobs WHERE batch_id = ? "
+                    "AND status IN ('queued', 'running') ORDER BY created_at",
+                    (batch_id,),
+                ).fetchall()
         return [_row_to_job(r) for r in rows]
 
 
 _VALID_KINDS: frozenset[str] = frozenset({"image", "video", "upscale", "extend"})
+_ALL_STATUSES: tuple[str, ...] = (
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "indeterminate",
+    "cancelled",
+)
 
 
 def _row_to_job(row: sqlite3.Row) -> PoolJob:
