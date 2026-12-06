@@ -30,6 +30,7 @@ class AccountHealth:
     proxy: str | None = None
     egress_group: str = "direct"
     egress_busy: bool = False
+    egress_current_cap: int | None = None
     egress_cooldown_until: float | None = None
     egress_cooldown_reason: str | None = None
     sticky_project_id: str | None = None

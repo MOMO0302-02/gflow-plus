@@ -7,6 +7,7 @@ Same primitive as ``gflow_cli.profile_lease``: ``msvcrt.locking`` / ``fcntl.floc
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import uuid
@@ -63,12 +64,27 @@ class OwnerRegistry:
         path = self._dir / f"{owner_id}.lock"
         if not path.exists():
             return False
-        fd = _open_lock_file(path)
+        try:
+            fd = _open_lock_file(path)
+        except OSError:
+            # Windows refuses to open a file another process is deleting: treat it as
+            # alive for now and look again on the next recovery pass.
+            return True
         try:
             if not _try_lock(fd):
                 return True
             _unlock(fd)
         finally:
             os.close(fd)
-        path.unlink(missing_ok=True)
         return False
+
+    def forget(self, owner_id: str | None) -> None:
+        """Best-effort removal of a dead owner's lock file, once its job has been claimed.
+
+        Never called from ``is_alive``: an unlink racing another process's probe fails on
+        Windows (the file is open there) and could make that process misread the owner.
+        """
+        if not owner_id or owner_id == self.owner_id:
+            return
+        with contextlib.suppress(OSError):
+            (self._dir / f"{owner_id}.lock").unlink(missing_ok=True)
