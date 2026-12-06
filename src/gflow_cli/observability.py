@@ -25,8 +25,10 @@ imported directly from :mod:`gflow_cli.observability` (no submodules).
 from __future__ import annotations
 
 import hashlib
+import re
 import sys
 import traceback
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -206,3 +208,37 @@ def exception_message_hash(exc: BaseException) -> str:
     catalog rows hash identically and can be correlated.
     """
     return hashlib.sha256(str(exc).encode("utf-8", errors="replace")).hexdigest()
+
+
+_PLAYWRIGHT_CALL = re.compile(r"^([A-Z]\w*\.\w+):")
+_PLAYWRIGHT_LOCATOR = re.compile(r"waiting for ((?:locator|get_by_[a-z_]+)\(.{1,160}?\))")
+_URL = re.compile(r"https?://\S+")
+_SUMMARY_MAX_CHARS = 160
+
+
+def exception_summary(exc: BaseException) -> dict[str, str]:
+    """Where an unexpected exception came from, without its message (which may hold secrets).
+
+    The stand-in for a message reduced to :func:`exception_message_hash`: the exception
+    class, the innermost ``gflow_cli`` function it passed through and, for a Playwright
+    timeout, the API call and the locator it waited for. URLs are dropped, known secrets
+    scrubbed, and each value truncated.
+    """
+    from gflow_cli.data.redaction import scrub_secrets
+
+    summary = {"exception": type(exc).__name__}
+    frames = [
+        frame
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if "gflow_cli" in PurePath(frame.filename).parts
+    ]
+    if frames:
+        summary["function"] = f"{PurePath(frames[-1].filename).stem}.{frames[-1].name}"
+    if type(exc).__module__.startswith("playwright") and type(exc).__name__ == "TimeoutError":
+        message = str(exc)
+        if call := _PLAYWRIGHT_CALL.match(message):
+            summary["call"] = call.group(1)
+        if locator := _PLAYWRIGHT_LOCATOR.search(message):
+            text = scrub_secrets(_URL.sub("<url>", locator.group(1)))
+            summary["locator"] = text[:_SUMMARY_MAX_CHARS]
+    return summary

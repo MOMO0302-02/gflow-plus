@@ -408,6 +408,13 @@ def _log_auth_posture(host: str, token: str | None) -> None:
         )
 
 
+def _start_plus_recovery() -> asyncio.Task[None]:
+    """Take over unfinished pool jobs now and keep doing so while the server lives."""
+    from gflow_cli.plus.pool.recovery import start_recovery_loop
+
+    return start_recovery_loop()
+
+
 async def _serve(app: Starlette, *, host: str, port: int) -> None:
     """Serve ``app`` with uvicorn, mirroring the SDK's own ``run_*_async``."""
     import uvicorn
@@ -445,6 +452,7 @@ async def run_stdio() -> None:
     log.info("mcp.server.starting", transport="stdio", name=_SERVER_NAME)
 
     _register_surfaces()
+    recovery = _start_plus_recovery()
 
     # Drive the low-level server directly so the protocol writes to the real
     # stdout we captured above (MCPServer.run_stdio_async exposes no stdout
@@ -458,6 +466,7 @@ async def run_stdio() -> None:
                 mcp_server.create_initialization_options(),
             )
     finally:
+        recovery.cancel()
         # Before asyncio.run cancels every task at once: that would cancel Playwright's
         # own connection too, so a wait=false job's browser could not close cleanly.
         await tasks_module.drain_detached()
@@ -499,12 +508,15 @@ async def run_http(host: str = "127.0.0.1", port: int = 8000) -> None:
     _log_auth_posture(host, token)
 
     _register_surfaces()
-
-    await _serve(
-        build_app(transport="http", host=host, token=token),
-        host=host,
-        port=port,
-    )
+    recovery = _start_plus_recovery()
+    try:
+        await _serve(
+            build_app(transport="http", host=host, token=token),
+            host=host,
+            port=port,
+        )
+    finally:
+        recovery.cancel()
 
 
 async def run_sse(host: str = "127.0.0.1", port: int = 8000) -> None:
@@ -538,12 +550,15 @@ async def run_sse(host: str = "127.0.0.1", port: int = 8000) -> None:
     _log_auth_posture(host, token)
 
     _register_surfaces()
-
-    await _serve(
-        build_app(transport="sse", host=host, token=token),
-        host=host,
-        port=port,
-    )
+    recovery = _start_plus_recovery()
+    try:
+        await _serve(
+            build_app(transport="sse", host=host, token=token),
+            host=host,
+            port=port,
+        )
+    finally:
+        recovery.cancel()
 
 
 def main_stdio() -> None:
