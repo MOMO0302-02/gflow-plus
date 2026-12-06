@@ -98,15 +98,16 @@ gflow plus health                                      # 检查所有账号（�
 | 命令 | 作用 |
 |---|---|
 | `gflow plus health` | 查所有账号的健康状态、积分、冷却时间和推荐账号 |
-| `gflow plus pool status` | 查看缓存的账号状态和最近任务（不开浏览器、不联网） |
+| `gflow plus pool status` | 查看缓存的账号状态、各出口当前自适应并发上限 / 退避倍率和活跃任务（不开浏览器、不联网） |
+| `gflow plus pool progress` | 只读 SQL 进度报告（支持 `--batch` / `--label` LIKE 过滤）：全量状态计数、Top 失败原因、单号吞吐、ETA 与运行中任务 |
 | `gflow plus pool pick` | 看当前出图 / 出视频会选哪个账号 |
 | `gflow plus pool jobs` | 列出后台任务和交付记录 |
 | `gflow plus pool retry` | 重跑失败或已取消的任务（默认防双扣） |
-| `gflow plus pool profile-control` | 清冷却、无头续期、临时禁用/启用账号、关闭热浏览器 |
+| `gflow plus pool profile-control` | 清冷却、无头续期、临时禁用/启用账号、原子切换启用集合（`set-active`）、关闭热浏览器 |
 | `gflow plus media` | 跨账号检索本地已生成的图片与视频 |
 | `gflow plus upscale` | 通过归属账号的热浏览器通道放大图片或视频 |
 | `gflow plus extend` | 通过归属账号的热浏览器通道续拍一段视频 |
-| `gflow plus run-batch` | 按 JSON 清单把一批（可带 `job:<label>` 依赖）任务分给健康账号执行 |
+| `gflow plus run-batch` | 单进程顺序执行一个或多个 JSON 清单（支持 `--progress-interval` 周期进度、`--retries` 未扣费自动补跑与 `job:<label>` 依赖） |
 | `gflow plus sync` | 升级或切换 `GFLOW_CLI_HOME` 后同步已登录账号并对齐 `plus_state.db`（支持 `--from-home`、`--dry-run`、`--overwrite-newer`） |
 | `gflow plus hide-taskbar` | 隐藏后台 Chrome 窗口的任务栏图标（仅 Windows） |
 
@@ -128,6 +129,11 @@ gflow plus health                                      # 检查所有账号（�
 | `GFLOW_PLUS_AUTH_ERROR_COOLDOWN_S` | `1800` | 登录过期后冷却多少秒 |
 | `GFLOW_PLUS_TRANSIENT_COOLDOWN_S` | `30` | 提交前的临时网络 / 页面错误冷却多少秒 |
 | `GFLOW_PLUS_MAX_FAILOVER_ATTEMPTS` | `3` | 不扣费的失败最多换几个账号重试 |
+| `GFLOW_PLUS_ADAPTIVE_CONCURRENCY` | `1` | 按出口组动态 AIMD 调整并发上限（起始 `min(2, max_cap)`，遇 WAF/reCAPTCHA 降 1，连续干净成功后升 1；`0` 恢复静态上限） |
+| `GFLOW_PLUS_ADAPTIVE_STEP_UP_AFTER` | `8` | 同一出口组连续多少次无 WAF 干净成功后将并发上限加 1 |
+| `GFLOW_PLUS_RECOVERY_INTERVAL_S` | `60` | MCP 服务器启动时接管上个进程留下的未完成任务，之后每隔多少秒再检查一次（`0` 只在启动和调用时检查） |
+| `GFLOW_PLUS_PRESUBMIT_WATCHDOG_S` | `480` | 任务提交前（开浏览器、建项目、上传）卡住多少秒就关掉它的浏览器、按未扣费换号重试（`0` 关闭） |
+| `GFLOW_PLUS_NO_PROFILE_HOLD_S` | `1800` | 所有可用账号都被停用 / 未登录时，排队任务最多等多少秒再报 `no-healthy-profile`（`0` 立即失败） |
 | `GFLOW_PLUS_DEFAULT_WAIT_TIMEOUT_S` | `25` | `gflow_plus_wait_jobs` 默认每次等多少秒 |
 | `GFLOW_PLUS_WARM_BROWSER_TTL_S` | `120` | 每个账号空闲 Chrome 热复用的保活秒数（设 `0` 关闭复用） |
 | `GFLOW_PLUS_HIDE_SYNC_TOOLS` | `0` | 设为 `1` 时在 MCP 工具列表里隐藏原版阻塞式生图/生视频/放大工具，防止 AI 误调超时 |

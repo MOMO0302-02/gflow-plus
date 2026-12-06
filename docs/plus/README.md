@@ -27,7 +27,8 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 | 工具 | 用途 | 花积分 |
 |---|---|---|
 | `gflow_plus_health` | 各账号健康、余额、冷却、推荐车道；`refresh=false` 只读缓存 | 否 |
-| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数，不联网 | 否 |
+| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数 + 各出口当前自适应并发上限与退避倍率，不联网 | 否 |
+| `gflow_plus_progress` | 只读 SQL 进度报告（不受 500 条上限限制）：按批次或标签 LIKE 模式查全量状态计数、Top 失败原因、单号 15/60 分钟吞吐与中位耗时、总 ETA、运行中任务与阶段 | 否 |
 | `gflow_plus_submit_image` | 提交一张图（有 `ref_paths` 为 i2i，否则 t2i），默认 `9:16`、`nano2` | 图片 0 积分 |
 | `gflow_plus_submit_video` | 提交一条视频（t2v / i2v / r2v，按输入自动判断），默认 `9:16`、`omni-1.2-flash`；`max_credits` 设上限 | 是 |
 | `gflow_plus_submit_upscale` | 非阻塞提交图片（2k/4k）或视频（1080p/720p/270p/4k）放大，自动路由到归属账号并复用热浏览器 | 视频 4k 是 |
@@ -37,7 +38,7 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 | `gflow_plus_job_status` | 单个任务、整批或最近任务的交付记录（批量/列表默认精简回包，`verbose=true` 返回完整尝试日志） | 否 |
 | `gflow_plus_cancel_job` | 取消还在排队的任务；已经在跑的停不下来 | 否 |
 | `gflow_plus_retry_job` | 重跑单个失败/已取消任务或整批失败项（`may_have_spent=true` 或 `indeterminate` 默认拒跑，需显式 `force_spent=true`） | 是 |
-| `gflow_plus_profile_control` | 清除冷却与 AIMD 退避、无头续期登录态、临时禁用/恢复账号、运行时绑定/解绑单账号代理（`set_proxy`/`clear_proxy`）、清除粘性项目（`clear_sticky_project`）、关闭空闲热浏览器 | 否 |
+| `gflow_plus_profile_control` | 清除冷却与 AIMD 退避、无头续期登录态、临时禁用/恢复账号、原子切换启用账号集合（`set-active` / `set_active`）、运行时绑定/解绑单账号代理（`set_proxy`/`clear_proxy`）、清除粘性项目（`clear_sticky_project`）、关闭空闲热浏览器 | 否 |
 | `gflow_plus_sync_accounts` | 升级或切换 `GFLOW_CLI_HOME` 后同步已登录账号：自动探测系统默认目录或指定备份目录导入缺失账号、延续默认账号、清理 `plus_state.db` 孤儿记录并刷新余额 | 否 |
 | `gflow_plus_list_media` | 跨所有账号检索本地 `gflow.db` 里的图片和视频（返回 `media_id`、归属账号、项目 ID 和本地路径） | 否 |
 | `gflow_plus_hide_taskbar` | 立即隐藏一次任务栏里的 gflow Chrome | 否 |
@@ -57,14 +58,15 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 ```bash
 gflow plus health [--no-refresh] [--renew] [--json]
 gflow plus pool status [--json]
+gflow plus pool progress [--batch ID | --label LIKE_PATTERN] [--json]
 gflow plus pool pick --kind video|image [--json]
 gflow plus pool jobs [--batch-id ID] [--status STATUS] [--limit N] [--json]
 gflow plus pool retry [--job-id ID] [--batch-id ID] [--force-spent] [--profile NAME] [--json]  # 会花积分
-gflow plus pool profile-control clear_cooldown|renew|exclude|include|close_browser|set_proxy|clear_proxy|clear_sticky_project [--profile NAME] [--proxy URL] [--json]
+gflow plus pool profile-control clear_cooldown|renew|exclude|include|set-active|close_browser|set_proxy|clear_proxy|clear_sticky_project [--profile NAME] [--profiles a,b,c] [--proxy URL] [--json]
 gflow plus media [--kind all|image|video] [--profile NAME] [--query TEXT] [--limit N] [--json]
 gflow plus upscale MEDIA_ID [--media-kind image|video] [--scale SCALE] [--json]  # 视频 4k 会花积分
 gflow plus extend MEDIA_ID PROMPT [--aspect 9:16|16:9] [--max-credits N] [--json]  # 会花积分
-gflow plus run-batch manifest.json [--no-skip-if-exists] [--json]   # 会花积分
+gflow plus run-batch MANIFEST... [--no-skip-if-exists] [--progress-interval S] [--retries N] [--json]   # 会花积分
 gflow plus sync [--from-home DIR]... [--overwrite-newer] [--no-prune-state] [--no-refresh] [--renew] [--dry-run] [--json]
 gflow plus hide-taskbar [--json]
 ```
@@ -85,7 +87,9 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_TRANSIENT_COOLDOWN_S` | `30` | 提交前界面 / 网络问题后的冷却 |
 | `GFLOW_PLUS_WAF_COOLDOWN_S` | `600` | "检测到异常活动"后的单账号冷却 |
 | `GFLOW_PLUS_PROFILE_PROXIES` | 空（默认单 IP 共用） | 可选：按账号绑定独立代理（逗号分隔 `profile=scheme://host:port`，不含密码）；也可用 `profile-control set_proxy` 运行时持久化绑定；不配时默认共用本机单 IP |
-| `GFLOW_PLUS_MAX_CONCURRENT_PER_EGRESS` | `0` | 同一出口任务的本地并发上限。`0` 表示不设此上限，提交间隔仍生效 |
+| `GFLOW_PLUS_MAX_CONCURRENT_PER_EGRESS` | `0` | 同一出口任务的本地并发上限。`0` 表示以上线可用账号数为上限，提交间隔仍生效 |
+| `GFLOW_PLUS_ADAPTIVE_CONCURRENCY` | `1` | 按出口组动态 AIMD 调整并发上限：初始 `min(2, max_cap)`，遇 WAF/异常活动/reCAPTCHA 减 1（最低 1），连续干净成功后逐步加 1；设 `0` 恢复静态行为 |
+| `GFLOW_PLUS_ADAPTIVE_STEP_UP_AFTER` | `8` | 同一出口组无 WAF 连续成功多少次后将自适应并发上限 `current_cap` 加 1 |
 | `GFLOW_PLUS_EGRESS_MIN_INTERVAL_S` | `15` | 同一出口组连续视频提交或跨账号切换的基础最小间隔秒数 |
 | `GFLOW_PLUS_IMAGE_EGRESS_MIN_INTERVAL_S` | `4` | 同一出口组连续图片提交的基础最小间隔秒数（0 积分图片更轻量） |
 | `GFLOW_PLUS_EGRESS_JITTER_RATIO` | `0.4` | 出口间隔的拟人随机抖动比例（`0.4` 即在基础间隔的 `1.0x~1.4x` 间随机，遇 WAF/429 自动触发 AIMD 退避倍率并逐步恢复） |
@@ -98,6 +102,9 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_STICKY_PROJECT_MAX_USES` | `20` | 单个自动粘性项目完成 N 次任务后自动轮换新项目（避免项目堆积上百资产超出 Flow 首屏 Grid 触发反复重载；`0` 关闭按次轮换） |
 | `GFLOW_PLUS_MAX_INFLIGHT_VIDEOS_PER_PROFILE` | `2` | 单账号同时渲染的视频数。提交步骤串行，收到提交回执后释放提交位置。设为 `1` 可关闭流水线 |
 | `GFLOW_PLUS_MAX_FAILOVER_ATTEMPTS` | `3` | 一个任务最多换几个账号 |
+| `GFLOW_PLUS_RECOVERY_INTERVAL_S` | `60` | MCP 服务器启动时立即接管孤儿任务，之后按此间隔周期检查（`0` 只保留启动和按需检查）；`run-batch`/`retry`/`upscale`/`extend` 启动时也会接管并等它们跑完 |
+| `GFLOW_PLUS_PRESUBMIT_WATCHDOG_S` | `480` | 提交前阶段（`claimed`，未到 `submit_attempted`）超过此秒数即停止任务、关闭该账号浏览器，记 `presubmit-stall`（charged=no）并按临时错误冷却换号；已提交的任务从不自动重提（`0` 关闭） |
+| `GFLOW_PLUS_NO_PROFILE_HOLD_S` | `1800` | 所有候选账号都被停用 / 未登录 / 登录冷却时，排队任务等待账号恢复的最长秒数，超时才报 `no-healthy-profile`（`0` 立即失败） |
 | `GFLOW_PLUS_DEFAULT_WAIT_TIMEOUT_S` | `25` | `wait_jobs` 默认等待秒数（上限 35） |
 | `GFLOW_PLUS_WARM_BROWSER_TTL_S` | `600` | 单账号空闲热浏览器保活秒数（`0` 关闭复用） |
 | `GFLOW_PLUS_HIDE_SYNC_TOOLS` | `0` | 设为 `1` 隐藏原版阻塞式生成/放大 MCP 工具，避免 AI 误调超时 |
