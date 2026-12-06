@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-06
+
+### Performance
+
+- **Single editor visit for image reference uploads + condition-based `@` mention waits**:
+  - Local-reference image generation (`FlowWorker` and `gflow image i2i`) now uploads and attaches fresh reference images inside the same editor page visit (`upload_in_editor=True`) while still recording SHA-256 -> `media_id` mappings in the catalog for reuse on later runs, eliminating the extra `about:blank` park + second project navigation and fresh-tile reload loop.
+  - Replaced fixed `1.8s + 2.2s + 2.5s` (`6.5s`/ref) sleeps during `@` mention selection with condition-based waits (picker visibility, `UpteDb` `PerformanceObserver` + settle, chip count increment) capped at the original durations with safe fallback.
+  - Live-verified against `flow.google.com` (`nano2`, `9:16`, 0 reloads, 0 expired waits): 1-ref cold **29.1s** (down from 49s, -41%), 1-ref warm **21.4s** (down from 30s, -29%), 2-ref cold **39.8s** (down from 68s, -41%), 2-ref warm **26.1s** (down from 47s, -45%).
+
+### Added
+
+- **Adaptive per-egress concurrency, multi-manifest `run-batch`, atomic `set-active`, and progress reporting**:
+  - Per-egress AIMD concurrency cap (`GFLOW_PLUS_ADAPTIVE_CONCURRENCY`, default `true`; `GFLOW_PLUS_ADAPTIVE_STEP_UP_AFTER`, default `8`): persists `current_cap` in `plus_egress_state`, starts at `min(2, max_cap)`, steps down to `max(1, cap - 1)` on WAF/unusual-activity/reCAPTCHA, and steps up after consecutive clean successes. Exposed per egress in `health_report` and displayed (alongside backoff multiplier) by `gflow plus pool status`.
+  - `gflow plus run-batch` now accepts multiple manifest paths in a single process, prints periodic progress (`--progress-interval`, default `30s`; stderr in `--json` mode) with counts, 10-minute rolling rate, and ETA, and supports `--retries N` for extra passes on `charged="no"` final failures while respecting `--skip-if-exists`.
+  - Atomic `set-active`: `gflow plus pool profile-control set-active --profiles a,b,c` and MCP `gflow_plus_profile_control(action="set-active", profiles=...)` enable the listed profiles and disable the rest in one SQLite transaction with a single state-listener notification, eliminating zero-eligible-profile windows.
+  - Progress reporting tool: `gflow plus pool progress [--batch ID | --label LIKE_PATTERN] [--json]` and MCP `gflow_plus_progress` run fast indexed read-only SQL queries (no 500-row cap) returning exact status counts, top failure reasons, per-profile 15m/60m throughput and median duration, overall ETA, and running jobs with elapsed time and worker phase.
+
+- **Self-healing pool**:
+  - The MCP server takes over orphaned pool jobs at startup and every `GFLOW_PLUS_RECOVERY_INTERVAL_S` (default 60 s) while it runs; `gflow plus run-batch` / `pool retry` / `upscale` / `extend` take them over at start and wait for them before exiting.
+  - A pre-submit watchdog (`GFLOW_PLUS_PRESUBMIT_WATCHDOG_S`, default 480 s) stops a job still before its submit, retires its browser and fails it over as `presubmit-stall` (charged `no`); a job past its submit is never resubmitted.
+  - A profile held by another gflow process's browser (`profile-locked`) is retried on the same pick logic for up to 2 minutes instead of using up a failover attempt.
+  - Egress submit pacing is booked in `plus_state.db`, so a CLI run and the MCP server on the same IP keep one cadence.
+  - An unexpected exception's error detail now names its class, the gflow function, the checkpoint phase and, for a Playwright timeout, the call and locator, next to the message hash.
+
+### Fixed
+
+- **Pool correctness for large batches, orphan recovery and profile wipeouts**:
+  - `wait_jobs` / `batch_summary` / `gflow plus run-batch` count a batch's statuses in SQL instead of reading its 500 newest jobs, so batches over 500 jobs are no longer reported done while older jobs still run; `remaining_job_ids` lists every unfinished job, and `pool retry --batch-id` sees every failed job.
+  - `gflow plus pool retry` now waits for the retried jobs like `run-batch` does; it used to exit right after submitting, which left them queued under a dead process.
+  - Orphan recovery claims each job with a conditional `UPDATE`, so two gflow processes recovering at once can no longer both submit (and charge) it. Probing an owner no longer deletes its lock file, which could raise `PermissionError` on Windows out of every `gflow_plus_*` MCP tool.
+  - `submit_batch` and `retry_jobs` validate every item before persisting any, so one invalid item no longer leaves the earlier ones queued to run after the next restart.
+  - When every candidate profile is disabled, logged out or in an auth cooldown, queued jobs now wait up to `GFLOW_PLUS_NO_PROFILE_HOLD_S` (default 1800 s) for one to come back instead of all failing `no-healthy-profile` at once.
+  - Error classification matches `429` / `404` / `network` as whole words, so media UUIDs and timings no longer trigger rate-limit cooldowns or sticky-project resets; a reCAPTCHA refusal now cools down like a WAF refusal.
+  - `active_jobs` in pool status counts every queued/running job, not just the latest 20.
+  - Evicting a warm browser (proxy change, account exclude, `close_browser`) no longer closes it under a running job: a leased browser closes when its job releases it, and a browser replaced while leased is no longer leaked.
+  - Cancelling a queued job updates only its status, so it no longer overwrites a job another process has just started.
+
 ## [1.6.1] - 2026-12-05
 
 ### Fixed
