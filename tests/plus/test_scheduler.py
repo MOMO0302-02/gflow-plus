@@ -11,7 +11,7 @@ import pytest
 from gflow_cli.errors import AuthExpiredError, MediaUploadRejectedError, ProfileLockedError
 from gflow_cli.plus.config import PlusSettings
 from gflow_cli.plus.pool.models import ExecutionOutcome
-from gflow_cli.plus.pool.scheduler import AccountPoolScheduler, classify_failover
+from gflow_cli.plus.pool.scheduler import AccountPoolScheduler, classify_failover, has_http_status
 from gflow_cli.plus.pool.state_store import PlusStateStore
 from gflow_cli.profile_store import ProfileMeta
 
@@ -299,3 +299,76 @@ async def test_lane_jitter_spaces_back_to_back_submits_on_one_profile(tmp_path: 
     assert await sched.wait_lane_jitter("acc_b") == 0.0
     assert await sched.wait_lane_jitter("acc_a") == 2.0
     assert sleeps == [2.0]
+
+
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        # Status codes inside media UUIDs, timings or byte counts are not HTTP statuses.
+        ("upload of media 0a429b1c-0000-4000-8000-000000000000 had no reply", None),
+        ("render took 1429ms then the grid did not refresh", None),
+        ("HTTP 429 Too Many Requests", "rate_limited"),
+        ("status=429", "rate_limited"),
+        ("Network error while fetching the page", "transient_pre_submit_error"),
+        ("waiting for load state networkidle", None),
+    ],
+)
+def test_status_codes_and_network_errors_match_whole_words_only(
+    detail: str, reason: str | None
+) -> None:
+    outcome = ExecutionOutcome(
+        status="failed", profile="acc_a", error_type="SomeError", error_detail=detail, charged="no"
+    )
+    assert classify_failover(outcome, PlusSettings()).cooldown_reason == reason
+
+
+def test_has_http_status_ignores_digits_inside_other_tokens() -> None:
+    assert has_http_status("flow returned 404 for the project", 404)
+    assert has_http_status("(404)", 404)
+    assert not has_http_status("media 7f404e2a-1111-2222-3333-444444444444", 404)
+    assert not has_http_status("waited 4.04s", 404)
+    assert not has_http_status("1404 bytes", 404)
+
+
+def test_a_recaptcha_refusal_cools_down_like_a_waf_refusal() -> None:
+    settings = PlusSettings()
+    decision = classify_failover(
+        ExecutionOutcome(
+            status="failed",
+            profile="acc_a",
+            error_type="https://gflow-cli.dev/errors/recaptcha-mint",
+            error_detail="reCAPTCHA token was rejected",
+            charged="no",
+        ),
+        settings,
+    )
+    assert decision.cooldown_reason == "waf_unusual_activity"
+    assert decision.cooldown_s == settings.waf_cooldown_s
+    assert decision.retry_other_profile is True
+
+
+def test_a_uuid_containing_404_keeps_the_sticky_project(tmp_path: Path) -> None:
+    scheduler, _ = _make_scheduler(tmp_path, profiles=[_meta("acc_a")], now_ref=[1000.0])
+    scheduler.set_sticky_project("acc_a", "proj-1")
+    scheduler.record_attempt(
+        "acc_a",
+        ExecutionOutcome(
+            status="failed",
+            profile="acc_a",
+            error_type="SomeError",
+            error_detail="media 7f404e2a-1111-2222-3333-444444444444 did not finish",
+            charged="maybe",
+        ),
+    )
+    assert scheduler.get_sticky_project("acc_a") == "proj-1"
+    scheduler.record_attempt(
+        "acc_a",
+        ExecutionOutcome(
+            status="failed",
+            profile="acc_a",
+            error_type="SomeError",
+            error_detail="Flow answered 404 for the project",
+            charged="maybe",
+        ),
+    )
+    assert scheduler.get_sticky_project("acc_a") is None
