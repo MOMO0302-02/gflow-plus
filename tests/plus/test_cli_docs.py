@@ -19,6 +19,7 @@ DOC = Path(__file__).resolve().parents[2] / "docs" / "plus" / "README.md"
 EXPECTED_PLUS_TREE = {
     "plus health": False,
     "plus pool status": False,
+    "plus pool progress": False,
     "plus pool pick": False,
     "plus pool jobs": False,
     "plus pool retry": True,

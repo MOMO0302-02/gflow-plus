@@ -94,6 +94,7 @@ CLI_TO_MCP: dict[str, str] = {
     "media restore": "gflow_media_restore",
     "plus health": "gflow_plus_health",
     "plus pool status": "gflow_plus_pool_status",
+    "plus pool progress": "gflow_plus_progress",
     "plus pool pick": "gflow_plus_pool_status",
     "plus pool jobs": "gflow_plus_job_status",
     "plus pool retry": "gflow_plus_retry_job",
@@ -330,8 +331,14 @@ _OPTION_EXEMPT: dict[str, str] = {
         "gflow_plus_pool_status already returns both recommended_image_profile and "
         "recommended_video_profile"
     ),
-    "plus run-batch:manifest": (
-        "reads a local JSON manifest file; MCP takes the items list directly"
+    "plus run-batch:manifests": (
+        "reads local JSON manifest files; MCP takes the items list directly"
+    ),
+    "plus run-batch:progress_interval": (
+        "CLI blocking wait progress output; MCP submit_batch returns immediately and callers poll"
+    ),
+    "plus run-batch:retries": (
+        "CLI blocking multi-pass retry loop; MCP callers invoke gflow_plus_retry_job after polling"
     ),
 }
 

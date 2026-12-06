@@ -35,7 +35,7 @@ def _profiles() -> list[ProfileMeta]:
     ]
 
 
-def _make_manager(tmp_path: Path, executor: Any) -> PoolJobManager:
+def _make_manager(tmp_path: Path, executor: Any, **overrides: Any) -> PoolJobManager:
     settings = PlusSettings(
         state_db_path=tmp_path / "plus_state.db",
         stagger_seconds=0.0,
@@ -49,6 +49,7 @@ def _make_manager(tmp_path: Path, executor: Any) -> PoolJobManager:
         rate_limit_cooldown_s=60.0,
         transient_cooldown_s=15.0,
         max_failover_attempts=3,
+        **overrides,
     )
     store = PlusStateStore(tmp_path / "plus_state.db")
 
@@ -492,10 +493,11 @@ async def test_pinned_head_waiter_relays_freed_lane_to_unfiltered_job(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_external_db_disable_wakes_waiting_jobs_to_fail_fast(
+async def test_external_db_disable_wakes_waiting_jobs_to_fail_after_the_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If another process disables every account in SQLite, the shared monitor wakes waiters."""
+    """If another process disables every account in SQLite, the shared monitor wakes waiters,
+    which hold for ``no_profile_hold_s`` and then fail."""
     monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.02)
     gate = asyncio.Event()
     started = asyncio.Event()
@@ -505,7 +507,7 @@ async def test_external_db_disable_wakes_waiting_jobs_to_fail_fast(
         await gate.wait()
         return ExecutionOutcome(status="succeeded", profile=profile)
 
-    manager = _make_manager(tmp_path, gated_exec)
+    manager = _make_manager(tmp_path, gated_exec, no_profile_hold_s=0.2)
     manager.scheduler.set_disabled("acc_b", disabled=True)
     manager.scheduler.set_disabled("acc_c", disabled=True)
     first = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "first"})
@@ -524,3 +526,357 @@ async def test_external_db_disable_wakes_waiting_jobs_to_fail_fast(
 
     gate.set()
     await manager.wait_jobs(job_ids=[first.job_id], timeout_s=2.0)
+
+
+@pytest.mark.asyncio
+async def test_reenabling_a_profile_within_the_hold_lets_the_queued_job_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live 2026-12-05: 858 jobs failed at once when every profile was briefly disabled."""
+    monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.02)
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile, media_id="m")
+
+    manager = _make_manager(tmp_path, fake_exec, no_profile_hold_s=10.0)
+    for name in ("acc_a", "acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    job = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "held"})
+    await asyncio.sleep(0.1)
+    assert manager.store.get_job_status(job.job_id) == "queued"
+
+    PlusStateStore(tmp_path / "plus_state.db").upsert_account_state("acc_b", disabled=False)
+
+    waited = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=3.0)
+    assert waited["jobs"][0]["status"] == "succeeded"
+    assert waited["jobs"][0]["profile"] == "acc_b"
+
+
+@pytest.mark.asyncio
+async def test_a_job_holding_for_a_profile_can_still_be_cancelled(tmp_path: Path) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec, no_profile_hold_s=60.0)
+    for name in ("acc_a", "acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    job = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "held"})
+    await asyncio.sleep(0.1)
+
+    assert manager.cancel_job(job.job_id)["changed"] is True
+    waited = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=1.0)
+    assert waited["jobs"][0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_no_hold_when_no_profile_could_ever_take_the_job(tmp_path: Path) -> None:
+    """A job pinned to a profile the pool does not have fails at once, hold or not."""
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec, no_profile_hold_s=60.0)
+    job = await manager.submit_job(
+        kind="upscale",
+        task_type="upscale_image",
+        payload={"media_id": "11111111-1111-1111-1111-111111111111", "scale": "2k"},
+        preferred_profile="ghost",
+    )
+    waited = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=2.0)
+    assert waited["jobs"][0]["status"] == "failed"
+    assert waited["jobs"][0]["error"]["type"] == "no-healthy-profile"
+
+
+def _bulk_jobs(store: PlusStateStore, batch_id: str, status: str, count: int, stamp: str) -> None:
+    for i in range(count):
+        store.create_job(
+            PoolJob(
+                job_id=f"{status}-{i}",
+                batch_id=batch_id,
+                kind="image",
+                task_type="t2i",
+                status=status,  # type: ignore[arg-type]
+                payload={"prompt": f"{status} {i}"},
+                created_at=stamp,
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_batch_past_500_jobs_is_not_reported_done_while_older_jobs_run(
+    tmp_path: Path,
+) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec)
+    # The oldest jobs are still queued; 510 newer ones finished and filled the 500-row window.
+    _bulk_jobs(manager.store, "big", "queued", 10, "2026-01-01T00:00:00.000Z")
+    _bulk_jobs(manager.store, "big", "succeeded", 510, "2026-01-02T00:00:00.000Z")
+
+    summary = manager.batch_summary("big")
+    assert summary["done"] is False
+    assert summary["total"] == 520
+    assert summary["counts"]["queued"] == 10
+
+    waited = await manager.wait_jobs(batch_id="big", timeout_s=0.1)
+    assert waited["done"] is False
+    assert waited["counts"]["succeeded"] == 510
+    assert sorted(waited["remaining_job_ids"]) == sorted(f"queued-{i}" for i in range(10))
+
+
+def test_active_job_count_covers_more_than_the_latest_twenty_jobs(tmp_path: Path) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec)
+    _bulk_jobs(manager.store, "b1", "queued", 25, "2026-01-01T00:00:00.000Z")
+    _bulk_jobs(manager.store, "b1", "succeeded", 30, "2026-01-02T00:00:00.000Z")
+    assert manager.active_job_count() == 25
+
+
+@pytest.mark.asyncio
+async def test_two_processes_recovering_at_once_adopt_an_orphan_only_once(tmp_path: Path) -> None:
+    ran: list[str] = []
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        ran.append(payload["prompt"])
+        return ExecutionOutcome(status="succeeded", profile=profile, media_id="m")
+
+    first = _make_manager(tmp_path, fake_exec)
+    second = _make_manager(tmp_path, fake_exec)
+    _orphan(first.store, "orphan", "image", "queued", "gone-owner")
+    # The second process listed the orphan before the first one adopted it.
+    stale = second.store.list_unfinished_jobs()
+
+    assert first.recover_orphans()["restarted"] == ["orphan"]
+    second.store.list_unfinished_jobs = lambda batch_id=None: stale  # type: ignore[method-assign]
+    assert second.recover_orphans() == {"restarted": [], "abandoned": []}
+
+    await first.wait_jobs(job_ids=["orphan"], timeout_s=5.0)
+    await asyncio.sleep(0.05)
+    assert ran == ["orphan"]
+
+
+def test_owner_probe_never_deletes_lock_files_and_survives_windows_sharing_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli.plus.pool import owner as owner_module
+
+    registry = OwnerRegistry(tmp_path)
+    dead = tmp_path / "dead-owner.lock"
+    dead.write_bytes(b"\0")
+    assert registry.is_alive("dead-owner") is False
+    assert dead.exists()  # deletion only happens after a successful claim
+
+    def sharing_violation(path: Path) -> int:
+        raise PermissionError(13, "file is being deleted", str(path))
+
+    monkeypatch.setattr(owner_module, "_open_lock_file", sharing_violation)
+    assert registry.is_alive("dead-owner") is True
+    monkeypatch.undo()
+
+    registry.forget("dead-owner")
+    assert not dead.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_with_one_invalid_item_queues_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    real_validate = manager_module.validate_payload
+
+    def validate(task_type: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        if payload.get("prompt") == "bad":
+            raise ValueError("start_image does not exist")
+        return real_validate(task_type, payload, **kw)
+
+    monkeypatch.setattr(manager_module, "validate_payload", validate)
+    manager = _make_manager(tmp_path, fake_exec)
+    with pytest.raises(ValueError, match="does not exist"):
+        await manager.submit_batch(
+            [
+                {"kind": "image", "prompt": "good 1"},
+                {"kind": "image", "prompt": "good 2"},
+                {"kind": "image", "prompt": "bad"},
+            ],
+            batch_id="b-invalid",
+        )
+    assert manager.store.count_job_statuses("b-invalid") == dict.fromkeys(
+        ("queued", "running", "succeeded", "failed", "indeterminate", "cancelled"), 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_retry_with_one_invalid_job_queues_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec)
+    _bulk_jobs(manager.store, "b-retry", "failed", 2, "2026-01-01T00:00:00.000Z")
+
+    def validate(task_type: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        if payload.get("prompt") == "failed 1":
+            raise ValueError("reference file is gone")
+        return dict(payload)
+
+    monkeypatch.setattr(manager_module, "validate_payload", validate)
+    with pytest.raises(ValueError, match="gone"):
+        await manager.retry_jobs(batch_id="b-retry")
+    assert manager.store.count_job_statuses("b-retry")["failed"] == 2
+    assert len(manager.list_jobs(batch_id="b-retry")) == 2
+
+
+def test_cancel_does_not_overwrite_a_job_another_process_just_started(tmp_path: Path) -> None:
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec)
+    _orphan(manager.store, "j", "video", "queued", "other-owner")
+    stale = manager.store.get_job("j")
+    assert stale is not None
+    # Another process starts the job between this process's read and its write.
+    started = manager.store.get_job("j")
+    assert started is not None
+    started.status = "running"
+    started.assigned_profile = "acc_b"
+    manager.store.save_job(started)
+    manager.store.get_job = lambda job_id: stale  # type: ignore[method-assign]
+
+    result = manager.cancel_job("j")
+    assert result["changed"] is False
+    assert result["job_status"] == "running"
+    assert manager.store.get_job_status("j") == "running"
+
+
+@pytest.mark.asyncio
+async def test_interrupting_the_runner_leaves_unsubmitted_jobs_queued_for_recovery(
+    tmp_path: Path,
+) -> None:
+    """asyncio.run cancels every task on Ctrl+C; what never reached Flow must stay queued."""
+    started = asyncio.Event()
+
+    async def gated_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    manager = _make_manager(tmp_path, gated_exec)
+    for name in ("acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    submitted = await manager.submit_batch(
+        [{"kind": "image", "prompt": f"shot {i}"} for i in range(4)], batch_id="b-int"
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    tasks = [t for t in asyncio.all_tasks() if t.get_name().startswith("gflow-plus-job-")]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    counts = manager.store.count_job_statuses(submitted["batch_id"])
+    assert counts["running"] == 1  # reached the executor: recovery treats it conservatively
+    assert counts["queued"] == 3
+    assert counts["failed"] == 0
+
+
+def test_cli_retry_waits_for_the_retried_jobs_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from click.testing import CliRunner
+
+    from gflow_cli.plus import cli_plus
+
+    ran: list[str] = []
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        await asyncio.sleep(0.05)
+        ran.append(payload["prompt"])
+        return ExecutionOutcome(status="succeeded", profile=profile, media_id="m")
+
+    manager = _make_manager(tmp_path, fake_exec)
+    _bulk_jobs(manager.store, "b-cli", "failed", 1, "2026-01-01T00:00:00.000Z")
+    monkeypatch.setattr(cli_plus, "get_pool_manager", lambda: manager)
+
+    result = CliRunner().invoke(cli_plus.plus, ["pool", "retry", "--job-id", "failed-0", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["retried"][0]["new_job"]["status"] == "succeeded"
+    assert ran == ["failed 0"]
+
+
+@pytest.mark.asyncio
+async def test_jobs_queued_behind_a_job_that_starts_holding_fail_after_the_hold_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.02)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        started.set()
+        await gate.wait()
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, gated_exec, no_profile_hold_s=0.3)
+    for name in ("acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    first = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "first"})
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    queued = [
+        await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": f"q{i}"})
+        for i in range(3)
+    ]
+    await asyncio.sleep(0.05)
+
+    PlusStateStore(tmp_path / "plus_state.db").upsert_account_state("acc_a", disabled=True)
+
+    waited = await manager.wait_jobs(job_ids=[j.job_id for j in queued], timeout_s=3.0)
+    assert waited["done"] is True
+    assert {j["error"]["type"] for j in waited["jobs"]} == {"no-healthy-profile"}
+    gate.set()
+    await manager.wait_jobs(job_ids=[first.job_id], timeout_s=2.0)
+
+
+@pytest.mark.asyncio
+async def test_hundreds_of_jobs_holding_for_a_profile_do_not_busy_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "_LANE_POLL_S", 0.05)
+
+    async def fake_exec(profile: str, task_type: str, payload: dict[str, Any]) -> ExecutionOutcome:
+        return ExecutionOutcome(status="succeeded", profile=profile)
+
+    manager = _make_manager(tmp_path, fake_exec, no_profile_hold_s=60.0)
+    for name in ("acc_a", "acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    orig_snapshot = manager.scheduler.snapshot_health
+    calls = 0
+
+    def counting_snapshot() -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_snapshot()
+
+    manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
+    submitted = await manager.submit_batch(
+        [{"kind": "image", "prompt": f"shot {i}"} for i in range(150)]
+    )
+    for _ in range(200):  # every job scans the accounts once, then holds
+        if calls >= 150:
+            break
+        await asyncio.sleep(0.05)
+    before = calls
+    await asyncio.sleep(0.3)
+    assert calls - before <= 12, f"busy-polling while holding: {calls - before} snapshots"
+
+    manager.scheduler.set_disabled("acc_a", disabled=False)
+    waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
+    assert waited["counts"]["succeeded"] == 150

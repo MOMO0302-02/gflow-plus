@@ -110,14 +110,13 @@ def test_parse_profile_proxies_normalizes_and_rejects_credentials() -> None:
 @pytest.mark.sharpit(allow_n_plus_one=True)
 async def test_default_pool_runs_shared_egress_jobs_in_parallel(tmp_path: Path) -> None:
     started: set[str] = set()
-    all_started = asyncio.Event()
+    two_started = asyncio.Event()
 
     async def execute(profile: str, _task_type: str, _payload: dict[str, Any]) -> ExecutionOutcome:
-        assert profile not in started
         started.add(profile)
-        if len(started) == 3:
-            all_started.set()
-        await asyncio.wait_for(all_started.wait(), timeout=1)
+        if len(started) >= 2:
+            two_started.set()
+        await asyncio.wait_for(two_started.wait(), timeout=1)
         return ExecutionOutcome(status="succeeded", profile=profile)
 
     manager, scheduler = _build_pool(tmp_path, execute)
@@ -125,7 +124,9 @@ async def test_default_pool_runs_shared_egress_jobs_in_parallel(tmp_path: Path) 
     result = await manager.wait_jobs(batch_id=batch["batch_id"], timeout_s=5)
 
     assert result["counts"]["succeeded"] == 3
-    assert scheduler.health_report()["max_concurrent_per_egress"] == 0
+    report = scheduler.health_report()
+    assert report["max_concurrent_per_egress"] == 0
+    assert report["egress_groups"][0]["current_cap"] == 2
 
 
 @pytest.mark.asyncio

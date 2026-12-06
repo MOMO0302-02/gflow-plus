@@ -206,6 +206,21 @@ def _isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
 
 
 @pytest.fixture(autouse=True)
+def _fresh_plus_pool() -> Iterator[None]:
+    """Drop the plus pool singletons after each test.
+
+    The MCP entry points start orphan recovery, which builds the process-wide pool
+    manager against the current test's home; the next test must not inherit it.
+    """
+    yield
+    from gflow_cli.plus.config import reset_plus_settings
+    from gflow_cli.plus.pool.manager import reset_pool_manager
+
+    reset_pool_manager()
+    reset_plus_settings()
+
+
+@pytest.fixture(autouse=True)
 def _no_outbound_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Point every proxy at a closed local port so no unit test, or child it spawns, goes online.
 

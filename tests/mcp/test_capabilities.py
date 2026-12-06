@@ -114,6 +114,7 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "video assemble": None,
     "plus health": "credits.balance",
     "plus pool status": None,
+    "plus pool progress": None,
     "plus pool pick": None,
     "plus pool jobs": None,
     "plus pool retry": _IMAGE,

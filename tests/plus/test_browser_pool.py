@@ -223,3 +223,69 @@ async def test_scheduler_refresh_evicts_warm_browser_before_inspect(tmp_path: Pa
     await scheduler.refresh_credits(force=True)
     assert events == ["inspect:acc_a"]
     assert pool.warm_profiles() == []
+
+
+@pytest.mark.asyncio
+async def test_evicting_a_leased_browser_waits_for_the_running_job(tmp_path: Path) -> None:
+    """A proxy change or account exclude must not kill an in-flight render."""
+    created: list[_FakeClient] = []
+    pool = WarmBrowserPool(
+        settings=PlusSettings(warm_browser_ttl_s=60.0),
+        client_factory=lambda **kw: created.append(c := _FakeClient(**kw)) or c,
+    )
+    async with pool.checkout(
+        "acc_a",
+        profile_dir=tmp_path / "p_a",
+        headless=False,
+        transport="ui_automation",
+        out_dir=tmp_path,
+    ) as leased:
+        assert await pool.evict("acc_a") is True
+        assert leased.exits == 0
+        assert pool.warm_profiles() == []
+        assert await pool.close_all() == 0
+    assert created[0].exits == 1
+
+
+@pytest.mark.asyncio
+async def test_close_all_defers_leased_browsers_and_closes_idle_ones(tmp_path: Path) -> None:
+    created: list[_FakeClient] = []
+    pool = WarmBrowserPool(
+        settings=PlusSettings(warm_browser_ttl_s=60.0),
+        client_factory=lambda **kw: created.append(c := _FakeClient(**kw)) or c,
+    )
+    async with pool.checkout(
+        "idle", profile_dir=tmp_path / "p_i", headless=False, transport="x", out_dir=tmp_path
+    ):
+        pass
+    async with pool.checkout(
+        "busy", profile_dir=tmp_path / "p_b", headless=False, transport="x", out_dir=tmp_path
+    ) as busy:
+        assert await pool.close_all() == 2
+        assert created[0].exits == 1
+        assert busy.exits == 0
+    assert busy.exits == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slot_replaced_while_leased_is_closed_when_released(tmp_path: Path) -> None:
+    created: list[_FakeClient] = []
+    pool = WarmBrowserPool(
+        settings=PlusSettings(warm_browser_ttl_s=60.0),
+        client_factory=lambda **kw: created.append(c := _FakeClient(**kw)) or c,
+    )
+    try:
+        async with pool.checkout(
+            "acc_a", profile_dir=tmp_path / "p", headless=False, transport="x", out_dir=tmp_path
+        ) as old:
+            # A checkout with other settings replaces the slot while ``old`` is still leased.
+            async with pool.checkout(
+                "acc_a", profile_dir=tmp_path / "p", headless=True, transport="x", out_dir=tmp_path
+            ) as new:
+                assert new is not old
+            assert old.exits == 0
+        assert old.exits == 1  # previously leaked: Chrome and its ProfileLease stayed open
+        assert new.exits == 0
+        assert pool.warm_profiles() == ["acc_a"]
+    finally:
+        await pool.close_all()
