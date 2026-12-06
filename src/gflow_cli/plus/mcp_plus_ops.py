@@ -18,6 +18,8 @@ from gflow_cli.errors import QueueSchemaError
 from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.server import server
 from gflow_cli.plus import mcp_plus as core
+from gflow_cli.plus.config import get_plus_settings
+from gflow_cli.plus.pool.progress import build_progress_report
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
 
 _MediaKind = Annotated[
@@ -39,6 +41,8 @@ _ControlAction = Annotated[
         "renew",
         "exclude",
         "include",
+        "set-active",
+        "set_active",
         "close_browser",
         "set_proxy",
         "clear_proxy",
@@ -49,7 +53,10 @@ _ControlAction = Annotated[
             "clear_cooldown: clear cooldown and AIMD backoff on one or all profiles; "
             "renew: headlessly renew a profile's Flow session and refresh credits; "
             "exclude/include: disable or re-enable a profile in automatic scheduling; "
-            "close_browser: close idle warm Chrome window(s) immediately; "
+            "set-active / set_active: atomically enable the listed profiles and disable all "
+            "others in one transaction (pass profiles=['a','b'] or 'a,b'); "
+            "close_browser: close idle warm Chrome window(s) immediately (one still running "
+            "a job closes when that job finishes); "
             "set_proxy: bind a per-profile proxy URL (scheme://host:port, no credentials) "
             "and evict its warm browser so the new egress IP takes effect immediately; "
             "clear_proxy: remove persisted per-profile proxy binding for one or all profiles; "
@@ -340,13 +347,35 @@ async def gflow_plus_retry_job(
     )
 
 
+async def _set_active_pool_profiles(
+    scheduler: AccountPoolScheduler, action: str, profiles: list[str] | str | None
+) -> dict[str, Any]:
+    if isinstance(profiles, str):
+        parsed = [part.strip() for part in profiles.split(",") if part.strip()]
+    elif isinstance(profiles, list):
+        parsed = [str(part).strip() for part in profiles if str(part).strip()]
+    else:
+        parsed = []
+    if not parsed:
+        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
+            "Profiles Required",
+            f"action={action!r} requires a non-empty profiles list or comma-separated string.",
+        )
+    try:
+        res = await scheduler.set_active_profiles(parsed)
+    except ValueError as exc:
+        return common._bad_param("Invalid Profiles", str(exc))  # pyright: ignore[reportPrivateUsage]
+    return {"status": "ok", "action": action, **res}
+
+
 @server.tool(
     name="gflow_plus_profile_control",
     description=(
         "Manage multi-account pool lanes without restarting MCP (zero credits): clear "
         "cooldowns, headlessly renew a profile's Flow session, temporarily exclude/include "
-        "an account from scheduling, bind/clear per-profile residential proxies "
-        "(set_proxy/clear_proxy), or close idle warm Chrome windows."
+        "an account, atomically switch the active set (set-active / set_active), bind/clear "
+        "per-profile residential proxies (set_proxy/clear_proxy), or close idle warm Chrome "
+        "windows."
     ),
 )
 @common._guarded  # pyright: ignore[reportPrivateUsage]
@@ -362,6 +391,15 @@ async def gflow_plus_profile_control(
             )
         ),
     ] = None,
+    profiles: Annotated[
+        list[str] | str | None,
+        Field(
+            description=(
+                "Active profile names for action='set-active' / 'set_active' "
+                "(list of names or comma-separated string)."
+            )
+        ),
+    ] = None,
     proxy: Annotated[
         str | None,
         Field(
@@ -374,6 +412,8 @@ async def gflow_plus_profile_control(
 ) -> dict[str, Any]:
     """Perform a runtime maintenance action on one or all pool profiles."""
     scheduler = core._pool().scheduler  # pyright: ignore[reportPrivateUsage]
+    if action in ("set-active", "set_active"):
+        return await _set_active_pool_profiles(scheduler, action, profiles)
     if action == "clear_cooldown":
         cleared = scheduler.clear_cooldown(profile)
         return {"status": "ok", "action": action, "profile": profile or "*", "cleared": cleared}
@@ -501,3 +541,43 @@ async def gflow_plus_list_media(
         limit=limit,
         offset=offset,
     )
+
+
+@server.tool(
+    name="gflow_plus_progress",
+    description=(
+        "Fast read-only SQL progress report across plus_state.db (no 500-row cap, works on "
+        "10k+ row DBs without opening browsers or taking write locks): exact status counts, "
+        "top failure reasons, per-profile 15m/60m throughput and median duration, overall ETA, "
+        "and currently running jobs with elapsed time and worker phase."
+    ),
+)
+@common._guarded  # pyright: ignore[reportPrivateUsage]
+async def gflow_plus_progress(
+    *,
+    batch_id: Annotated[
+        str | None,
+        Field(description="Filter progress to one batch_id (mutually exclusive with label)."),
+    ] = None,
+    label: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Filter progress by SQL LIKE pattern on job label, e.g. 'scene_%' "
+                "(mutually exclusive with batch_id)."
+            )
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Return indexed read-only progress metrics for all jobs, one batch, or a label pattern."""
+    settings = get_settings()
+    worker_db = settings.db_path or (settings.home / "gflow.db")
+    try:
+        return build_progress_report(
+            get_plus_settings().resolved_state_db_path(),
+            batch_id=batch_id,
+            label=label,
+            worker_db_path=worker_db,
+        )
+    except ValueError as exc:
+        return common._bad_param("Invalid Progress Filter", str(exc))  # pyright: ignore[reportPrivateUsage]

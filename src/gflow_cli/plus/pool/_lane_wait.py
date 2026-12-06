@@ -42,6 +42,7 @@ class LaneWaitQueue:
         self._monitor: asyncio.Task[None] | None = None
         self._epoch: int = 0
         self._last_disabled: frozenset[str] | None = None
+        self._last_any_eligible: bool | None = None
 
     def has_unfiltered_waiter(self, kind: JobKind) -> bool:
         """True if an unfiltered job of ``kind`` is already waiting in FIFO order."""
@@ -120,19 +121,26 @@ class LaneWaitQueue:
                 if not kinds:
                     continue
                 has_free, any_eligible, disabled_set = self._probe_fn(kinds)
+                # Wake everyone only when eligibility changes, not on every tick while no
+                # profile is usable: jobs holding for a profile would otherwise busy-poll.
                 disabled_changed = (
                     self._last_disabled is not None and disabled_set != self._last_disabled
                 )
+                eligibility_changed = (
+                    self._last_any_eligible is not None and any_eligible != self._last_any_eligible
+                )
                 self._last_disabled = disabled_set
-                if not any_eligible or disabled_changed:
+                self._last_any_eligible = any_eligible
+                if eligibility_changed or disabled_changed:
                     self.notify(all_waiters=True)
                 elif has_free:
                     self.notify(all_waiters=False)
         except asyncio.CancelledError:
             return
         finally:
+            # The eligibility baseline survives a restart, so a change made while no job was
+            # waiting (e.g. between two waits of a job holding for a profile) is still seen.
             self._monitor = None
-            self._last_disabled = None
 
     def close(self) -> None:
         """Stop the shared monitor task if running."""
@@ -156,7 +164,12 @@ def probe_scheduler_availability(
     )
     has_free = any(
         a.healthy
-        and any(scheduler.can_schedule_profile_now(a.profile, a.egress_group, k) for k in kinds)
+        and any(
+            scheduler.can_schedule_profile_now(
+                a.profile, a.egress_group, k, cap=a.egress_current_cap
+            )
+            for k in kinds
+        )
         for a in accounts
     )
     return has_free, any_eligible, disabled_set

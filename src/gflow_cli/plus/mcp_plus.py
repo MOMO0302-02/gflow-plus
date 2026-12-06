@@ -158,7 +158,7 @@ async def gflow_plus_pool_status() -> dict[str, Any]:
     return {
         **report,
         "recent_jobs_count": len(recent),
-        "active_jobs": sum(1 for j in recent if j.status in ("queued", "running")),
+        "active_jobs": manager.active_job_count(),
     }
 
 

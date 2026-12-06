@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,9 +13,13 @@ from rich.table import Table
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import spends_credits
+from gflow_cli.config import get_settings
+from gflow_cli.plus.batch_runner import load_manifest_items, run_manifests
+from gflow_cli.plus.config import get_plus_settings
 from gflow_cli.plus.mcp_plus_ops import query_cross_account_media
-from gflow_cli.plus.pool.manager import get_pool_manager
+from gflow_cli.plus.pool.manager import PoolJobManager, get_pool_manager
 from gflow_cli.plus.pool.models import JobKind, JobStatus
+from gflow_cli.plus.pool.progress import build_progress_report
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
 from gflow_cli.plus.win_stealth import hide_offscreen_chrome_windows
 
@@ -115,7 +119,7 @@ def pool_status(as_json: bool) -> None:
     payload: dict[str, Any] = {
         **report,
         "recent_jobs_count": len(recent),
-        "active_jobs": sum(1 for j in recent if j.status in ("queued", "running")),
+        "active_jobs": manager.active_job_count(),
     }
     if as_json:
         click.echo(json_output.dumps(payload))
@@ -125,6 +129,92 @@ def pool_status(as_json: bool) -> None:
         f"Active jobs: {payload['active_jobs']} | "
         f"Total credits (cached): {payload['total_credits']}"
     )
+    for eg in cast("list[dict[str, Any]]", payload.get("egress_groups", [])):
+        cap_str = str(eg["current_cap"]) if eg.get("current_cap") is not None else "uncapped"
+        mult = eg.get("backoff_multiplier", 1.0)
+        rem = eg.get("cooldown_remaining_s", 0)
+        cd = f" | cooldown={rem}s" if rem else ""
+        console.print(
+            f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
+            f"cap={cap_str} | backoff={mult}x | "
+            f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
+        )
+
+
+def _render_progress_tables(report: dict[str, Any]) -> None:
+    counts = cast("dict[str, int]", report["counts"])
+    console.print(
+        f"Progress: done={counts['succeeded']}/{report['total']} "
+        f"running={counts['running']} queued={counts['queued']} "
+        f"failed={counts['failed']} indeterminate={counts['indeterminate']} "
+        f"cancelled={counts['cancelled']} | "
+        f"rate={report['recent_rate_per_min']}/min | ETA {report['eta_human']}"
+    )
+    profiles = cast("list[dict[str, Any]]", report["profiles"])
+    if profiles:
+        ptable = Table(title="Per-Profile Throughput")
+        ptable.add_column("Profile", style="cyan")
+        ptable.add_column("15m", justify="right")
+        ptable.add_column("60m", justify="right")
+        ptable.add_column("Median (s)", justify="right")
+        for row in profiles:
+            med = f"{row['median_duration_s']}s" if row["median_duration_s"] is not None else "-"
+            ptable.add_row(
+                str(row["profile"]), str(row["succeeded_15m"]), str(row["succeeded_60m"]), med
+            )
+        console.print(ptable)
+    failures = cast("list[dict[str, Any]]", report["top_failures"])
+    if failures:
+        ftable = Table(title="Top Failure Reasons")
+        ftable.add_column("Error Type", style="red")
+        ftable.add_column("Count", justify="right")
+        for row in failures:
+            ftable.add_row(str(row["error_type"]), str(row["count"]))
+        console.print(ftable)
+    running = cast("list[dict[str, Any]]", report["running_jobs"])
+    if running:
+        rtable = Table(title="Running Jobs")
+        rtable.add_column("Label", style="cyan")
+        rtable.add_column("Profile")
+        rtable.add_column("Phase")
+        rtable.add_column("Elapsed", justify="right")
+        for row in running:
+            el = f"{row['elapsed_s']}s" if row["elapsed_s"] is not None else "-"
+            rtable.add_row(
+                str(row["label"] or row["job_id"]),
+                str(row["profile"] or "-"),
+                str(row["phase"] or "-"),
+                el,
+            )
+        console.print(rtable)
+
+
+@spends_credits(False)
+@pool_group.command("progress")
+@click.option("--batch", "--batch-id", "batch_id", default=None, help="Filter by batch_id.")
+@click.option(
+    "--label",
+    default=None,
+    help="Filter by SQL LIKE pattern on job label (e.g. 'scene_%').",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def pool_progress(batch_id: str | None, label: str | None, as_json: bool) -> None:
+    """Show SQL status counts, throughput, top failures, ETA, and running jobs (read-only)."""
+    settings = get_settings()
+    worker_db = settings.db_path or (settings.home / "gflow.db")
+    try:
+        report = build_progress_report(
+            get_plus_settings().resolved_state_db_path(),
+            batch_id=batch_id,
+            label=label,
+            worker_db_path=worker_db,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+    if as_json:
+        click.echo(json_output.dumps(report))
+        return
+    _render_progress_tables(report)
 
 
 @spends_credits(False)
@@ -197,40 +287,98 @@ def pool_jobs(
 
 
 def _load_manifest_items(manifest: Path) -> list[dict[str, Any]]:
-    raw = json.loads(manifest.read_text(encoding="utf-8"))
-    if isinstance(raw, dict):
-        mapping = cast("dict[str, object]", raw)
-        if "items" in mapping and isinstance(mapping["items"], list):
-            return cast("list[dict[str, Any]]", mapping["items"])
-    if isinstance(raw, list):
-        return cast("list[dict[str, Any]]", raw)
-    raise click.BadParameter("Manifest must be a JSON list or an object containing 'items'.")
+    try:
+        return load_manifest_items(manifest)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+async def _wait_until_done(
+    manager: PoolJobManager, *, job_ids: list[str] | None = None, batch_id: str | None = None
+) -> None:
+    """Keep this process (and so its job tasks) alive until every job has finished.
+
+    ``asyncio.run`` cancels the remaining tasks when its coroutine returns, so a command
+    that returned right after submitting would leave its jobs queued under a dead owner.
+    """
+    while True:
+        state = await manager.wait_jobs(job_ids=job_ids or (), batch_id=batch_id, timeout_s=25.0)
+        if state["done"]:
+            return
+
+
+def _run_recovering(work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    """Run ``work`` after adopting jobs a dead gflow process left unfinished.
+
+    The adopted jobs are waited for too: exiting while they ran would leave them under a
+    dead owner again, and a video cut off mid-render would end up indeterminate.
+    """
+
+    async def _main() -> dict[str, Any]:
+        manager = get_pool_manager()
+        adopted = list(manager.recover_orphans()["restarted"])
+        result = await work()
+        if adopted:
+            await _wait_until_done(manager, job_ids=adopted)
+        return result
+
+    return asyncio.run(_main())
 
 
 @spends_credits(True)
 @plus.command("run-batch")
-@click.argument("manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument(
+    "manifests",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
 @click.option(
     "--skip-if-exists/--no-skip-if-exists",
     default=True,
     show_default=True,
     help="Skip items whose output_file already exists and is non-empty.",
 )
+@click.option(
+    "--progress-interval",
+    default=30.0,
+    show_default=True,
+    type=click.FloatRange(min=0.0),
+    help="Seconds between progress updates (0 disables; printed to stderr in --json mode).",
+)
+@click.option(
+    "--retries",
+    default=0,
+    show_default=True,
+    type=click.IntRange(min=0),
+    help="Extra per-item retry passes for charged='no' final failures (respects skip-if-exists).",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def plus_run_batch(manifest: Path, skip_if_exists: bool, as_json: bool) -> None:
-    """Run a JSON batch manifest across all healthy profiles in parallel."""
-    items = _load_manifest_items(manifest)
+def plus_run_batch(
+    manifests: tuple[Path, ...],
+    skip_if_exists: bool,
+    progress_interval: float,
+    retries: int,
+    as_json: bool,
+) -> None:
+    """Run one or more JSON batch manifests across all healthy profiles in one process."""
+    parsed = [(manifest, _load_manifest_items(manifest)) for manifest in manifests]
+
+    def _emit_progress(line: str) -> None:
+        click.echo(line, err=as_json)
 
     async def _run() -> dict[str, Any]:
         manager = get_pool_manager()
-        submitted = await manager.submit_batch(items, skip_if_exists=skip_if_exists)
-        batch_id = str(submitted["batch_id"])
-        while True:
-            state = await manager.wait_jobs(batch_id=batch_id, timeout_s=25.0)
-            if state["done"]:
-                return manager.batch_summary(batch_id)
+        return await run_manifests(
+            manager,
+            parsed,
+            skip_if_exists=skip_if_exists,
+            retries=retries,
+            progress_interval=progress_interval,
+            emit_progress=_emit_progress,
+        )
 
-    summary = asyncio.run(_run())
+    summary = _run_recovering(_run)
     if as_json:
         click.echo(json_output.dumps(summary))
         return
@@ -261,17 +409,26 @@ def pool_retry(
     profile: str | None,
     as_json: bool,
 ) -> None:
-    """Re-submit failed or cancelled pool jobs safely."""
+    """Re-submit failed or cancelled pool jobs safely and wait for them to finish."""
 
     async def _run() -> dict[str, Any]:
-        return await get_pool_manager().retry_jobs(
+        manager = get_pool_manager()
+        result = await manager.retry_jobs(
             job_id=job_id,
             batch_id=batch_id,
             force_spent=force_spent,
             preferred_profile=profile,
         )
+        retried = cast("list[dict[str, Any]]", result.get("retried", []))
+        new_ids = [str(entry["new_job"]["job_id"]) for entry in retried]
+        if new_ids:
+            await _wait_until_done(manager, job_ids=new_ids)
+            final = {j.job_id: j.to_brief_dict() for j in manager.store.get_jobs(new_ids)}
+            for entry in retried:
+                entry["new_job"] = final.get(str(entry["new_job"]["job_id"]), entry["new_job"])
+        return result
 
-    result = asyncio.run(_run())
+    result = _run_recovering(_run)
     if as_json:
         click.echo(json_output.dumps(result))
         return
@@ -279,6 +436,71 @@ def pool_retry(
         console.print(f"[red]{result.get('error')}[/red]")
         return
     console.print(f"Retried: {result['retried_count']} | Skipped: {result['skipped_count']}")
+    for entry in cast("list[dict[str, Any]]", result["retried"]):
+        console.print(
+            f"  {entry['original_job_id']} -> {entry['new_job']['job_id']}: "
+            f"{entry['new_job']['status']}"
+        )
+
+
+def _parse_profiles_csv(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        raise click.BadParameter("action='set-active' requires --profiles a,b,c")
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    if not names:
+        raise click.BadParameter("action='set-active' requires at least one profile name")
+    return names
+
+
+async def _dispatch_profile_control(
+    scheduler: AccountPoolScheduler,
+    action: str,
+    profile: str | None,
+    proxy: str | None,
+    profiles: str | None,
+) -> dict[str, Any]:
+    if action in ("set-active", "set_active"):
+        try:
+            res = await scheduler.set_active_profiles(_parse_profiles_csv(profiles))
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="'--profiles'") from exc
+        return {"status": "ok", "action": action, **res}
+    bulk = await _dispatch_bulk_profile_control(scheduler, action, profile)
+    if bulk is not None:
+        return bulk
+    if not profile or profile == "*":
+        raise click.BadParameter(f"action={action!r} requires --profile <name>")
+    if action == "set_proxy":
+        return await _set_pool_profile_proxy(scheduler, profile, proxy)
+    if action in ("include", "exclude"):
+        disabled = action == "exclude"
+        scheduler.set_disabled(profile, disabled=disabled)
+        if disabled:
+            await scheduler.close_warm_browsers(profile)
+        return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
+    return {"status": "ok", "action": action, "account": await scheduler.renew_profile(profile)}
+
+
+async def _dispatch_bulk_profile_control(
+    scheduler: AccountPoolScheduler, action: str, profile: str | None
+) -> dict[str, Any] | None:
+    if action == "clear_cooldown":
+        return {"status": "ok", "action": action, "cleared": scheduler.clear_cooldown(profile)}
+    if action == "close_browser":
+        return {
+            "status": "ok",
+            "action": action,
+            "closed": await scheduler.close_warm_browsers(profile),
+        }
+    if action == "clear_proxy":
+        return {"status": "ok", "action": action, "cleared": await scheduler.clear_proxy(profile)}
+    if action == "clear_sticky_project":
+        return {
+            "status": "ok",
+            "action": action,
+            "cleared": scheduler.clear_sticky_project(profile),
+        }
+    return None
 
 
 @spends_credits(False)
@@ -291,6 +513,8 @@ def pool_retry(
             "renew",
             "exclude",
             "include",
+            "set-active",
+            "set_active",
             "close_browser",
             "set_proxy",
             "clear_proxy",
@@ -300,6 +524,11 @@ def pool_retry(
 )
 @click.option("--profile", default=None, help="Target profile name (or '*' for all).")
 @click.option(
+    "--profiles",
+    default=None,
+    help="Comma-separated active profile names for set-active (enables these, disables the rest).",
+)
+@click.option(
     "--proxy",
     default=None,
     help="Proxy URL for set_proxy (http://host:port, https://host:port, or socks5://host:port).",
@@ -308,35 +537,16 @@ def pool_retry(
 def pool_profile_control(
     action: str,
     profile: str | None,
+    profiles: str | None,
     proxy: str | None,
     as_json: bool,
 ) -> None:
-    """Clear cooldowns, renew sessions, bind per-profile proxies, or close warm browsers."""
+    """Clear cooldowns, renew sessions, toggle active profiles, bind proxies, or close browsers."""
 
     async def _run() -> dict[str, Any]:
-        scheduler = get_pool_manager().scheduler
-        if action == "clear_cooldown":
-            return {"status": "ok", "action": action, "cleared": scheduler.clear_cooldown(profile)}
-        if action == "close_browser":
-            closed = await scheduler.close_warm_browsers(profile)
-            return {"status": "ok", "action": action, "closed": closed}
-        if action == "clear_proxy":
-            cleared = await scheduler.clear_proxy(profile)
-            return {"status": "ok", "action": action, "cleared": cleared}
-        if action == "clear_sticky_project":
-            cleared = scheduler.clear_sticky_project(profile)
-            return {"status": "ok", "action": action, "cleared": cleared}
-        if not profile or profile == "*":
-            raise click.BadParameter(f"action={action!r} requires --profile <name>")
-        if action == "set_proxy":
-            return await _set_pool_profile_proxy(scheduler, profile, proxy)
-        if action in ("include", "exclude"):
-            disabled = action == "exclude"
-            scheduler.set_disabled(profile, disabled=disabled)
-            if disabled:
-                await scheduler.close_warm_browsers(profile)
-            return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
-        return {"status": "ok", "action": action, "account": await scheduler.renew_profile(profile)}
+        return await _dispatch_profile_control(
+            get_pool_manager().scheduler, action, profile, proxy, profiles
+        )
 
     result = asyncio.run(_run())
     output = json_output.dumps(result)
@@ -447,13 +657,11 @@ def plus_upscale(
             preferred_profile=profile,
             skip_if_exists=skip_if_exists,
         )
-        while True:
-            state = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=25.0)
-            if state["done"]:
-                final = manager.get_job(job.job_id)
-                return final.to_public_dict() if final is not None else job.to_public_dict()
+        await _wait_until_done(manager, job_ids=[job.job_id])
+        final = manager.get_job(job.job_id)
+        return final.to_public_dict() if final is not None else job.to_public_dict()
 
-    done = asyncio.run(_run())
+    done = _run_recovering(_run)
     if as_json:
         click.echo(json_output.dumps(done))
         return
@@ -517,13 +725,11 @@ def plus_extend(
             preferred_profile=profile,
             skip_if_exists=skip_if_exists,
         )
-        while True:
-            state = await manager.wait_jobs(job_ids=[job.job_id], timeout_s=25.0)
-            if state["done"]:
-                final = manager.get_job(job.job_id)
-                return final.to_public_dict() if final is not None else job.to_public_dict()
+        await _wait_until_done(manager, job_ids=[job.job_id])
+        final = manager.get_job(job.job_id)
+        return final.to_public_dict() if final is not None else job.to_public_dict()
 
-    done = asyncio.run(_run())
+    done = _run_recovering(_run)
     if as_json:
         click.echo(json_output.dumps(done))
         return

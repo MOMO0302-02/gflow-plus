@@ -78,6 +78,32 @@ class PlusSettings(BaseSettings):
         le=10,
         description="Maximum distinct profile attempts for a non-charged failure.",
     )
+    no_profile_hold_s: float = Field(
+        default=1800.0,
+        ge=0.0,
+        description=(
+            "Seconds a queued job waits for a profile to become usable again when every "
+            "candidate is disabled, logged out, or in an auth cooldown, before failing with "
+            "no-healthy-profile (0 fails at once, as before)."
+        ),
+    )
+    recovery_interval_s: float = Field(
+        default=60.0,
+        ge=0.0,
+        description=(
+            "Seconds between orphan-recovery passes while the MCP server runs (it also "
+            "runs once at startup; 0 keeps only the startup and on-demand passes)."
+        ),
+    )
+    presubmit_watchdog_s: float = Field(
+        default=480.0,
+        ge=0.0,
+        description=(
+            "Seconds a job may stay before its submit (browser start, project, uploads) "
+            "before it is stopped, its browser closed and the job failed over as "
+            "charged=no (0 disables the watchdog)."
+        ),
+    )
     default_wait_timeout_s: float = Field(
         default=25.0,
         ge=1.0,
@@ -113,6 +139,22 @@ class PlusSettings(BaseSettings):
         description=(
             "Optional local concurrency cap for jobs sharing an egress IP/proxy group "
             "(0 leaves it uncapped)."
+        ),
+    )
+    adaptive_concurrency: bool = Field(
+        default=True,
+        description=(
+            "When true, dynamically adjust per-egress concurrency with AIMD: start at "
+            "min(2, max_cap), step down on WAF/unusual-activity/reCAPTCHA, and step up "
+            "after adaptive_step_up_after consecutive clean successes (false = static cap)."
+        ),
+    )
+    adaptive_step_up_after: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            "Consecutive clean successes on an egress group with no WAF before adaptive "
+            "concurrency increases current_cap by 1 (up to max_cap)."
         ),
     )
     egress_min_interval_s: float = Field(
