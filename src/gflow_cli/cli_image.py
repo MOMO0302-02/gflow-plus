@@ -1124,7 +1124,28 @@ async def _download_images(
     return saved_paths
 
 
-async def _generate_verify_download(
+async def _call_generate_images(
+    client: FlowApiClient,
+    *,
+    project_id: str,
+    req: GenerateImageRequest,
+    count: int,
+    name_resolver: Callable[[str], str | None] | None = None,
+) -> list[GeneratedImage]:
+    # Kwarg passed only when a resolver exists (#546) — duck-typed client
+    # fakes in tests keep their pre-#546 signatures.
+    resolver_kw: dict[str, Any] = {} if name_resolver is None else {"name_resolver": name_resolver}
+    if count == 1:
+        return [await client.generate_image(project_id=project_id, req=req, **resolver_kw)]
+    return await client.generate_images_batch(
+        project_id=project_id,
+        req=req,
+        count=count,
+        **resolver_kw,
+    )
+
+
+async def _verify_and_download(
     client: FlowApiClient,
     *,
     recorder: OperationRecorder,
@@ -1133,35 +1154,14 @@ async def _generate_verify_download(
     project: ProjectInfo,
     project_created: bool,
     req: GenerateImageRequest,
-    count: int,
+    images: list[GeneratedImage],
     out: Path | None,
     output_root: Path,
     output_file: Path | None,
     operation_kind: str,
     undownloaded: list[str],
     input_media_ids: Sequence[str] = (),
-    name_resolver: Callable[[str], str | None] | None = None,
-) -> tuple[list[GeneratedImage], list[Path]]:
-    """Generate ``count`` images, verify attribution, and download them (t2i/i2i shared tail).
-
-    #1035: when the download fails, the images Flow returned are recorded as a
-    STARTED operation and their ids land in ``undownloaded``; the caller's failure
-    funnel passes them on so that row ends FAILED. Generation and attribution
-    errors raise before the download and keep their own path.
-    """
-    project_id = project.project_id
-    # Kwarg passed only when a resolver exists (#546) — duck-typed client
-    # fakes in tests keep their pre-#546 signatures.
-    resolver_kw: dict[str, Any] = {} if name_resolver is None else {"name_resolver": name_resolver}
-    if count == 1:
-        images = [await client.generate_image(project_id=project_id, req=req, **resolver_kw)]
-    else:
-        images = await client.generate_images_batch(
-            project_id=project_id,
-            req=req,
-            count=count,
-            **resolver_kw,
-        )
+) -> list[Path]:
     recorder.verify_media_attribution(profile_name=profile_name, images=images)
     saved_paths: list[Path] = []
     try:
@@ -1184,9 +1184,9 @@ async def _generate_verify_download(
                 operation_kind=operation_kind,
             )
         )
-        _print_undownloaded_hint(client, profile_name, project_id, undownloaded)
+        _print_undownloaded_hint(client, profile_name, project.project_id, undownloaded)
         raise
-    return images, saved_paths
+    return saved_paths
 
 
 def _print_undownloaded_hint(
@@ -1320,7 +1320,10 @@ async def _run_t2i(
                     f"  Generating {count} image(s) ({req.model.value}, {req.aspect.value})...",
                 )
 
-            images, saved_paths = await _generate_verify_download(
+            images = await _call_generate_images(
+                client, project_id=project.project_id, req=req, count=count
+            )
+            saved_paths = await _verify_and_download(
                 client,
                 recorder=recorder,
                 profile_name=profile_name,
@@ -1328,7 +1331,7 @@ async def _run_t2i(
                 project=project,
                 project_created=project_created,
                 req=req,
-                count=count,
+                images=images,
                 out=out,
                 output_root=output_root,
                 output_file=output_file,
@@ -1862,33 +1865,25 @@ async def _run_i2i(
                 )
             project_ = project  # narrowed for the closure
 
-            async def _generate(
-                request: GenerateImageRequest,
-            ) -> tuple[list[GeneratedImage], list[Path]]:
-                return await _generate_verify_download(
+            # #546 rename self-healing: on a picker miss for a UUID ref the
+            # transport re-fetches the project listing for the CURRENT name.
+            resolver = wire_refresh_resolver(
+                client, profile_name=profile_name, project_id=project_.project_id
+            )
+
+            async def _generate(request: GenerateImageRequest) -> list[GeneratedImage]:
+                return await _call_generate_images(
                     client,
-                    recorder=recorder,
-                    profile_name=profile_name,
-                    profile_dir=profile_dir,
-                    project=project_,
-                    project_created=project_created,
+                    project_id=project_.project_id,
                     req=request,
                     count=count,
-                    out=out,
-                    output_root=output_root,
-                    output_file=output_file,
-                    operation_kind="i2i",
-                    undownloaded=undownloaded,
-                    input_media_ids=[ref.name for ref in request.refs],
-                    # #546 rename self-healing: on a picker miss for a UUID ref the
-                    # transport re-fetches the project listing for the CURRENT name.
-                    name_resolver=wire_refresh_resolver(
-                        client, profile_name=profile_name, project_id=project_.project_id
-                    ),
+                    name_resolver=resolver,
                 )
 
             # #772: a local --ref goes into the project once; later runs mention it.
-            (images, saved_paths), req = await generate_reusing_uploads(
+            # `_generate` reads nothing about the refs, so a new one may be uploaded
+            # inside the generation's own editor visit.
+            images, req = await generate_reusing_uploads(
                 client,
                 req,
                 recorder=recorder,
@@ -1896,6 +1891,23 @@ async def _run_i2i(
                 profile_dir=profile_dir,
                 project=project,
                 generate=_generate,
+                upload_in_editor=True,
+            )
+            saved_paths = await _verify_and_download(
+                client,
+                recorder=recorder,
+                profile_name=profile_name,
+                profile_dir=profile_dir,
+                project=project_,
+                project_created=project_created,
+                req=req,
+                images=images,
+                out=out,
+                output_root=output_root,
+                output_file=output_file,
+                operation_kind="i2i",
+                undownloaded=undownloaded,
+                input_media_ids=[ref.name for ref in req.refs],
             )
 
             if output_format == OutputFormat.ID.value:
