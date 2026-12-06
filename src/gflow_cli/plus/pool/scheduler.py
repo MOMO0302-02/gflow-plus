@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -41,10 +42,11 @@ _AUTH_ERROR_TOKENS = (
     "flow-landing",
     "account-chooser",
 )
-_RATE_LIMIT_TOKENS = ("rate-limit", "ratelimit", "429")
+_RATE_LIMIT_TOKENS = ("rate-limit", "ratelimit")
 _CREDIT_ERROR_TOKENS = ("insufficient-credits", "credit-cap", "insufficientcredits")
 _LOCK_ERROR_TOKENS = ("profile-locked", "profilelocked")
-_WAF_TOKENS = ("waf-rejection", "unusual_activity")
+# A reCAPTCHA refusal is Flow scoring the session as a bot: cool down like a WAF refusal.
+_WAF_TOKENS = ("waf-rejection", "unusual_activity", "unusual-activity", "recaptcha")
 _COOLDOWNS_A_READ_CLEARS = frozenset(
     {"auth_required", "credits_read_failed", "insufficient_credits", None}
 )
@@ -52,9 +54,28 @@ _TRANSIENT_PRE_SUBMIT_TOKENS = (
     "ui-selector-drift",
     "uiselectordrift",
     "transport-timeout",
-    "network",
-    "recaptcha",
+    "presubmit-stall",
 )
+# Whole words only: a bare substring also matches inside media UUIDs, timings and prompts.
+_NETWORK_ERROR_RE = re.compile(r"\bnetwork(?:[-_ ]?error)?\b")
+
+
+def has_http_status(text: str, code: int) -> bool:
+    """True when ``text`` names HTTP status ``code`` as a standalone number.
+
+    ``429`` inside ``0a429b1c-...`` or ``4.29s`` or ``1429ms`` is not a status code.
+    """
+    return re.search(rf"(?<![\w.]){code}(?![\w.])", text) is not None
+
+
+def is_profile_locked(outcome: ExecutionOutcome) -> bool:
+    """True for a free failure caused by another process holding the profile's browser."""
+    token = f"{outcome.error_type or ''} {outcome.error_detail or ''}".lower()
+    return (
+        outcome.status == "failed"
+        and outcome.charged == "no"
+        and any(k in token for k in _LOCK_ERROR_TOKENS)
+    )
 
 
 @dataclass(frozen=True)
@@ -90,7 +111,7 @@ def classify_failover(
 
     if any(k in token for k in _LOCK_ERROR_TOKENS):
         return FailoverDecision(retry_other_profile=True, cooldown_s=0.0, cooldown_reason=None)
-    if any(k in token for k in _RATE_LIMIT_TOKENS):
+    if any(k in token for k in _RATE_LIMIT_TOKENS) or has_http_status(token, 429):
         return FailoverDecision(
             retry_other_profile=True,
             cooldown_s=settings.rate_limit_cooldown_s,
@@ -116,13 +137,33 @@ def classify_failover(
         and "no maseq reply" in token
         and "the request left the page and flow did not answer in time" in token
     )
-    if sent_upload_timed_out or any(k in token for k in _TRANSIENT_PRE_SUBMIT_TOKENS):
+    if (
+        sent_upload_timed_out
+        or any(k in token for k in _TRANSIENT_PRE_SUBMIT_TOKENS)
+        or _NETWORK_ERROR_RE.search(token)
+    ):
         return FailoverDecision(
             retry_other_profile=True,
             cooldown_s=settings.transient_cooldown_s,
             cooldown_reason="transient_pre_submit_error",
         )
     return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
+
+
+def _compute_egress_cap(
+    settings: PlusSettings,
+    eg_st: dict[str, Any],
+    eligible_count: int,
+) -> int | None:
+    """Effective concurrency cap for one egress group (``None`` = static uncapped)."""
+    static_limit = settings.max_concurrent_per_egress
+    if not settings.adaptive_concurrency:
+        return static_limit if static_limit > 0 else None
+    max_cap = static_limit if static_limit > 0 else max(1, eligible_count)
+    stored = eg_st.get("current_cap")
+    if isinstance(stored, int) and stored >= 1:
+        return min(stored, max_cap)
+    return min(2, max_cap)
 
 
 def _match_preferred(
@@ -241,22 +282,66 @@ class _LaneScheduler:
         """Canonical egress group key shared by profiles leaving via the same IP/proxy."""
         return self.resolve_profile_proxy(profile, account_state=account_state) or "direct"
 
-    def _is_egress_busy(self, egress_key: str) -> bool:
-        limit = self._settings.max_concurrent_per_egress
-        if limit <= 0:
+    def _eligible_profiles(self) -> list[profile_store.ProfileMeta]:
+        allow = self._settings.allowlist()
+        block = self._settings.blocklist()
+        metas = self._list_profiles()
+        if allow:
+            allow_set = set(allow)
+            metas = [m for m in metas if m.name in allow_set]
+        return [m for m in metas if m.name not in block]
+
+    def _egress_max_cap(self, egress_key: str, *, eligible_count: int | None = None) -> int:
+        if self._settings.max_concurrent_per_egress > 0:
+            return self._settings.max_concurrent_per_egress
+        if eligible_count is None:
+            states = self._store.list_account_states()
+            eligible_count = sum(
+                1
+                for m in self._eligible_profiles()
+                if m.cookies_present
+                and not bool(states.get(m.name, {}).get("disabled", 0))
+                and self.egress_group(m.name, account_state=states.get(m.name, {})) == egress_key
+            )
+        return max(1, eligible_count)
+
+    def _resolve_egress_cap(
+        self,
+        egress_key: str,
+        *,
+        eg_st: dict[str, Any] | None = None,
+        eligible_count: int | None = None,
+    ) -> int | None:
+        if not self._settings.adaptive_concurrency:
+            limit = self._settings.max_concurrent_per_egress
+            return limit if limit > 0 else None
+        state = eg_st if eg_st is not None else self._store.get_egress_state(egress_key)
+        max_cap = self._egress_max_cap(egress_key, eligible_count=eligible_count)
+        return _compute_egress_cap(self._settings, state, max_cap)
+
+    def _is_egress_busy(self, egress_key: str, *, cap: int | None = None) -> bool:
+        limit = cap if cap is not None else self._resolve_egress_cap(egress_key)
+        if limit is None or limit <= 0:
             return False
         if self._egress_active.get(egress_key, 0) >= limit:
             return True
         active_profs = self._egress_active_profiles.get(egress_key)
         return bool(active_profs and len(active_profs) >= limit)
 
-    def can_schedule_profile_now(self, profile: str, egress_key: str, kind: JobKind) -> bool:
+    def can_schedule_profile_now(
+        self,
+        profile: str,
+        egress_key: str,
+        kind: JobKind,
+        *,
+        cap: int | None = None,
+    ) -> bool:
         """True if ``profile`` can enter the submit gate right now for ``kind``.
 
         Enforces two invariants simultaneously:
-        1. Same-egress submit concurrency never exceeds ``max_concurrent_per_egress``
-           and never mixes distinct accounts beyond that cap (no cross-account same-IP
-           concurrency when cap == 1).
+        1. Same-egress submit concurrency never exceeds the effective cap (adaptive
+           ``current_cap`` when enabled, or static ``max_concurrent_per_egress``) and never
+           mixes distinct accounts beyond that cap.
         2. A single account may pipeline up to ``max_inflight_videos_per_profile``
            videos (submit clicks serialized; rendering tabs concurrent).
         """
@@ -269,8 +354,8 @@ class _LaneScheduler:
         elif inflight > 0:
             return False
 
-        limit = self._settings.max_concurrent_per_egress
-        if limit > 0:
+        limit = cap if cap is not None else self._resolve_egress_cap(egress_key)
+        if limit is not None and limit > 0:
             if self._egress_active.get(egress_key, 0) >= limit:
                 return False
             active_profs = self._egress_active_profiles.get(egress_key, {})
@@ -337,6 +422,11 @@ class _LaneScheduler:
         now = self._clock()
         self._egress_last_finish[egress_key] = now
         self._egress_last_profile[egress_key] = profile
+        if (
+            self._settings.egress_min_interval_s > 0
+            or self._settings.image_egress_min_interval_s > 0
+        ):
+            self._store.note_egress_finish(egress_key, profile, now)
 
     async def wait_egress_pacing(
         self,
@@ -409,6 +499,16 @@ class _LaneScheduler:
                 wait_s = max(wait_s, effective_switch_gap - (now - last_finish))
             if breather_triggered and wait_s == 0.0 and last_submit == 0.0:
                 wait_s = effective_gap
+            # Book the slot in the shared database too, so a CLI run and the MCP server on
+            # the same egress keep one cadence (the in-memory timing above is a fast floor).
+            slot = self._store.reserve_egress_submit(
+                egress_key,
+                earliest=now + wait_s,
+                gap=effective_gap,
+                switch_gap=effective_switch_gap,
+                profile=profile,
+            )
+            wait_s = max(0.0, slot - now)
             if wait_s > 0:
                 log.debug(
                     "plus.pool.egress_pacing",
@@ -540,51 +640,36 @@ class AccountPoolScheduler(_LaneScheduler):
         """Register a synchronous callback invoked when lane or account availability changes."""
         self._state_listeners.append(callback)
 
-    def _eligible_profiles(self) -> list[profile_store.ProfileMeta]:
-        allow = self._settings.allowlist()
-        block = self._settings.blocklist()
-        metas = self._list_profiles()
-        if allow:
-            allow_set = set(allow)
-            metas = [m for m in metas if m.name in allow_set]
-        return [m for m in metas if m.name not in block]
-
     def snapshot_health(self) -> list[AccountHealth]:
         """Return cached account health without triggering network or browser calls."""
         now = self._clock()
         states = self._store.list_account_states()
         egress_states = self._store.list_egress_states()
-        out: list[AccountHealth] = []
-        for meta in self._eligible_profiles():
+        eligible = self._eligible_profiles()
+        resolved_routes: list[
+            tuple[profile_store.ProfileMeta, dict[str, Any], str | None, str]
+        ] = []
+        egress_eligible_counts: dict[str, int] = {}
+        for meta in eligible:
             st = states.get(meta.name, {})
+            proxy = self.resolve_profile_proxy(meta.name, account_state=st)
+            egress = proxy or "direct"
+            resolved_routes.append((meta, st, proxy, egress))
+            if meta.cookies_present and not bool(st.get("disabled", 0)):
+                egress_eligible_counts[egress] = egress_eligible_counts.get(egress, 0) + 1
+
+        out: list[AccountHealth] = []
+        for meta, st, proxy, egress in resolved_routes:
             cd_until = st.get("cooldown_until")
             in_cooldown = isinstance(cd_until, (int, float)) and float(cd_until) > now
             disabled = bool(st.get("disabled", 0))
-            proxy = self.resolve_profile_proxy(meta.name, account_state=st)
-            egress = proxy or "direct"
             eg_st = egress_states.get(egress, {})
             eg_cd_until = eg_st.get("cooldown_until")
             eg_in_cooldown = isinstance(eg_cd_until, (int, float)) and float(eg_cd_until) > now
-            raw_proj = st.get("sticky_project_id")
-            raw_proj_ts = st.get("sticky_project_updated_at")
-            raw_proj_uses = int(st.get("sticky_project_uses") or 0)
-            sticky_proj: str | None = None
-            under_cap = (
-                self._settings.sticky_project_max_uses <= 0
-                or raw_proj_uses < self._settings.sticky_project_max_uses
+            eg_cap = _compute_egress_cap(
+                self._settings, eg_st, egress_eligible_counts.get(egress, 0)
             )
-            if (
-                self._settings.sticky_project
-                and isinstance(raw_proj, str)
-                and raw_proj.strip()
-                and under_cap
-                and (
-                    self._settings.sticky_project_ttl_s <= 0
-                    or not isinstance(raw_proj_ts, (int, float))
-                    or (now - float(raw_proj_ts)) <= self._settings.sticky_project_ttl_s
-                )
-            ):
-                sticky_proj = raw_proj.strip()
+            sticky_proj, sticky_uses = self._active_sticky_project(st, now)
             out.append(
                 AccountHealth(
                     profile=meta.name,
@@ -607,17 +692,41 @@ class AccountPoolScheduler(_LaneScheduler):
                     disabled=disabled,
                     proxy=proxy,
                     egress_group=egress,
-                    egress_busy=self._is_egress_busy(egress),
+                    egress_busy=self._is_egress_busy(egress, cap=eg_cap),
+                    egress_current_cap=eg_cap,
                     egress_cooldown_until=(
                         float(eg_cd_until) if isinstance(eg_cd_until, (int, float)) else None
                     ),
                     egress_cooldown_reason=eg_st.get("cooldown_reason"),
                     sticky_project_id=sticky_proj,
-                    sticky_project_uses=raw_proj_uses if sticky_proj else 0,
+                    sticky_project_uses=sticky_uses,
                     inflight_videos=self.inflight_videos(meta.name),
                 )
             )
         return out
+
+    def _active_sticky_project(self, st: dict[str, Any], now: float) -> tuple[str | None, int]:
+        raw_proj = st.get("sticky_project_id")
+        raw_proj_ts = st.get("sticky_project_updated_at")
+        raw_proj_uses = int(st.get("sticky_project_uses") or 0)
+        under_cap = (
+            self._settings.sticky_project_max_uses <= 0
+            or raw_proj_uses < self._settings.sticky_project_max_uses
+        )
+        within_ttl = (
+            self._settings.sticky_project_ttl_s <= 0
+            or not isinstance(raw_proj_ts, (int, float))
+            or (now - float(raw_proj_ts)) <= self._settings.sticky_project_ttl_s
+        )
+        if (
+            self._settings.sticky_project
+            and isinstance(raw_proj, str)
+            and raw_proj.strip()
+            and under_cap
+            and within_ttl
+        ):
+            return raw_proj.strip(), raw_proj_uses
+        return None, 0
 
     async def refresh_credits(self, *, force: bool = False, renew: bool = False) -> dict[str, Any]:
         """Refresh idle profiles' balances concurrently and update the local cache.
@@ -729,6 +838,7 @@ class AccountPoolScheduler(_LaneScheduler):
                     "active": self._egress_active.get(acc.egress_group, 0),
                     "inflight": sum(active_map.values()),
                     "busy": acc.egress_busy,
+                    "current_cap": acc.egress_current_cap,
                     "backoff_multiplier": backoff,
                     "cooldown_remaining_s": rem,
                     "cooldown_reason": acc.egress_cooldown_reason if rem > 0 else None,
@@ -750,6 +860,7 @@ class AccountPoolScheduler(_LaneScheduler):
             "warm_browsers": self._browser_pool.warm_profiles(),
             "egress_groups": list(egress_summary.values()),
             "max_concurrent_per_egress": self._settings.max_concurrent_per_egress,
+            "adaptive_concurrency": self._settings.adaptive_concurrency,
             "max_inflight_videos_per_profile": self._settings.max_inflight_videos_per_profile,
             "sticky_profile_per_egress": self._settings.sticky_profile_per_egress,
             "sticky_project": self._settings.sticky_project,
@@ -788,6 +899,8 @@ class AccountPoolScheduler(_LaneScheduler):
             clear_cooldown=True,
             backoff_multiplier=1.0,
             consecutive_successes=0,
+            clear_current_cap=True,
+            adaptive_clean_successes=0,
         )
         self._notify_state_changed()
         return 1
@@ -816,6 +929,31 @@ class AccountPoolScheduler(_LaneScheduler):
         """Persist a manual disable/enable toggle for ``profile``."""
         self._store.upsert_account_state(profile, disabled=disabled)
         self._notify_state_changed(all_waiters=disabled)
+
+    async def set_active_profiles(self, profiles: Sequence[str]) -> dict[str, list[str]]:
+        """Atomically enable ``profiles`` and disable all others in one DB transaction.
+
+        Fires the state listener once after the transaction commits, so waiting jobs
+        never observe an intermediate state where zero profiles are eligible.
+        """
+        cleaned = list(dict.fromkeys(p.strip() for p in profiles if p and p.strip()))
+        if not cleaned:
+            msg = "set-active requires at least one profile name"
+            raise ValueError(msg)
+        known = {meta.name for meta in self._list_profiles()}
+        if known:
+            unknown = [p for p in cleaned if p not in known]
+            if unknown:
+                msg = (
+                    f"Unknown profile(s): {', '.join(unknown)} "
+                    f"(available: {', '.join(sorted(known))})"
+                )
+                raise ValueError(msg)
+        enabled, disabled = self._store.set_active_profiles(cleaned, known)
+        for name in disabled:
+            await self._browser_pool.evict(name)
+        self._notify_state_changed(all_waiters=True)
+        return {"enabled": enabled, "disabled": disabled}
 
     async def renew_profile(self, profile: str) -> dict[str, Any]:
         """Headlessly renew one profile's session and refresh its credit balance."""
@@ -885,7 +1023,9 @@ class AccountPoolScheduler(_LaneScheduler):
             candidates = [
                 a
                 for a in candidates
-                if self.can_schedule_profile_now(a.profile, a.egress_group, kind)
+                if self.can_schedule_profile_now(
+                    a.profile, a.egress_group, kind, cap=a.egress_current_cap
+                )
             ]
         if not candidates:
             return None
@@ -917,7 +1057,11 @@ class AccountPoolScheduler(_LaneScheduler):
         if kind == "video":
             candidates.sort(
                 key=lambda a: (
-                    0 if self.can_schedule_profile_now(a.profile, a.egress_group, kind) else 1,
+                    0
+                    if self.can_schedule_profile_now(
+                        a.profile, a.egress_group, kind, cap=a.egress_current_cap
+                    )
+                    else 1,
                     _sticky_rank(a),
                     -(a.credits if a.credits is not None else -1),
                     a.last_used_at or 0.0,
@@ -927,7 +1071,11 @@ class AccountPoolScheduler(_LaneScheduler):
 
         candidates.sort(
             key=lambda a: (
-                0 if self.can_schedule_profile_now(a.profile, a.egress_group, kind) else 1,
+                0
+                if self.can_schedule_profile_now(
+                    a.profile, a.egress_group, kind, cap=a.egress_current_cap
+                )
+                else 1,
                 _sticky_rank(a),
                 a.last_used_at or 0.0,
             )
@@ -996,12 +1144,11 @@ class AccountPoolScheduler(_LaneScheduler):
         decision = classify_failover(outcome, self._settings)
         cd_until = now + decision.cooldown_s if decision.cooldown_s > 0 else None
         err_text = (outcome.error_detail or outcome.error_type or outcome.status or "").lower()
-        clear_stale_proj = any(
+        clear_stale_proj = has_http_status(err_text, 404) or any(
             tok in err_text
             for tok in (
                 "project not found",
                 "no project found",
-                "404",
                 "is not in this project's grid",
                 "did not attach as a reference",
             )
@@ -1022,6 +1169,16 @@ class AccountPoolScheduler(_LaneScheduler):
             new_mult = cur_mult
             new_streak = cur_streak
 
+        new_cap: int | None = None
+        new_clean: int | None = None
+        if (
+            decision.cooldown_reason == "waf_unusual_activity"
+            and self._settings.adaptive_concurrency
+        ):
+            cur_cap = self._resolve_egress_cap(egress, eg_st=eg_st) or 1
+            new_cap = max(1, cur_cap - 1)
+            new_clean = 0
+
         if (
             decision.cooldown_reason == "waf_unusual_activity"
             and self._settings.egress_waf_cooldown_s > 0
@@ -1033,6 +1190,8 @@ class AccountPoolScheduler(_LaneScheduler):
                 last_used_at=now,
                 backoff_multiplier=new_mult,
                 consecutive_successes=new_streak,
+                current_cap=new_cap,
+                adaptive_clean_successes=new_clean,
             )
         else:
             self._store.upsert_egress_state(
@@ -1040,6 +1199,8 @@ class AccountPoolScheduler(_LaneScheduler):
                 last_used_at=now,
                 backoff_multiplier=new_mult,
                 consecutive_successes=new_streak,
+                current_cap=new_cap,
+                adaptive_clean_successes=new_clean,
             )
         log.info(
             "plus.pool.attempt_failed",
@@ -1111,6 +1272,11 @@ class AccountPoolScheduler(_LaneScheduler):
             sticky_project_updated_at=now if sticky_pid else None,
             sticky_project_uses=sticky_uses,
         )
+        new_cap: int | None = None
+        new_clean: int | None = None
+        if self._settings.adaptive_concurrency and not outcome.skipped_existing:
+            new_cap, new_clean = self._next_adaptive_success_cap(egress, eg_st)
+
         self._store.upsert_egress_state(
             egress,
             last_used_at=now,
@@ -1118,6 +1284,23 @@ class AccountPoolScheduler(_LaneScheduler):
             backoff_multiplier=new_mult,
             consecutive_successes=new_streak,
             videos_since_breather=new_vids,
+            current_cap=new_cap,
+            adaptive_clean_successes=new_clean,
             clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
         )
         self._egress_last_profile[egress] = profile
+
+    def _next_adaptive_success_cap(self, egress: str, eg_st: dict[str, Any]) -> tuple[int, int]:
+        clean = int(eg_st.get("adaptive_clean_successes") or 0) + 1
+        stored = eg_st.get("current_cap")
+        if (
+            isinstance(stored, int)
+            and stored >= 1
+            and clean < self._settings.adaptive_step_up_after
+        ):
+            return stored, clean
+        max_cap = self._egress_max_cap(egress)
+        cur_cap = _compute_egress_cap(self._settings, eg_st, max_cap) or 1
+        if clean >= self._settings.adaptive_step_up_after:
+            return min(max_cap, cur_cap + 1), 0
+        return cur_cap, clean
