@@ -240,6 +240,19 @@ class ImageGenerationMixin(CharacterGenerationMixin):
             )
             return uploaded
 
+    def collect_reference_uploads(self) -> list[ImageRef] | None:
+        """Arm a list the next :meth:`generate_images` fills with its local uploads.
+
+        On flow.google.com that call uploads ``request.ref_paths`` in the editor it then
+        generates in, so a reference to upload costs one editor visit instead of two
+        (:meth:`upload_references` parks the page and generation loads it again). Each
+        upload lands in the list as it happens, in ``ref_paths`` order, so the caller can
+        record it for reuse even if the run fails later (#772). The labs route uploads
+        through its own dialog and adds nothing.
+        """
+        self._reference_upload_sink = []
+        return self._reference_upload_sink
+
     def uses_page_owned_image_recaptcha(self) -> bool:
         """This transport drives Flow's own page, which mints its own reCAPTCHA token on
         click -- nothing here ever reads ``request.recaptcha_token`` (#891). The client
@@ -261,6 +274,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
 
         page: Page = self._page  # type: ignore[assignment]  # guard in caller
         out_dir = self._out_dir
+        uploaded, self._reference_upload_sink = self._reference_upload_sink, None
 
         from gflow_cli.api.transports.migrated_composer import run_images  # noqa: PLC0415
         from gflow_cli.config import get_settings  # noqa: PLC0415
@@ -294,6 +308,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
                     project_id=project_id,
                     out_dir=out_dir,
                     name_resolver=name_resolver,
+                    uploaded=uploaded,
                 )
             except Exception:
                 # #792: do NOT park here. FlowApiClient stages the incident bundle

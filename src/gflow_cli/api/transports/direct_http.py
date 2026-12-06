@@ -519,6 +519,13 @@ class DirectHttpTransport(UiAutomationTransport):
             results.append(one)
         return results
 
+    def collect_reference_uploads(self) -> list[ImageRef] | None:
+        """``None`` while the direct upload applies: it loads no editor, and a request that
+        still carries ``ref_paths`` would lose the direct submit (``_why_not_direct``)."""
+        if self._why_not_direct_upload() is None:
+            return None
+        return super().collect_reference_uploads()
+
     def _why_not_direct_upload(self) -> str | None:
         if self._profile_dir is None:
             return "no_profile_dir"

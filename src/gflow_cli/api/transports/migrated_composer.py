@@ -349,6 +349,7 @@ if TYPE_CHECKING:
 
     from gflow_cli.api.image import (
         GenerateImageRequest,
+        ImageRef,
     )
 
     # Stores a finished clip's bytes under its media id and returns where they went —
@@ -748,11 +749,14 @@ async def run_images(
     project_id: str | None,
     out_dir: Path | None = None,
     name_resolver: Callable[[str], str | None] | None = None,
+    uploaded: list[ImageRef] | None = None,
 ) -> list[GeneratedImage]:
     """Drive supported image requests through the migrated project composer.
 
     ``name_resolver`` (#546) heals a reference whose catalog caption went stale; see
-    :meth:`MigratedComposer.reference_existing`.
+    :meth:`MigratedComposer.reference_existing`. ``uploaded`` receives each local
+    ``ref_paths`` file uploaded here, in this same editor visit (see
+    :meth:`MigratedComposer.attach_references`).
     """
     from gflow_cli.api.transports import agent_only_composer as agent  # noqa: PLC0415 - cycle
 
@@ -797,7 +801,9 @@ async def run_images(
         else:
             await composer.apply_image_settings(page, request)
         if request.ref_paths:
-            reference_ids = await composer.attach_references(page, pid, request.ref_paths)
+            reference_ids = await composer.attach_references(
+                page, pid, request.ref_paths, uploaded=uploaded
+            )
             chips = await composer.read_chips(page)
             if len(chips) != len(reference_ids):
                 raise ReferenceNotFoundError(

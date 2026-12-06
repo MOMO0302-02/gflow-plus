@@ -290,6 +290,15 @@ EXISTING_REF_RELOAD_PAUSE_S = 5.0
 ARROW_SETTLE_MS = 3500
 #: Pause between ArrowDowns on the way to a character option; only the last one settles.
 ARROW_STEP_MS = 150
+#: Caps of the condition waits that replaced an ``@`` mention's fixed sleeps: the picker
+#: opening after ``@``, its search answering the query, the chip landing after Enter.
+#: Each is the old sleep, so a condition that never shows restores the old timing exactly.
+MENTION_PICKER_OPEN_MS = 1800
+MENTION_SEARCH_MS = 2200
+MENTION_COMMIT_MS = 2500
+MENTION_POLL_MS = 100
+#: Kept after a condition is met, for the UI to finish what the condition announced.
+MENTION_SETTLE_MS = 250
 
 
 async def _visible_model_picker(page: Page, pane: Any, *, what: str) -> Any:

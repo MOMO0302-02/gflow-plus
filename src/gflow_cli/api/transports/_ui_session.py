@@ -22,6 +22,7 @@ from gflow_cli.api.transports._ui_common import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from gflow_cli.api.image import ImageRef
     from gflow_cli.api.transports.base import GenerationRequestRecorder, TransportSetup
     from gflow_cli.profile_lease import ProfileLease
 
@@ -49,6 +50,8 @@ class UiSessionMixin:
         # The route the last image call took ("labs" / "migrated"): the page is
         # parked on about:blank afterwards, so its URL no longer says (#1035).
         self.last_image_route: str | None = None
+        # Armed by `collect_reference_uploads`, consumed by the next image call (#772).
+        self._reference_upload_sink: list[ImageRef] | None = None
         # Set when a flow.google.com composer page is parked on about:blank (image,
         # video or upload run), so the client can still tell the host it served (#914).
         self.parked_after_migrated: bool = False

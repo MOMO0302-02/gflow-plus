@@ -31,6 +31,7 @@ from gflow_cli.api.transports._mc_common import (
     MENTION_CHIP,
     PICKER_OPTION,
 )
+from gflow_cli.api.transports._mc_mention_wait import await_chips, type_mention_query
 from gflow_cli.api.transports._mc_upload_frame import UploadFrameMixin
 from gflow_cli.api.transports.migrated_existing_refs import (
     heal_catalog as _heal_catalog,
@@ -167,12 +168,9 @@ class MentionMixin(UploadFrameMixin):
         :meth:`reference_existing`, which reloads.
         """
         before = await self._caret_to_end(page)
-        await page.keyboard.type("@", delay=100)
-        await page.wait_for_timeout(1800)
         # Fast real keystrokes keep the full query inside Flow's search debounce window
         # instead of firing 8-10 server-side UpteDb batchexecute RPCs per reference.
-        await page.keyboard.type(query, delay=15)
-        await page.wait_for_timeout(2200)
+        await type_mention_query(page, query, delay=15)
         tokens = [str(t) for t in await page.evaluate(_OPTION_TOKENS_JS, PICKER_OPTION)]
         if token in tokens:
             # The option's position: >0 means another image shares the caption (#21).
@@ -181,7 +179,7 @@ class MentionMixin(UploadFrameMixin):
                 await page.keyboard.press("ArrowDown")
                 await page.wait_for_timeout(ARROW_SETTLE_MS)
             await page.keyboard.press("Enter")
-            await page.wait_for_timeout(2500)
+            await await_chips(page, self.read_chips, expect_chips)
             chips = await self.read_chips(page)
             # A query can also match a character; only a media chip is this image.
             if len(chips) == expect_chips and chips[-1].get("reference_type") == "media":
@@ -201,7 +199,12 @@ class MentionMixin(UploadFrameMixin):
         )
 
     async def attach_references(
-        self, page: Page, project_id: str, paths: tuple[Path, ...]
+        self,
+        page: Page,
+        project_id: str,
+        paths: tuple[Path, ...],
+        *,
+        uploaded: list[ImageRef] | None = None,
     ) -> tuple[str, ...]:
         """Upload each local reference, mention it in the prompt, return the media ids.
 
@@ -211,6 +214,9 @@ class MentionMixin(UploadFrameMixin):
         mention in the prompt document, committed with **Enter**. A typed query alone
         leaves the picker open and inserts nothing (measured 2026-09-05), which is the
         failure that would otherwise generate a clip with no references on it.
+
+        ``uploaded`` receives each upload as it lands, so a caller can record it for reuse
+        even when a later step of this run fails (#772).
         """
         media_ids: list[str] = []
         display_names: list[str] = []
@@ -220,6 +226,8 @@ class MentionMixin(UploadFrameMixin):
             media_id, display_name = await self._upload_via_toolbar(page, project_id, path)
             media_ids.append(media_id)
             display_names.append(display_name)
+            if uploaded is not None:
+                uploaded.append(ImageRef(name=media_id, display_name=display_name, in_project=True))
         # Compose after every upload: the file chooser takes keyboard focus, so mentions
         # cannot be interleaved with uploading.
         await self.clear_composer(page)
@@ -333,10 +341,7 @@ class MentionMixin(UploadFrameMixin):
         for attempt in range(1, FRAME_SEARCH_ATTEMPTS + 1):
             before = await self._caret_to_end(page)
             # Real keystrokes: see `_mention_by_name`.
-            await page.keyboard.type("@", delay=100)
-            await page.wait_for_timeout(1800)
-            await page.keyboard.type(name, delay=20)
-            await page.wait_for_timeout(2200)
+            await type_mention_query(page, name, delay=20)
             titles = [str(t) for t in await page.evaluate(_OPTION_TITLES_JS, PICKER_OPTION)]
             if titles or attempt == FRAME_SEARCH_ATTEMPTS:
                 break
@@ -388,7 +393,7 @@ class MentionMixin(UploadFrameMixin):
         if index:
             await page.wait_for_timeout(ARROW_SETTLE_MS)
         await page.keyboard.press("Enter")
-        await page.wait_for_timeout(2500)
+        await await_chips(page, self.read_chips, expect_chips)
         chips = await self.read_chips(page)
         log.info("migrated.character_option", option_index=index, offered=len(titles))
         if len(chips) != expect_chips:
@@ -469,14 +474,11 @@ class MentionMixin(UploadFrameMixin):
             # and every later gesture is a no-op. `send_prompt` keeps insert_text on
             # purpose — a newline in prompt text must not submit — so they cannot share a
             # path.
-            await page.keyboard.type("@", delay=100)
-            await page.wait_for_timeout(1800)
-            await page.keyboard.type(name, delay=15)
-            await page.wait_for_timeout(2200)
+            await type_mention_query(page, name, delay=15)
             offered = [t.strip() for t in await page.locator(PICKER_OPTION).all_text_contents()]
             if offered:
                 await page.keyboard.press("Enter")
-                await page.wait_for_timeout(2500)
+                await await_chips(page, self.read_chips, expect_chips)
             chips = await self.read_chips(page)
             if len(chips) == expect_chips:
                 _require_appended(prior, chips)
