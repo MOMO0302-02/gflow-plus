@@ -202,6 +202,8 @@ class WarmBrowserPool:
                     return existing
                 self._slots.pop(profile, None)
                 stale = existing
+                # A slot replaced while leased is closed when its last lease is released.
+                stale.pending_evict = True
 
         if stale is not None and stale.active_leases == 0:
             await self._close_client(profile, stale.client)
@@ -262,24 +264,34 @@ class WarmBrowserPool:
         await self._close_client(profile, slot.client)
 
     async def evict(self, profile: str) -> bool:
-        """Close and remove a warm browser for ``profile`` if one is cached."""
+        """Retire the warm browser for ``profile`` if one is cached.
+
+        An idle browser closes now. One still leased by a running job closes when that job
+        releases it, so a proxy change or account exclude never kills an in-flight render.
+        """
         async with self._guard:
             slot = self._slots.pop(profile, None)
-        if slot is None:
-            return False
+            if slot is None:
+                return False
+            slot.pending_evict = True
+            leased = slot.in_use
         self._cancel_reap(slot)
-        await self._close_client(profile, slot.client)
-        log.info("plus.browser_pool.evicted", profile=profile)
+        if not leased:
+            await self._close_client(profile, slot.client)
+        log.info("plus.browser_pool.evicted", profile=profile, deferred=leased)
         return True
 
     async def close_all(self) -> int:
-        """Close every cached warm browser across all profiles."""
+        """Retire every cached warm browser; leased ones close when their job releases them."""
         async with self._guard:
             slots = list(self._slots.values())
             self._slots.clear()
+            idle = [slot for slot in slots if not slot.in_use]
+            for slot in slots:
+                slot.pending_evict = True
         for slot in slots:
             self._cancel_reap(slot)
-        for slot in slots:
+        for slot in idle:
             await self._close_client(slot.profile, slot.client)
         return len(slots)
 

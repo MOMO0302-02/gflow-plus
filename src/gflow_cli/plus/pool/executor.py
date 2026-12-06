@@ -9,6 +9,7 @@ reuse its live Chrome window instead of paying a cold start every time.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -19,6 +20,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.image_upscale import TargetResolution
@@ -28,6 +30,7 @@ from gflow_cli.cli_image import lookup_project_in_catalog
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.errors import GFlowError, QueueSchemaError, TransportTimeoutError, exit_code_for
+from gflow_cli.plus.config import get_plus_settings
 from gflow_cli.plus.pool.browser_pool import get_warm_browser_pool
 from gflow_cli.plus.pool.models import ChargedState, ExecutionOutcome
 from gflow_cli.plus.pool.workflows import is_job_ref, payload_has_job_refs
@@ -40,6 +43,9 @@ _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 _PLAYWRIGHT_TIMEOUT_CLASS = (
     f"{PlaywrightTimeoutError.__module__}.{PlaywrightTimeoutError.__qualname__}"
 )
+log = structlog.get_logger(__name__)
+
+PRESUBMIT_STALL = "presubmit-stall"
 MEDIA_EDIT_TASK_TYPES: frozenset[str] = frozenset(
     {"upscale_image", "upscale_video", "extend_video"}
 )
@@ -422,8 +428,15 @@ async def execute_via_worker(
                 charged="no",
             )
         async with taskbar_stealth_guard():
-            await worker.run_task(claimed)
+            stalled = await run_with_presubmit_watchdog(
+                worker, claimed, limit_s=get_plus_settings().presubmit_watchdog_s
+            )
         final = worker.repo.get_task(task_id)
+        if stalled and _still_presubmit(worker.repo.read_checkpoint(task_id)):
+            # The stalled job's own browser may be wedged: retire it (it closes now, or
+            # when another job still rendering in it finishes) so the retry starts clean.
+            await browser_pool.evict(profile)
+            return _presubmit_stall_outcome(profile)
     except GFlowError as exc:
         charged: ChargedState = exc.charged if claimed is not None else "no"
         return ExecutionOutcome(
@@ -664,8 +677,8 @@ def _outcome_from_task(task: QueueTask, *, profile: str, db_path: Path) -> Execu
     is_pre_submit_timeout = False
     if err_type == "https://gflow-cli.dev/errors/unknown" and isinstance(err.get("class"), str):
         exc_class = err["class"]
-        err_detail = f"{exc_class}: {err_detail}"
         checkpoint = task.checkpoint or {}
+        err_detail = _describe_unknown_error(err, checkpoint)
         is_pre_submit_timeout = (
             status == "failed"
             and not task.flow_media_id
@@ -704,6 +717,76 @@ def _outcome_from_task(task: QueueTask, *, profile: str, db_path: Path) -> Execu
         charged=charged,
         exit_code=int(raw_exit) if isinstance(raw_exit, int) else None,
     )
+
+
+def _still_presubmit(checkpoint: dict[str, Any] | None) -> bool:
+    # No checkpoint yet means the worker has not even started; the submit gate writes
+    # ``submit_attempted`` (or raises) before anything is sent, so None is never past it.
+    return checkpoint is None or checkpoint.get("phase") == "claimed"
+
+
+async def run_with_presubmit_watchdog(worker: Any, claimed: QueueTask, *, limit_s: float) -> bool:
+    """Run ``claimed``; stop it if it is still before its submit after ``limit_s`` seconds.
+
+    Returns True when the watchdog stopped it. The worker's cancellation handler then marks
+    the task from its checkpoint: still ``claimed`` means nothing reached Flow (failed,
+    charged no); a submit that slipped in first leaves it indeterminate, never retried.
+    Once past the submit, the job runs on under its own timeouts.
+    """
+    run = asyncio.ensure_future(worker.run_task(claimed))
+    try:
+        if limit_s > 0:
+            await asyncio.wait({run}, timeout=limit_s)
+            if not run.done() and _still_presubmit(worker.repo.read_checkpoint(claimed.task_id)):
+                log.warning("plus.pool.presubmit_stall", task_id=claimed.task_id, limit_s=limit_s)
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+                return True
+        await run
+        return False
+    finally:
+        if not run.done():  # this coroutine itself was cancelled
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
+def _presubmit_stall_outcome(profile: str) -> ExecutionOutcome:
+    return ExecutionOutcome(
+        status="failed",
+        profile=profile,
+        error_type=PRESUBMIT_STALL,
+        error_detail=(
+            "The job was still before its submit (browser start, project or uploads) when "
+            "the pre-submit watchdog stopped it; nothing was sent to Flow."
+        ),
+        charged="no",
+    )
+
+
+def _describe_unknown_error(err: dict[str, Any], checkpoint: dict[str, Any] | None) -> str:
+    """``<class> in <function> (phase=...): <call> waiting for <locator> [sha256:...]``.
+
+    The worker stores only a hash of an unexpected exception's message; its structured
+    summary and the checkpoint phase say where it failed without the redacted text.
+    """
+    raw_summary = err.get("summary")
+    summary = cast("dict[str, Any]", raw_summary) if isinstance(raw_summary, dict) else {}
+    text = str(err["class"])
+    if summary.get("function"):
+        text += f" in {summary['function']}"
+    phase = (checkpoint or {}).get("phase")
+    if phase:
+        text += f" (phase={phase})"
+    where = " ".join(
+        part
+        for part in (
+            str(summary.get("call") or ""),
+            f"waiting for {summary['locator']}" if summary.get("locator") else "",
+        )
+        if part
+    )
+    detail = str(err.get("detail") or err.get("title") or "")
+    return f"{text}: {where} [{detail}]" if where else f"{text}: {detail}"
 
 
 def _resolve_catalog_metadata(media_id: str | None, *, db_path: Path) -> dict[str, Any]:
