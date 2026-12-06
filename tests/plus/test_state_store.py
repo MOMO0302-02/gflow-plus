@@ -94,3 +94,55 @@ def test_prune_account_states_removes_only_missing_profiles(tmp_path: Path) -> N
     assert store.prune_account_states({"keep_a", "keep_b"}) == []
     assert store.prune_account_states(set()) == ["keep_a", "keep_b"]
     assert store.list_account_states() == {}
+
+
+def _job(store: PlusStateStore, job_id: str, status: str, owner: str | None = None) -> None:
+    store.create_job(
+        PoolJob(
+            job_id=job_id,
+            batch_id="b",
+            kind="image",
+            task_type="t2i",
+            status=status,  # type: ignore[arg-type]
+            payload={},
+            owner=owner,
+        )
+    )
+
+
+def test_claim_orphan_succeeds_once_and_only_for_unfinished_jobs(tmp_path: Path) -> None:
+    store = PlusStateStore(tmp_path / "plus_state.db")
+    _job(store, "q", "queued", owner="dead")
+    _job(store, "n", "queued", owner=None)
+    _job(store, "done", "succeeded", owner="dead")
+
+    assert store.claim_orphan("q", "dead", "me") is True
+    assert store.claim_orphan("q", "dead", "rival") is False
+    assert store.claim_orphan("n", None, "me") is True
+    assert store.claim_orphan("done", "dead", "me") is False
+    owners = {j.job_id: j.owner for j in store.get_jobs(["q", "n", "done"])}
+    assert owners == {"q": "me", "n": "me", "done": "dead"}
+
+
+def test_cancel_queued_job_leaves_started_jobs_alone(tmp_path: Path) -> None:
+    store = PlusStateStore(tmp_path / "plus_state.db")
+    _job(store, "q", "queued")
+    _job(store, "r", "running")
+    assert store.cancel_queued_job("q") is True
+    assert store.cancel_queued_job("r") is False
+    assert store.get_job_status("q") == "cancelled"
+    assert store.get_job_status("r") == "running"
+
+
+def test_counts_and_unlimited_listing_cover_every_job(tmp_path: Path) -> None:
+    store = PlusStateStore(tmp_path / "plus_state.db")
+    for i in range(510):
+        _job(store, f"s{i}", "succeeded")
+    _job(store, "q", "queued")
+    _job(store, "q2", "queued")
+
+    assert store.count_job_statuses("b")["succeeded"] == 510
+    assert store.count_job_statuses()["queued"] == 2
+    assert len(store.list_jobs(batch_id="b", limit=None)) == 512
+    assert len(store.list_jobs(batch_id="b", limit=1000)) == 500
+    assert [j.job_id for j in store.list_unfinished_jobs("b")] == ["q", "q2"]

@@ -232,3 +232,220 @@ async def test_batch_upload_uses_transport_upload_references_once(tmp_path: Path
     assert len(req.refs) == 2
     assert req.ref_paths == ()
     assert client.uploads == []
+
+
+class _SinkTransport:
+    """Fake transport that records in-editor uploads into a sink list."""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.collect_calls = 0
+        self.sink: list[ImageRef] | None = None
+
+    def collect_reference_uploads(self) -> list[ImageRef] | None:
+        self.collect_calls += 1
+        if not self.enabled:
+            return None
+        self.sink = []
+        return self.sink
+
+
+async def test_upload_in_editor_skips_pre_upload_and_records_for_reuse(tmp_path: Path) -> None:
+    a = tmp_path / "a.png"
+    b = tmp_path / "b.png"
+    a.write_bytes(_PNG)
+    b.write_bytes(_PNG + b"\x02")
+
+    transport = _SinkTransport()
+
+    class _SinkClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transport = transport
+
+    client = _SinkClient()
+    seen: list[GenerateImageRequest] = []
+
+    async def _generate(req: GenerateImageRequest) -> str:
+        seen.append(req)
+        if transport.sink is not None:
+            for idx, path in enumerate(req.ref_paths, start=1):
+                transport.sink.append(
+                    ImageRef(
+                        name=f"0000000{idx}-0000-4000-8000-000000000000",
+                        display_name=f"uploaded-{path.name}",
+                        in_project=True,
+                    )
+                )
+            transport.sink = None
+        return "ok"
+
+    recorder = OperationRecorder.open(get_settings())
+    try:
+        res1, used1 = await generate_reusing_uploads(
+            client,  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="p", ref_paths=(a, b)),
+            recorder=recorder,
+            profile_name="p1",
+            profile_dir=Path("profile_p1"),
+            project=_PROJECT,
+            generate=_generate,
+            upload_in_editor=True,
+        )
+        res2, used2 = await generate_reusing_uploads(
+            client,  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="p2", ref_paths=(a, b)),
+            recorder=recorder,
+            profile_name="p1",
+            profile_dir=Path("profile_p1"),
+            project=_PROJECT,
+            generate=_generate,
+            upload_in_editor=True,
+        )
+    finally:
+        recorder.close()
+
+    assert res1 == "ok" and res2 == "ok"
+    assert client.uploads == []
+    assert transport.collect_calls == 1
+    assert seen[0].ref_paths == (a, b) and seen[0].refs == ()
+    assert [r.name for r in used1.refs] == [
+        "00000001-0000-4000-8000-000000000000",
+        "00000002-0000-4000-8000-000000000000",
+    ]
+    assert used1.ref_paths == ()
+    # Second run reuses both recorded refs from the catalog with zero uploads.
+    assert seen[1].ref_paths == ()
+    assert [r.name for r in seen[1].refs] == [r.name for r in used1.refs]
+    assert [r.display_name for r in used2.refs] == ["uploaded-a.png", "uploaded-b.png"]
+
+
+async def test_upload_in_editor_records_partial_uploads_when_generation_fails(
+    tmp_path: Path,
+) -> None:
+    a = tmp_path / "a.png"
+    b = tmp_path / "b.png"
+    a.write_bytes(_PNG)
+    b.write_bytes(_PNG + b"\x03")
+
+    transport = _SinkTransport()
+
+    class _SinkClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transport = transport
+
+    client = _SinkClient()
+
+    async def _fail_after_first(_req: GenerateImageRequest) -> str:
+        assert transport.sink is not None
+        transport.sink.append(
+            ImageRef(
+                name="00000001-0000-4000-8000-000000000000",
+                display_name="uploaded-a.png",
+                in_project=True,
+            )
+        )
+        transport.sink = None
+        msg = "submit failed"
+        raise RuntimeError(msg)
+
+    async def _succeed(_req: GenerateImageRequest) -> str:
+        return "ok"
+
+    recorder = OperationRecorder.open(get_settings())
+    try:
+        with pytest.raises(RuntimeError, match="submit failed"):
+            await generate_reusing_uploads(
+                client,  # type: ignore[arg-type]
+                GenerateImageRequest(prompt="p", ref_paths=(a, b)),
+                recorder=recorder,
+                profile_name="p1",
+                profile_dir=Path("profile_p1"),
+                project=_PROJECT,
+                generate=_fail_after_first,
+                upload_in_editor=True,
+            )
+        # Retry sees `a` already recorded -> mixed cached+new uses upload-first for `b` only.
+        _, used = await generate_reusing_uploads(
+            client,  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="p", ref_paths=(a, b)),
+            recorder=recorder,
+            profile_name="p1",
+            profile_dir=Path("profile_p1"),
+            project=_PROJECT,
+            generate=_succeed,
+            upload_in_editor=True,
+        )
+    finally:
+        recorder.close()
+
+    assert client.uploads == [b]
+    assert transport.collect_calls == 1
+    assert used.refs[0].name == "00000001-0000-4000-8000-000000000000"
+    assert used.refs[1].display_name == "ref-1.png"
+    assert used.ref_paths == ()
+
+
+async def test_upload_in_editor_labs_empty_sink_preserves_ref_paths(ref: Path) -> None:
+    transport = _SinkTransport()
+
+    class _SinkClient(_Client):
+        def __init__(self) -> None:
+            super().__init__(in_place=False)
+            self.transport = transport
+
+    async def _generate(_req: GenerateImageRequest) -> str:
+        return "ok"
+
+    recorder = OperationRecorder.open(get_settings())
+    try:
+        _, used = await generate_reusing_uploads(
+            _SinkClient(),  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="p", ref_paths=(ref,)),
+            recorder=recorder,
+            profile_name="p1",
+            profile_dir=Path("profile_p1"),
+            project=_PROJECT,
+            generate=_generate,
+            upload_in_editor=True,
+        )
+    finally:
+        recorder.close()
+
+    assert used.refs == ()
+    assert used.ref_paths == (ref,)
+
+
+async def test_upload_in_editor_none_sink_falls_back_to_upload_first(ref: Path) -> None:
+    transport = _SinkTransport(enabled=False)
+
+    class _SinkClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transport = transport
+
+    client = _SinkClient()
+
+    async def _generate(_req: GenerateImageRequest) -> str:
+        return "ok"
+
+    recorder = OperationRecorder.open(get_settings())
+    try:
+        _, used = await generate_reusing_uploads(
+            client,  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="p", ref_paths=(ref,)),
+            recorder=recorder,
+            profile_name="p1",
+            profile_dir=Path("profile_p1"),
+            project=_PROJECT,
+            generate=_generate,
+            upload_in_editor=True,
+        )
+    finally:
+        recorder.close()
+
+    assert transport.collect_calls == 1
+    assert client.uploads == [ref]
+    assert len(used.refs) == 1
+    assert used.ref_paths == ()
