@@ -14,8 +14,10 @@ import json
 import os
 import sqlite3
 import struct
+import tempfile
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import AsyncExitStack
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
@@ -257,11 +259,38 @@ def _validate_local_media_paths(payload: dict[str, Any], *, allow_job_refs: bool
             _require_local_image(Path(str(entry)), f"{field_name}[{idx}]")
 
 
+def _validate_strip_audio(
+    payload: dict[str, Any], *, has_videos: bool, allow_job_refs: bool
+) -> None:
+    raw_strip = payload.get("strip_audio")
+    if raw_strip is None or raw_strip is False:
+        return
+    if not isinstance(raw_strip, bool):
+        raise QueueSchemaError("strip_audio must be a boolean")
+    if not has_videos:
+        raise QueueSchemaError("strip_audio=true is only valid when reference_videos is provided")
+    raw_list = payload.get("reference_videos")
+    if not isinstance(raw_list, (list, tuple)) or not raw_list:
+        raise QueueSchemaError(
+            "strip_audio=true requires a local file in reference_videos (or a job:<label> ref)"
+        )
+    for idx, entry in enumerate(cast("Sequence[object]", raw_list)):
+        text = str(entry).strip()
+        if allow_job_refs and is_job_ref(text):
+            continue
+        if is_media_uuid(text) and lookup_media_local_path(text) is None:
+            raise QueueSchemaError(
+                f"reference_videos[{idx}] is a remote media UUID with no local file; "
+                "strip_audio requires a local video file"
+            )
+
+
 def _validate_reference_videos(payload: dict[str, Any], *, allow_job_refs: bool) -> None:
     """Reject invalid reference_videos shape, duration conflict, or missing local files."""
     raw_list = payload.get("reference_videos")
     raw_ids = payload.get("reference_video_ids")
     has_videos = bool(raw_list or raw_ids)
+    _validate_strip_audio(payload, has_videos=has_videos, allow_job_refs=allow_job_refs)
     if has_videos and payload.get("duration") is not None:
         raise QueueSchemaError(
             "duration cannot be set when reference_videos is provided "
@@ -293,11 +322,38 @@ def _validate_image_pre_submit_options(payload: dict[str, Any]) -> None:
             ThinkingLevel.from_cli(str(raw_think))
     except ValueError as exc:
         raise QueueSchemaError(str(exc)) from exc
+    if model is ImageModel.IMAGEN_3_5 and get_settings().flow_host != "labs.google":
+        raise QueueSchemaError(
+            "Model 'imagen4' (IMAGEN_3_5) is no longer available on flow.google.com; "
+            "use 'nano3' (default), 'nano2', 'nano2-lite', or 'nano-pro'."
+        )
     if res is not None and model is not ImageModel.BELUGA_THINKING_MED:
         raise QueueSchemaError(
             f"native {res.value} image resolution is only supported by Nano Banana 3 "
             f"(model='nano3'), not {model.value}"
         )
+
+
+def _with_placeholder_job_refs(payload: dict[str, Any]) -> dict[str, Any]:
+    """Replace ``job:<token>`` placeholders with synthetic paths for full codec validation."""
+    out = dict(payload)
+    for key in ("start_image", "end_image"):
+        if is_job_ref(out.get(key)):
+            out[key] = "_job_ref_placeholder.png"
+    for key in ("ref_paths", "reference_images"):
+        raw = out.get(key)
+        if isinstance(raw, list):
+            out[key] = [
+                "_job_ref_placeholder.png" if is_job_ref(entry) else entry
+                for entry in cast("list[object]", raw)
+            ]
+    raw_vids = out.get("reference_videos")
+    if isinstance(raw_vids, list):
+        out["reference_videos"] = [
+            "_job_ref_placeholder.mp4" if is_job_ref(entry) else entry
+            for entry in cast("list[object]", raw_vids)
+        ]
+    return out
 
 
 def _validate_pre_submit_semantics(
@@ -358,9 +414,7 @@ def validate_payload(
         return _validate_media_edit_payload(task_type, payload, allow_job_refs=allow_job_refs)
     _validate_pre_submit_semantics(task_type, payload, allow_job_refs=allow_job_refs)
     if allow_job_refs and payload_has_job_refs(payload):
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
-            raise QueueSchemaError(f"{task_type} requires a non-empty prompt")
+        codec.decode_payload(task_type, _with_placeholder_job_refs(payload))
         return dict(payload)
     decoded = codec.decode_payload(task_type, payload)
     return codec.encode_payload(task_type, decoded)
@@ -373,6 +427,34 @@ def _settings_with_proxy(proxy: str | None) -> Settings:
     return settings
 
 
+async def _prepare_stripped_reference_videos(
+    encoded: dict[str, Any], stack: AsyncExitStack
+) -> dict[str, Any]:
+    """Remux local ``reference_videos`` without audio into a disposable temp dir when requested."""
+    if not encoded.get("strip_audio"):
+        return encoded
+    raw_vids = encoded.get("reference_videos")
+    if not isinstance(raw_vids, list) or not raw_vids:
+        return encoded
+    from gflow_cli.services.video_audio import strip_video_audio
+
+    temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gflow-strip-")))
+    rewritten: list[object] = []
+    for idx, entry in enumerate(cast("list[object]", raw_vids)):
+        text = str(entry).strip()
+        src = lookup_media_local_path(text) if is_media_uuid(text) else Path(text)
+        if src is None:
+            rewritten.append(entry)
+            continue
+        dest = temp_dir / f"ref_{idx}{src.suffix or '.mp4'}"
+        await asyncio.to_thread(strip_video_audio, src, dest)
+        rewritten.append(str(dest))
+    updated = dict(encoded)
+    updated["reference_videos"] = rewritten
+    updated.pop("strip_audio", None)
+    return updated
+
+
 async def execute_via_worker(
     profile: str,
     task_type: str,
@@ -380,6 +462,7 @@ async def execute_via_worker(
     *,
     proxy: str | None = None,
     on_submit_done: Callable[[], None] | None = None,
+    task_id: str | None = None,
 ) -> ExecutionOutcome:
     """Execute one generation, upscale, or extend payload on ``profile``."""
     try:
@@ -399,7 +482,7 @@ async def execute_via_worker(
 
     settings = _settings_with_proxy(proxy)
     db_path = settings.resolved_db_path()
-    task_id = f"plus-{uuid.uuid4().hex[:12]}"
+    resolved_task_id = task_id or f"plus-{uuid.uuid4().hex[:12]}"
     claimant = f"plus:{profile}:{os.getpid()}"
     browser_pool = get_warm_browser_pool()
 
@@ -433,33 +516,35 @@ async def execute_via_worker(
     )
     claimed: QueueTask | None = None
     try:
-        # A logged-in Chrome profile may be visible to the pool before its first catalog write.
-        DataRepository(worker.db).upsert_profile(profile, settings.profile_subdir(profile))
-        worker.repo.enqueue_task(
-            task_id=task_id,
-            profile_name=profile,
-            task_type=task_type,
-            payload=encoded,
-        )
-        claimed = worker.repo.claim_task(task_id, claimant)
-        if claimed is None:
-            return ExecutionOutcome(
-                status="failed",
-                profile=profile,
-                error_type="claim-failed",
-                error_detail=f"Failed to claim queued task {task_id}",
-                charged="no",
+        async with AsyncExitStack() as temp_stack:
+            exec_encoded = await _prepare_stripped_reference_videos(encoded, temp_stack)
+            # A logged-in Chrome profile may be visible to the pool before its first catalog write.
+            DataRepository(worker.db).upsert_profile(profile, settings.profile_subdir(profile))
+            worker.repo.enqueue_task(
+                task_id=resolved_task_id,
+                profile_name=profile,
+                task_type=task_type,
+                payload=exec_encoded,
             )
-        async with taskbar_stealth_guard():
-            stalled = await run_with_presubmit_watchdog(
-                worker, claimed, limit_s=get_plus_settings().presubmit_watchdog_s
-            )
-        final = worker.repo.get_task(task_id)
-        if stalled and _still_presubmit(worker.repo.read_checkpoint(task_id)):
-            # The stalled job's own browser may be wedged: retire it (it closes now, or
-            # when another job still rendering in it finishes) so the retry starts clean.
-            await browser_pool.evict(profile)
-            return _presubmit_stall_outcome(profile)
+            claimed = worker.repo.claim_task(resolved_task_id, claimant)
+            if claimed is None:
+                return ExecutionOutcome(
+                    status="failed",
+                    profile=profile,
+                    error_type="claim-failed",
+                    error_detail=f"Failed to claim queued task {resolved_task_id}",
+                    charged="no",
+                )
+            async with taskbar_stealth_guard():
+                stalled = await run_with_presubmit_watchdog(
+                    worker, claimed, limit_s=get_plus_settings().presubmit_watchdog_s
+                )
+            final = worker.repo.get_task(resolved_task_id)
+            if stalled and _still_presubmit(worker.repo.read_checkpoint(resolved_task_id)):
+                # The stalled job's own browser may be wedged: retire it (it closes now, or
+                # when another job still rendering in it finishes) so the retry starts clean.
+                await browser_pool.evict(profile)
+                return _presubmit_stall_outcome(profile)
     except GFlowError as exc:
         charged: ChargedState = exc.charged if claimed is not None else "no"
         return ExecutionOutcome(
@@ -477,7 +562,7 @@ async def execute_via_worker(
             status="failed",
             profile=profile,
             error_type="task-missing",
-            error_detail=f"Task {task_id} vanished after execution",
+            error_detail=f"Task {resolved_task_id} vanished after execution",
             charged="maybe",
         )
     return _outcome_from_task(final, profile=profile, db_path=db_path)
