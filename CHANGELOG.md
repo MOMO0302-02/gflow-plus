@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-09
+
+### Added
+
+- **Nano Banana 3 (`BELUGA_THINKING_MED`, default image model) & native 1K/2K resolution**:
+  - Added `Model.BELUGA_THINKING_MED` (`nano3`, `nb3`, `nano-3`, `nano-banana-3`, `paper-volcano`) as the new default image model across `Model.from_cli(None)`, `GenerateImageRequest`, CLI (`t2i`, `i2i`, `generate`, `batch`), `gflow models`, MCP (`gflow_generate_image`), and Plus pool (`gflow_plus_submit_image`, `gflow_plus_submit_batch`). Supports all 14 aspect ratios and up to 14 reference images (`MAX_IMAGE_REFERENCES = 14`).
+  - Added `ImageResolution` (`1k` / `2k`) and `--resolution` / `resolution` across CLI (`t2i`, `i2i`, `generate`, `batch`, manifest rows), MCP (`gflow_generate_image`, `gflow_plus_submit_image`, `gflow_plus_submit_batch`), worker codec, migrated settings pane (`1K`/`2K` toggle with `aria-checked` read-back), and direct HTTP `ogiZ0b` (`entry[14]` thinking level `2`/`3`/`4`, `entry[17]` resolution `1`/`2`).
+  - Updated migrated `SettingsPaneMixin` so menu-only aspect ratios (such as `21:9`) still select the requested model (`nano3` vs `nano2`) whenever the model picker is visible, preventing cross-binding on 2026-12 Flow builds while keeping the hidden-picker fallback for older builds.
+  - Added `thinking_level` (`low`/`medium`/`high`) support to `gflow_plus_submit_image`, `gflow_plus_submit_batch`, and direct HTTP `ogiZ0b` (`BELUGA_THINKING_MED` and `BELUGA`).
+  - Marked `Nano Banana Pro` (`GEM_PIX_2`) as retiring `2026-12-22` in `MODEL_LABELS`.
+  - Live-verified against `flow.google.com`: `nano3` 1K `9:16` (`756x1344`, 21.1s), `nano3` 2K `21:9` + `thinking=high` (`3061x1312`, 2.88 MB, 28.9s), and `nano2` switch on `21:9` (`1584x672`, 23.8s).
+
 ## [1.7.0] - 2026-12-06
 
 ### Performance
