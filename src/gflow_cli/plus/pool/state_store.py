@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Collection, Generator, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS plus_jobs (
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    owner TEXT
+    owner TEXT,
+    superseded_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch ON plus_jobs(batch_id);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_status ON plus_jobs(status);
@@ -249,6 +250,84 @@ class _JobStatusOps(_StoreBase):
             counts[str(row["status"])] = int(row["n"])
         return counts
 
+    def mark_jobs_superseded(self, replacements: Mapping[str, str]) -> int:
+        """Record ``superseded_by`` on retried jobs so repeated retries never double-queue them."""
+        if not replacements:
+            return 0
+        now = utc_now_iso()
+        changed = 0
+        with self._connect() as con:
+            for orig_id, new_id in replacements.items():
+                cur = con.execute(
+                    "UPDATE plus_jobs SET superseded_by = ?, updated_at = ? "
+                    "WHERE job_id = ? AND superseded_by IS NULL",
+                    (new_id, now, orig_id),
+                )
+                changed += cur.rowcount
+        return changed
+
+    def count_recent_jobs(self, *, limit: int = 20) -> int:
+        """Lightweight count of up to ``limit`` rows without deserializing ``PoolJob`` JSON."""
+        capped = max(1, min(limit, 500))
+        with self._connect(readonly=True) as con:
+            row = con.execute(
+                "SELECT COUNT(*) AS n FROM (SELECT 1 FROM plus_jobs LIMIT ?)",
+                (capped,),
+            ).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def cancel_queued_jobs(
+        self,
+        *,
+        job_ids: Sequence[str] | None = None,
+        batch_id: str | None = None,
+    ) -> tuple[list[str], dict[str, int]]:
+        """Atomically cancel queued jobs in a batch or ID list; return cancelled IDs and counts."""
+        now = utc_now_iso()
+        cancelled_ids: list[str] = []
+        counts = dict.fromkeys(_ALL_STATUSES, 0)
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if batch_id is not None:
+                cancelled_ids, counts = _cancel_batch_in_tx(con, batch_id, now)
+            elif job_ids:
+                cancelled_ids, counts = _cancel_job_ids_in_tx(con, job_ids, now)
+        return cancelled_ids, counts
+
+    def list_batches(
+        self,
+        *,
+        limit: int = 20,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List recent ``batch_id`` summaries via indexed ``GROUP BY``."""
+        capped = max(1, min(limit, 200))
+        sql, params = _batch_list_query(status, capped)
+        with self._connect(readonly=True) as con:
+            rows = con.execute(sql, params).fetchall()
+        return [_row_to_batch_summary(row) for row in rows]
+
+    def list_jobs_by_label(
+        self,
+        pattern: str,
+        *,
+        batch_id: str | None = None,
+    ) -> list[PoolJob]:
+        """Return jobs whose ``label`` matches SQL ``LIKE`` ``pattern``."""
+        with self._connect(readonly=True) as con:
+            if batch_id is not None:
+                rows = con.execute(
+                    "SELECT * FROM plus_jobs WHERE batch_id = ? AND label LIKE ? "
+                    "ORDER BY created_at DESC",
+                    (batch_id, pattern),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT * FROM plus_jobs WHERE label LIKE ? ORDER BY created_at DESC",
+                    (pattern,),
+                ).fetchall()
+        return [_row_to_job(r) for r in rows]
+
 
 class PlusStateStore(_JobStatusOps, _EgressPacingOps):
     """Thread-safe lightweight SQLite repository for Plus runtime state."""
@@ -265,6 +344,8 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 con.execute(
                     "ALTER TABLE plus_jobs ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "superseded_by" not in columns:
+                con.execute("ALTER TABLE plus_jobs ADD COLUMN superseded_by TEXT")
             acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_account_state)")}
             if "disabled" not in acc_cols:
                 con.execute(
@@ -561,6 +642,7 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     job.created_at,
                     job.updated_at,
                     job.owner,
+                    job.superseded_by,
                 )
             )
         with self._connect() as con:
@@ -570,8 +652,8 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     job_id, batch_id, label, kind, task_type, status,
                     preferred_profile, assigned_profile, payload_json,
                     result_json, error_json, may_have_spent, attempts_json,
-                    depends_on_json, created_at, updated_at, owner
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    depends_on_json, created_at, updated_at, owner, superseded_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -596,7 +678,8 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     attempts_json = ?,
                     depends_on_json = ?,
                     updated_at = ?,
-                    owner = ?
+                    owner = ?,
+                    superseded_by = ?
                 WHERE job_id = ?
                 """,
                 (
@@ -611,6 +694,7 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     json.dumps(job.depends_on, ensure_ascii=False),
                     job.updated_at,
                     job.owner,
+                    job.superseded_by,
                     job.job_id,
                 ),
             )
@@ -626,16 +710,22 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         return _row_to_job(row) if row is not None else None
 
     def get_jobs(self, job_ids: Sequence[str]) -> list[PoolJob]:
-        """The jobs that exist among ``job_ids``, in that order, read in one query."""
+        """The jobs that exist among ``job_ids``, in order, chunked under SQLite bind limits."""
         if not job_ids:
             return []
-        marks = ",".join("?" * len(job_ids))
+        unique_ids = list(dict.fromkeys(job_ids))
+        by_id: dict[str, PoolJob] = {}
         with self._connect(readonly=True) as con:
-            rows = con.execute(
-                f"SELECT * FROM plus_jobs WHERE job_id IN ({marks})",  # noqa: S608 — only placeholders
-                tuple(job_ids),
-            ).fetchall()
-        by_id = {job.job_id: job for job in map(_row_to_job, rows)}
+            for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
+                chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                rows = con.execute(
+                    f"SELECT * FROM plus_jobs WHERE job_id IN ({marks})",  # noqa: S608 — only placeholders
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    job = _row_to_job(row)
+                    by_id[job.job_id] = job
         return [by_id[jid] for jid in job_ids if jid in by_id]
 
     def list_jobs(
@@ -687,6 +777,7 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         return [_row_to_job(r) for r in rows]
 
 
+_SQLITE_IN_CHUNK = 400
 _VALID_KINDS: frozenset[str] = frozenset({"image", "video", "upscale", "extend"})
 _ALL_STATUSES: tuple[str, ...] = (
     "queued",
@@ -698,11 +789,107 @@ _ALL_STATUSES: tuple[str, ...] = (
 )
 
 
+def _cancel_batch_in_tx(
+    con: sqlite3.Connection, batch_id: str, now: str
+) -> tuple[list[str], dict[str, int]]:
+    rows = con.execute(
+        "SELECT job_id FROM plus_jobs WHERE batch_id = ? AND status = 'queued'",
+        (batch_id,),
+    ).fetchall()
+    cancelled_ids = [str(r["job_id"]) for r in rows]
+    if cancelled_ids:
+        con.execute(
+            "UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "
+            "WHERE batch_id = ? AND status = 'queued'",
+            (now, batch_id),
+        )
+    counts = dict.fromkeys(_ALL_STATUSES, 0)
+    for row in con.execute(
+        "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? GROUP BY status",
+        (batch_id,),
+    ).fetchall():
+        counts[str(row["status"])] = int(row["n"])
+    return cancelled_ids, counts
+
+
+def _cancel_job_ids_in_tx(
+    con: sqlite3.Connection, job_ids: Sequence[str], now: str
+) -> tuple[list[str], dict[str, int]]:
+    unique = list(dict.fromkeys(job_ids))
+    cancelled_ids: list[str] = []
+    counts = dict.fromkeys(_ALL_STATUSES, 0)
+    for start in range(0, len(unique), _SQLITE_IN_CHUNK):
+        chunk = unique[start : start + _SQLITE_IN_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        q_rows = con.execute(
+            f"SELECT job_id FROM plus_jobs WHERE job_id IN ({marks}) AND status = 'queued'",  # noqa: S608
+            tuple(chunk),
+        ).fetchall()
+        cancelled_ids.extend(str(r["job_id"]) for r in q_rows)
+        con.execute(
+            f"UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "  # noqa: S608
+            f"WHERE job_id IN ({marks}) AND status = 'queued'",
+            (now, *chunk),
+        )
+        for row in con.execute(
+            f"SELECT status, COUNT(*) AS n FROM plus_jobs WHERE job_id IN ({marks}) "  # noqa: S608
+            "GROUP BY status",
+            tuple(chunk),
+        ).fetchall():
+            counts[str(row["status"])] = counts.get(str(row["status"]), 0) + int(row["n"])
+    return cancelled_ids, counts
+
+
+_BATCH_SUMMARY_HEAD = (
+    "SELECT batch_id, MIN(created_at) AS created_at, MAX(updated_at) AS updated_at, "
+    "COUNT(*) AS total, "
+    "SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued, "
+    "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running, "
+    "SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+    "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
+    "SUM(CASE WHEN status = 'indeterminate' THEN 1 ELSE 0 END) AS indeterminate, "
+    "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled "
+    "FROM plus_jobs WHERE batch_id IS NOT NULL GROUP BY batch_id "
+)
+_BATCH_SUMMARY_TAIL = "ORDER BY MAX(updated_at) DESC LIMIT ?"
+
+
+def _batch_list_query(status: str | None, limit: int) -> tuple[str, tuple[Any, ...]]:
+    if not status or not status.strip():
+        return _BATCH_SUMMARY_HEAD + _BATCH_SUMMARY_TAIL, (limit,)
+    norm = status.strip().lower()
+    if norm == "active":
+        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) > 0 "
+        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
+    if norm == "done":
+        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) = 0 "
+        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
+    if norm in _ALL_STATUSES:
+        having = "HAVING SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) > 0 "
+        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (norm, limit)
+    valid = ", ".join((*_ALL_STATUSES, "active", "done"))
+    msg = f"Invalid batch status filter {status!r}; choose from {valid}"
+    raise ValueError(msg)
+
+
+def _row_to_batch_summary(row: sqlite3.Row) -> dict[str, Any]:
+    counts = {st: int(row[st] or 0) for st in _ALL_STATUSES}
+    return {
+        "batch_id": str(row["batch_id"]),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+        "done": (counts["queued"] + counts["running"]) == 0,
+        "total": int(row["total"] or 0),
+        "counts": counts,
+    }
+
+
 def _row_to_job(row: sqlite3.Row) -> PoolJob:
     raw_kind = str(row["kind"])
     kind: JobKind = cast("JobKind", raw_kind) if raw_kind in _VALID_KINDS else "video"
     status: JobStatus = row["status"]
     raw_deps = row["depends_on_json"] if "depends_on_json" in row.keys() else None
+    superseded = row["superseded_by"] if "superseded_by" in row.keys() else None
     return PoolJob(
         job_id=str(row["job_id"]),
         batch_id=row["batch_id"],
@@ -721,4 +908,5 @@ def _row_to_job(row: sqlite3.Row) -> PoolJob:
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         owner=row["owner"],
+        superseded_by=str(superseded) if superseded else None,
     )

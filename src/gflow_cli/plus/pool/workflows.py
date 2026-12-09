@@ -43,6 +43,8 @@ _IMAGE_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
         "aspect",
         "model",
         "count",
+        "resolution",
+        "thinking_level",
         "ref_paths",
         "reference_images",
         "refs",
@@ -66,6 +68,7 @@ _VIDEO_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
         "reference_entities",
         "reference_entity_names",
         "resolution",
+        "strip_audio",
     }
 )
 _UPSCALE_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
@@ -491,7 +494,7 @@ def _infer_upscale_task_type(
         return "upscale_video"
     if scale == "2k":
         return "upscale_image"
-    if upstream_kind == "video":
+    if upstream_kind in ("video", "extend"):
         return "upscale_video"
     return "upscale_image"
 
@@ -565,6 +568,7 @@ def _extract_video_payload(item: dict[str, Any], mode: str) -> dict[str, Any]:
         "project_name",
         "out_dir",
         "resolution",
+        "strip_audio",
     ):
         if item.get(key) is not None:
             payload[key] = item[key]

@@ -592,12 +592,28 @@ class _LaneScheduler:
                 return None
         return pid.strip()
 
+    def _validate_profile_name(self, profile: str, *, allow_stored: bool = False) -> str:
+        """Ensure ``profile`` names a real discovered profile (or stored state when allowed)."""
+        cleaned = profile.strip()
+        if not cleaned:
+            msg = "profile name must not be empty"
+            raise ValueError(msg)
+        known = {meta.name for meta in self._list_profiles()}
+        if allow_stored:
+            known |= set(self._store.list_account_states())
+        if cleaned not in known:
+            available = ", ".join(sorted(known)) or "(none)"
+            msg = f"Unknown profile {cleaned!r} (available: {available})"
+            raise ValueError(msg)
+        return cleaned
+
     def set_sticky_project(self, profile: str, project_id: str) -> None:
         """Persist ``project_id`` as ``profile``'s sticky project."""
+        name = self._validate_profile_name(profile)
         if not self._settings.sticky_project or not project_id.strip():
             return
         self._store.upsert_account_state(
-            profile,
+            name,
             sticky_project_id=project_id.strip(),
             sticky_project_updated_at=self._clock(),
             sticky_project_uses=0,
@@ -731,19 +747,34 @@ class AccountPoolScheduler(_LaneScheduler):
     async def refresh_credits(self, *, force: bool = False, renew: bool = False) -> dict[str, Any]:
         """Refresh idle profiles' balances concurrently and update the local cache.
 
-        A busy profile keeps its cached balance: its browser holds the profile lease,
-        so a read would only fail with ``ProfileLockedError``. Each read holds the
-        profile's lane, so a job waits for it instead of colliding with it.
+        When ``force=False``, only profiles whose cached balance is missing or older than
+        ``credit_cache_ttl_s`` are refreshed (preserving warm browsers on fresh profiles).
         """
         async with self._refresh_lock:
-            if not force and self._cache_fresh(self._clock()):
+            now = self._clock()
+            if not force and self._cache_fresh(now):
                 return self.health_report()
-            idle = [
-                m.name
-                for m in self._eligible_profiles()
-                if m.cookies_present and not self.is_busy(m.name)
-            ]
-            await asyncio.gather(*(self._refresh_one(name, renew=renew) for name in idle))
+            if force:
+                targets = [
+                    m.name
+                    for m in self._eligible_profiles()
+                    if m.cookies_present and not self.is_busy(m.name)
+                ]
+            else:
+                ttl = self._settings.credit_cache_ttl_s
+                targets = [
+                    h.profile
+                    for h in self.snapshot_health()
+                    if h.cookies_present
+                    and not h.busy
+                    and (
+                        ttl <= 0
+                        or h.credits_checked_at is None
+                        or (now - h.credits_checked_at) >= ttl
+                    )
+                ]
+            if targets:
+                await asyncio.gather(*(self._refresh_one(name, renew=renew) for name in targets))
         self._notify_state_changed(all_waiters=True)
         return self.health_report()
 
@@ -805,12 +836,66 @@ class AccountPoolScheduler(_LaneScheduler):
             h.credits_checked_at is not None and (now - h.credits_checked_at) < ttl for h in health
         )
 
-    def health_report(self) -> dict[str, Any]:
+    def health_report(self, *, compact: bool = False) -> dict[str, Any]:
         now = self._clock()
         accounts = self.snapshot_health()
         egress_states = self._store.list_egress_states()
         healthy_accounts = [a for a in accounts if a.healthy]
         known_credits = [a.credits for a in accounts if a.credits is not None]
+        egress_summary = self._build_egress_summary(accounts, egress_states, now)
+        recommended_image = self.pick_profile("image", accounts=accounts)
+        recommended_video = self.pick_profile("video", accounts=accounts)
+        if compact:
+            return _compact_health_report(
+                accounts=accounts,
+                healthy_count=len(healthy_accounts),
+                total_credits=sum(known_credits) if known_credits else None,
+                recommended_image=recommended_image,
+                recommended_video=recommended_video,
+                warm_browsers=self._browser_pool.warm_profiles(),
+                now=now,
+            )
+        shared_single_ip = (
+            len(egress_summary) == 1
+            and len(accounts) > 1
+            and self._settings.sticky_profile_per_egress
+        )
+        return {
+            "status": "ok" if healthy_accounts else "degraded",
+            "total_profiles": len(accounts),
+            "healthy_profiles": len(healthy_accounts),
+            "busy_profiles": sum(1 for a in accounts if a.busy),
+            "total_credits": sum(known_credits) if known_credits else None,
+            "recommended_image_profile": recommended_image,
+            "recommended_video_profile": recommended_video,
+            "warm_browsers": self._browser_pool.warm_profiles(),
+            "egress_groups": list(egress_summary.values()),
+            "max_concurrent_per_egress": self._settings.max_concurrent_per_egress,
+            "adaptive_concurrency": self._settings.adaptive_concurrency,
+            "max_inflight_videos_per_profile": self._settings.max_inflight_videos_per_profile,
+            "sticky_profile_per_egress": self._settings.sticky_profile_per_egress,
+            "sticky_project": self._settings.sticky_project,
+            "sticky_project_max_uses": self._settings.sticky_project_max_uses,
+            **(
+                {
+                    "scheduling_hint": (
+                        "All profiles share one IP. Omit `profile` to let the pool prefer "
+                        "the last-used eligible account, use other free lanes, and observe "
+                        "the shared pacing and cooldown."
+                    )
+                }
+                if shared_single_ip
+                else {}
+            ),
+            "profiles": [a.to_dict(now=now) for a in accounts],
+        }
+
+    def _build_egress_summary(
+        self,
+        accounts: Sequence[AccountHealth],
+        egress_states: dict[str, dict[str, Any]],
+        now: float,
+    ) -> dict[str, dict[str, Any]]:
         egress_summary: dict[str, dict[str, Any]] = {}
         egress_profiles: dict[str, list[str]] = {}
         for acc in accounts:
@@ -844,46 +929,14 @@ class AccountPoolScheduler(_LaneScheduler):
                     "cooldown_reason": acc.egress_cooldown_reason if rem > 0 else None,
                 }
             egress_profiles[acc.egress_group].append(acc.profile)
-        shared_single_ip = (
-            len(egress_summary) == 1
-            and len(accounts) > 1
-            and self._settings.sticky_profile_per_egress
-        )
-        return {
-            "status": "ok" if healthy_accounts else "degraded",
-            "total_profiles": len(accounts),
-            "healthy_profiles": len(healthy_accounts),
-            "busy_profiles": sum(1 for a in accounts if a.busy),
-            "total_credits": sum(known_credits) if known_credits else None,
-            "recommended_image_profile": self.pick_profile("image"),
-            "recommended_video_profile": self.pick_profile("video"),
-            "warm_browsers": self._browser_pool.warm_profiles(),
-            "egress_groups": list(egress_summary.values()),
-            "max_concurrent_per_egress": self._settings.max_concurrent_per_egress,
-            "adaptive_concurrency": self._settings.adaptive_concurrency,
-            "max_inflight_videos_per_profile": self._settings.max_inflight_videos_per_profile,
-            "sticky_profile_per_egress": self._settings.sticky_profile_per_egress,
-            "sticky_project": self._settings.sticky_project,
-            "sticky_project_max_uses": self._settings.sticky_project_max_uses,
-            **(
-                {
-                    "scheduling_hint": (
-                        "All profiles share one IP. Omit `profile` to let the pool prefer "
-                        "the last-used eligible account, use other free lanes, and observe "
-                        "the shared pacing and cooldown."
-                    )
-                }
-                if shared_single_ip
-                else {}
-            ),
-            "profiles": [a.to_dict(now=now) for a in accounts],
-        }
+        return egress_summary
 
     def clear_sticky_project(self, profile: str | None = None) -> int:
         """Clear cached sticky Flow project for one profile or all profiles."""
         if profile is None or profile == "*":
             return self._store.clear_all_sticky_projects()
-        self._store.upsert_account_state(profile, clear_sticky_project=True)
+        name = self._validate_profile_name(profile, allow_stored=True)
+        self._store.upsert_account_state(name, clear_sticky_project=True)
         return 1
 
     def clear_cooldown(self, profile: str | None = None) -> int:
@@ -892,8 +945,9 @@ class AccountPoolScheduler(_LaneScheduler):
             cleared = self._store.clear_all_cooldowns()
             self._notify_state_changed()
             return cleared
-        egress = self.egress_group(profile)
-        self._store.upsert_account_state(profile, clear_cooldown=True, last_error="")
+        name = self._validate_profile_name(profile, allow_stored=True)
+        egress = self.egress_group(name)
+        self._store.upsert_account_state(name, clear_cooldown=True, last_error="")
         self._store.upsert_egress_state(
             egress,
             clear_cooldown=True,
@@ -907,12 +961,13 @@ class AccountPoolScheduler(_LaneScheduler):
 
     async def set_proxy(self, profile: str, proxy: str) -> str:
         """Validate and persist a per-profile proxy, evicting any warm browser on the old route."""
+        name = self._validate_profile_name(profile)
         normalized = validate_browser_proxy_url(proxy)
         if normalized is None:
             msg = "proxy must be a non-empty scheme://host:port URL"
             raise ValueError(msg)
-        self._store.upsert_account_state(profile, proxy=normalized)
-        await self._browser_pool.evict(profile)
+        self._store.upsert_account_state(name, proxy=normalized)
+        await self._browser_pool.evict(name)
         return normalized
 
     async def clear_proxy(self, profile: str | None = None) -> int:
@@ -921,13 +976,15 @@ class AccountPoolScheduler(_LaneScheduler):
             cleared = self._store.clear_all_proxies()
             await self._browser_pool.close_all()
             return cleared
-        self._store.upsert_account_state(profile, clear_proxy=True)
-        await self._browser_pool.evict(profile)
+        name = self._validate_profile_name(profile, allow_stored=True)
+        self._store.upsert_account_state(name, clear_proxy=True)
+        await self._browser_pool.evict(name)
         return 1
 
     def set_disabled(self, profile: str, *, disabled: bool) -> None:
         """Persist a manual disable/enable toggle for ``profile``."""
-        self._store.upsert_account_state(profile, disabled=disabled)
+        name = self._validate_profile_name(profile)
+        self._store.upsert_account_state(name, disabled=disabled)
         self._notify_state_changed(all_waiters=disabled)
 
     async def set_active_profiles(self, profiles: Sequence[str]) -> dict[str, list[str]]:
@@ -957,12 +1014,20 @@ class AccountPoolScheduler(_LaneScheduler):
 
     async def renew_profile(self, profile: str) -> dict[str, Any]:
         """Headlessly renew one profile's session and refresh its credit balance."""
-        await self._refresh_one(profile, renew=True)
+        return await self._refresh_profile_impl(profile, renew=True)
+
+    async def refresh_profile(self, profile: str) -> dict[str, Any]:
+        """Refresh one profile's credit balance without renewing its session."""
+        return await self._refresh_profile_impl(profile, renew=False)
+
+    async def _refresh_profile_impl(self, profile: str, *, renew: bool) -> dict[str, Any]:
+        name = self._validate_profile_name(profile)
+        await self._refresh_one(name, renew=renew)
         now = self._clock()
         for account in self.snapshot_health():
-            if account.profile == profile:
+            if account.profile == name:
                 return account.to_dict(now=now)
-        return {"profile": profile, "healthy": False}
+        return {"profile": name, "healthy": False}
 
     async def close_warm_browsers(self, profile: str | None = None) -> int:
         """Close warm Chrome windows for one profile or all profiles."""
@@ -1304,3 +1369,42 @@ class AccountPoolScheduler(_LaneScheduler):
         if clean >= self._settings.adaptive_step_up_after:
             return min(max_cap, cur_cap + 1), 0
         return cur_cap, clean
+
+
+def _compact_health_report(
+    *,
+    accounts: Sequence[AccountHealth],
+    healthy_count: int,
+    total_credits: int | None,
+    recommended_image: str | None,
+    recommended_video: str | None,
+    warm_browsers: list[str],
+    now: float,
+) -> dict[str, Any]:
+    """Token-lean health report omitting static config knobs and scheduling hints."""
+    compact_profiles: list[dict[str, Any]] = []
+    for acc in accounts:
+        full = acc.to_dict(now=now)
+        item: dict[str, Any] = {
+            "profile": full["profile"],
+            "healthy": full["healthy"],
+            "credits": full["credits"],
+            "busy": full["busy"],
+            "disabled": full["disabled"],
+        }
+        if full["cooldown_remaining_s"] > 0:
+            item["cooldown_remaining_s"] = full["cooldown_remaining_s"]
+        if full["cooldown_reason"]:
+            item["cooldown_reason"] = full["cooldown_reason"]
+        compact_profiles.append(item)
+    return {
+        "status": "ok" if healthy_count else "degraded",
+        "total_profiles": len(accounts),
+        "healthy_profiles": healthy_count,
+        "busy_profiles": sum(1 for a in accounts if a.busy),
+        "total_credits": total_credits,
+        "recommended_image_profile": recommended_image,
+        "recommended_video_profile": recommended_video,
+        "warm_browsers": warm_browsers,
+        "profiles": compact_profiles,
+    }
