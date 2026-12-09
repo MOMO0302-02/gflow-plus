@@ -38,15 +38,32 @@ def _parse_iso(raw: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-def _filter_sql(batch_id: str | None, label: str | None) -> tuple[str, list[Any]]:
+def _filter_sql(
+    batch_id: str | None,
+    label: str | None,
+    *,
+    since_hours: float | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[str, list[Any]]:
     if batch_id and label:
         msg = "Pass either batch_id or label, not both."
         raise ValueError(msg)
+    clauses: list[str] = []
+    params: list[Any] = []
     if batch_id:
-        return "batch_id = ?", [batch_id]
-    if label:
-        return "label LIKE ?", [label]
-    return "1 = 1", []
+        clauses.append("batch_id = ?")
+        params.append(batch_id)
+    elif label:
+        clauses.append("label LIKE ?")
+        params.append(label)
+    if since_hours is not None:
+        if since_hours <= 0:
+            msg = "since_hours must be greater than 0."
+            raise ValueError(msg)
+        anchor = (now_utc or datetime.now(UTC)).astimezone(UTC)
+        clauses.append("created_at >= ?")
+        params.append(_iso_utc(anchor - timedelta(hours=since_hours)))
+    return (" AND ".join(clauses) if clauses else "1 = 1"), params
 
 
 def _read_active_worker_phases(worker_db_path: Path | None) -> dict[str, str]:
@@ -54,7 +71,7 @@ def _read_active_worker_phases(worker_db_path: Path | None) -> dict[str, str]:
     if worker_db_path is None or not worker_db_path.is_file():
         return {}
     try:
-        con = sqlite3.connect(f"file:{worker_db_path}?mode=ro", uri=True, timeout=2.0)
+        con = sqlite3.connect(f"file:{worker_db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
     except sqlite3.Error:
         return {}
     try:
@@ -243,10 +260,15 @@ def _query_running_jobs(
     return running
 
 
-def _empty_progress(batch_id: str | None, label: str | None) -> dict[str, Any]:
+def _empty_progress(
+    batch_id: str | None, label: str | None, since_hours: float | None = None
+) -> dict[str, Any]:
+    filt: dict[str, Any] = {"batch_id": batch_id, "label": label}
+    if since_hours is not None:
+        filt["since_hours"] = since_hours
     return {
         "status": "ok",
-        "filter": {"batch_id": batch_id, "label": label},
+        "filter": filt,
         "done": True,
         "total": 0,
         "remaining": 0,
@@ -267,20 +289,21 @@ def build_progress_report(
     *,
     batch_id: str | None = None,
     label: str | None = None,
+    since_hours: float | None = None,
     now: datetime | None = None,
     worker_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute a read-only SQL progress summary over ``plus_state.db`` (no 500-row cap)."""
-    where_sql, params = _filter_sql(batch_id, label)
-    if not db_path.is_file():
-        return _empty_progress(batch_id, label)
-
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    where_sql, params = _filter_sql(batch_id, label, since_hours=since_hours, now_utc=now_utc)
+    if not db_path.is_file():
+        return _empty_progress(batch_id, label, since_hours)
+
     cut_15m = _iso_utc(now_utc - timedelta(minutes=15))
     cut_60m = _iso_utc(now_utc - timedelta(minutes=60))
     active_phases = _read_active_worker_phases(worker_db_path)
 
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
     try:
         con.row_factory = sqlite3.Row
         counts = _query_counts(con, where_sql, params)
@@ -307,9 +330,12 @@ def build_progress_report(
         eta_seconds = None
         eta_human = "--"
 
+    filt: dict[str, Any] = {"batch_id": batch_id, "label": label}
+    if since_hours is not None:
+        filt["since_hours"] = since_hours
     return {
         "status": "ok",
-        "filter": {"batch_id": batch_id, "label": label},
+        "filter": filt,
         "done": remaining == 0,
         "total": total,
         "remaining": remaining,

@@ -168,6 +168,7 @@ class PoolJob:
     created_at: str = ""
     updated_at: str = ""
     owner: str | None = None
+    superseded_by: str | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -187,6 +188,8 @@ class PoolJob:
         }
         if self.depends_on:
             data["depends_on"] = list(self.depends_on)
+        if self.superseded_by:
+            data["superseded_by"] = self.superseded_by
         return data
 
     def to_brief_dict(self) -> dict[str, Any]:
@@ -202,4 +205,6 @@ class PoolJob:
         }
         if self.depends_on:
             data["depends_on"] = list(self.depends_on)
+        if self.superseded_by:
+            data["superseded_by"] = self.superseded_by
         return data
