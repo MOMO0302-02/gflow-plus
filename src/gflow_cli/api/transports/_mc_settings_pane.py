@@ -8,6 +8,7 @@ A part of `MigratedComposer`, moved byte-identical from
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +63,46 @@ CREDIT_COST_LABEL = (
     ".cdk-overlay-pane flow-prompt-box-settings div.settings-content > "
     "flow-credit-cost-label.settings-credit-cost"
 )
+_IMAGE_MODEL_SETTLE_S = 3.0
+_IMAGE_RESOLUTION_WAIT_S = 3.0
+_IMAGE_PANE_POLL_S = 0.15
+
+
+async def _scan_image_resolution_groups(pane: Any) -> tuple[list[Any], int]:
+    """Scan *pane* once for radiogroups offering both ``1K`` and ``2K``."""
+    groups = pane.locator(RADIOGROUP)
+    group_count = await groups.count()
+    candidates: list[Any] = []
+    for idx in range(group_count):
+        group = groups.nth(idx)
+        if await group.locator("mat-icon, .google-symbols").count():
+            continue
+        radios = group.locator(RADIO)
+        labels = [" ".join(t.split()).upper() for t in await radios.all_text_contents()]
+        if {"1K", "2K"}.issubset(labels):
+            candidates.append(group)
+    return candidates, group_count
+
+
+async def _wait_image_model_bound(page: Page, pane: Any, matcher: Any) -> bool:
+    """Wait briefly for the model menu to close and the picker button text to reflect *matcher*."""
+    with contextlib.suppress(PlaywrightTimeoutError):
+        await page.locator(MENU_ITEM).first.wait_for(
+            state="hidden", timeout=int(_IMAGE_MODEL_SETTLE_S * 1000)
+        )
+    picker = (
+        pane.locator(f"button:not({ASPECT_MENU_TRIGGER_CLASS})")
+        .filter(has=_ligature(page, "arrow_drop_down"))
+        .first
+    )
+    deadline = time.monotonic() + _IMAGE_MODEL_SETTLE_S
+    while True:
+        bound = (await picker.text_content() or "").strip()
+        if matcher.matches(bound):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_IMAGE_PANE_POLL_S)
 
 
 async def _read_credit_quote(page: Page, max_credits: int | None) -> int | None:
@@ -232,17 +273,11 @@ class SettingsPaneMixin(EditorGateMixin):
 
     async def _find_image_resolution_group(self, pane: Any) -> Any:
         """Locate the unique 1K/2K image resolution radiogroup in the image pane."""
-        groups = pane.locator(RADIOGROUP)
-        group_count = await groups.count()
-        candidates: list[Any] = []
-        for idx in range(group_count):
-            group = groups.nth(idx)
-            if await group.locator("mat-icon, .google-symbols").count():
-                continue
-            radios = group.locator(RADIO)
-            labels = [" ".join(t.split()).upper() for t in await radios.all_text_contents()]
-            if {"1K", "2K"}.issubset(labels):
-                candidates.append(group)
+        candidates, group_count = await _scan_image_resolution_groups(pane)
+        deadline = time.monotonic() + _IMAGE_RESOLUTION_WAIT_S
+        while not candidates and time.monotonic() < deadline:
+            await asyncio.sleep(_IMAGE_PANE_POLL_S)
+            candidates, group_count = await _scan_image_resolution_groups(pane)
         if not candidates:
             raise ConfigurationError(
                 detail=(
@@ -783,4 +818,10 @@ class SettingsPaneMixin(EditorGateMixin):
                 remediation_hint="Choose one offered image model or omit --model.",
             )
         await items.nth(hits[0]).click(timeout=4000)
-        log.info("migrated.image_model_selected", model=offered[hits[0]], requested=model.value)
+        confirmed = await _wait_image_model_bound(page, pane, matcher)
+        log.info(
+            "migrated.image_model_selected",
+            model=offered[hits[0]],
+            requested=model.value,
+            confirmed=confirmed,
+        )

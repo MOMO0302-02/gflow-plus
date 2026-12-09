@@ -32,6 +32,7 @@ matched with a Python-side ``filter(has_text=re.compile(...))`` instead.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -365,6 +366,26 @@ class MigratedComposer(SubmitObserveMixin):
 
 # Moved bodies call MigratedComposer.fetch_mp4(...) and tests patch the class.
 _mc_media.MigratedComposer = MigratedComposer
+
+
+_PUBLIC_ERROR_TOKEN_RE = re.compile(r"\bPUBLIC_ERROR_[A-Z0-9_]+\b")
+_INTERNAL_TOKEN_RE = re.compile(r"\bINTERNAL\b")
+
+
+def _video_failure_reasons(record: GenerationRecord) -> tuple[str, ...]:
+    """Extract structured failure tokens (``PUBLIC_ERROR_*`` / ``INTERNAL``) from a record."""
+    if record.is_done:
+        return ()
+    reasons: list[str] = []
+    for text in (*record.error_reasons, record.error_message or ""):
+        for token in _PUBLIC_ERROR_TOKEN_RE.findall(text):
+            if token not in reasons:
+                reasons.append(token)
+        if _INTERNAL_TOKEN_RE.search(text) and "INTERNAL" not in reasons:
+            reasons.append("INTERNAL")
+    if record.error_code == 13 and not reasons:
+        reasons.append("INTERNAL")
+    return tuple(reasons)
 
 
 def _refuse_unported_video(unported: str) -> FlowHostMigratedError:
@@ -720,6 +741,7 @@ async def run_video(
             if record.is_done
             else "MEDIA_GENERATION_STATUS_FAILED"
         ),
+        failure_reasons=_video_failure_reasons(record),
         error_message=None if record.is_done else record.failure_message,
     )
     local_path: Path | None = None

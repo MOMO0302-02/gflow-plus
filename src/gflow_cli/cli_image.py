@@ -1319,7 +1319,7 @@ async def _run_t2i(
                 client,
                 req,
                 path="image",
-                project_id=project.project_id,
+                project_id=project_id,
                 tool_specs=tool_specs,
                 quiet=quiet_output,
             )
@@ -1870,7 +1870,7 @@ async def _run_i2i(
                 client,
                 req,
                 path="image",
-                project_id=project.project_id,
+                project_id=project_id,
                 tool_specs=tool_specs,
                 quiet=quiet_output,
             )

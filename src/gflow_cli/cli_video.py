@@ -333,6 +333,7 @@ async def _generate_and_report(
     started_media_ids: list[str] = []
     try:
         async with FlowApiClient(profile_dir=profile_dir, out_dir=out_dir) as client:
+            explicit_project_id = project_id
             if project_id is None and project_name is not None:
                 p_info = await client.create_project(title=project_name)
                 project_id = p_info.project_id
@@ -344,7 +345,7 @@ async def _generate_and_report(
                 client,
                 request,
                 path="video",
-                project_id=project_id,
+                project_id=explicit_project_id,
                 tool_specs=tool_specs,
                 quiet=quiet_output,
             )

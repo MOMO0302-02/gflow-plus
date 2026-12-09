@@ -51,8 +51,10 @@ _VIDEO_CLI_MODELS: tuple[str, ...] = (
 _VIDEO_CLI_ASPECTS: tuple[str, ...] = ("9:16", "16:9")
 
 
-def build_catalog() -> dict[str, Any]:
+def build_catalog(*, compact: bool = False) -> dict[str, Any]:
     """Assemble the image + video model/aspect catalog (pure, no I/O)."""
+    if compact:
+        return _build_compact_catalog()
     image_models = [
         {
             "name": m.value,
@@ -92,6 +94,37 @@ def build_catalog() -> dict[str, Any]:
             "models": video_models,
             "aspects": video_aspects,
             "tiers": [t.value for t in video_api.Tier],
+        },
+    }
+
+
+def _build_compact_catalog() -> dict[str, Any]:
+    """Token-lean catalog omitting alias lists, menu labels, and wire aspect codes."""
+    return {
+        "image": {
+            "models": [
+                {
+                    "name": m.value,
+                    "ref_cap": image_api.reference_cap_for(m),
+                    "default": m is image_api.Model.BELUGA_THINKING_MED,
+                }
+                for m in image_api.Model
+            ],
+            "aspects": list(image_api.aspect_choices().keys()),
+        },
+        "video": {
+            "models": [
+                {
+                    "name": m.value,
+                    "ref_cap": video_api.reference_cap_for(m),
+                    "max_duration": video_api.max_duration_for(m),
+                    "retires_on": (
+                        day.isoformat() if (day := model_catalog.retires_on(m)) else None
+                    ),
+                }
+                for m in video_api.VideoModel
+            ],
+            "aspects": list(_VIDEO_CLI_ASPECTS),
         },
     }
 

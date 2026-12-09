@@ -409,23 +409,20 @@ async def resolve_and_apply(
     """Resolve ``@``-mentions in ``req.prompt`` and expand ``--tool`` specs.
 
     Shared by the t2i / i2i / video CLI paths and the worker daemon (both image
-    and video), which each previously inlined this block. Mentions parse →
-    require an explicit project → resolve against the project's ``AssetIndex`` →
-    append entity ids (both paths) and media refs (image path only) → de-tag the
-    prompt. ``tool_specs``, when present, rewrite the prompt afterwards. Returns
-    an updated request of the same type (or ``req`` unchanged when there is
+    and video), which each previously inlined this block. When ``project_id`` is
+    explicitly supplied, mentions parse → resolve against the project's
+    ``AssetIndex`` → append entity ids (both paths) and media refs (image path
+    only) → de-tag the prompt. When ``project_id`` is ``None`` (no explicit
+    project scope), ``@handle`` tokens in the prompt are treated as literal
+    plain text instead of failing — e.g. watermark text or social handles.
+    ``tool_specs``, when present, rewrite the prompt afterwards. Returns an
+    updated request of the same type (or ``req`` unchanged when there is
     nothing to do).
     """
     r: Any = req
 
     tokens = parse_mentions(r.prompt)
-    if tokens:
-        if not project_id:
-            raise ConfigurationError(
-                detail="Mentions require an explicit --project <id>.",
-                remediation_hint="Pass --project <id> to specify the project scope.",
-            )
-
+    if tokens and project_id:
         is_image = path == "image"
         # Video keeps failing closed: its migrated driver does not attach by name.
         index = await AssetIndex.build_for_project(client, project_id, characters_optional=is_image)
@@ -466,6 +463,8 @@ async def resolve_and_apply(
         if is_image:
             changes["refs"] = tuple(current_refs)
         r = dataclasses.replace(r, **changes)
+    elif tokens:
+        log.debug("mentions_ignored_without_project", count=len(tokens))
 
     if tool_specs:
         from gflow_cli._cli_helpers import apply_tool_option

@@ -900,6 +900,18 @@ async def _recover_images(
     return images
 
 
+def _match_content_safety_reason(reasons: tuple[str, ...]) -> str | None:
+    """Return the first ``CONTENT_SAFETY_REASONS`` token matched in *reasons*, or ``None``."""
+    for reason in reasons:
+        if reason in CONTENT_SAFETY_REASONS:
+            return reason
+    for reason in reasons:
+        for token in sorted(CONTENT_SAFETY_REASONS):
+            if token in reason:
+                return token
+    return None
+
+
 def _submit_refusal(
     text: str, rpcids: tuple[str, ...]
 ) -> WafRejectionError | ContentPolicyError | None:
@@ -932,12 +944,14 @@ def _submit_refusal(
                     "See KNOWN_ISSUES: PUBLIC_ERROR_UNUSUAL_ACTIVITY."
                 ),
             )
-        # Same reason set the REST path maps to ContentPolicyError. Not yet observed on
-        # this host; the class default (exit 5, not retryable) is the REST path's answer.
-        safety = next((r for r in err.reasons if r in CONTENT_SAFETY_REASONS), None)
+        # Same reason set the REST path maps to ContentPolicyError. Refused synchronously
+        # on the wire before generation, so nothing was charged.
+        safety = _match_content_safety_reason(err.reasons)
         if safety is not None:
             return ContentPolicyError(
-                detail=f"Flow refused the submit: {safety} (gRPC {err.code})", route=route
+                detail=f"Flow refused the submit: {safety} (gRPC {err.code})",
+                route=route,
+                charged="no",
             )
     return None
 

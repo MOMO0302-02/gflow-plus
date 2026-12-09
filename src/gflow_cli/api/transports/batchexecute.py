@@ -60,6 +60,7 @@ class GenerationRecord:
     # a running or done record has neither.
     error_code: int | None = None
     error_message: str | None = None
+    error_reasons: tuple[str, ...] = ()
 
     @property
     def is_done(self) -> bool:
@@ -195,8 +196,16 @@ def rpc_errors(text: str) -> list[RpcError]:
         if not status:
             continue
         code = status[0] if isinstance(status[0], int) else None
-        details = status[2] if len(status) > 2 else None
-        reasons = tuple(s for s in _strings(details) if not s.startswith("type.googleapis.com/"))
+        raw_parts: list[str] = []
+        if len(status) > 1 and isinstance(status[1], str) and status[1].strip():
+            raw_parts.append(status[1].strip())
+        if len(status) > 2:
+            raw_parts.extend(
+                s.strip()
+                for s in _strings(status[2])
+                if s.strip() and not s.startswith("type.googleapis.com/")
+            )
+        reasons = tuple(dict.fromkeys(raw_parts))
         errors.append(RpcError(item[1], code, reasons))
     return errors
 
@@ -317,6 +326,7 @@ def generation_record(
     status: Any = status_cell[0] if status_cell else None
     size: Any = _at(rec, 5, 13)
     error_code, error_message = _flow_error(status_cell)
+    error_reasons = _flow_error_reasons(status_cell)
     return GenerationRecord(
         workflow_id=rec[0],
         project_id=rec[1],
@@ -327,7 +337,20 @@ def generation_record(
         size_bytes=size if isinstance(size, int) else None,
         error_code=error_code,
         error_message=error_message,
+        error_reasons=error_reasons,
     )
+
+
+def _flow_error_reasons(status_cell: list[Any] | None) -> tuple[str, ...]:
+    """Structured reason strings carried in ``status_cell[2]``, deduplicated."""
+    if not status_cell or len(status_cell) < 3:
+        return ()
+    parts = [
+        s.strip()
+        for s in _strings(status_cell[2])
+        if s.strip() and not s.startswith("type.googleapis.com/")
+    ]
+    return tuple(dict.fromkeys(parts))
 
 
 def _flow_error(status_cell: list[Any] | None) -> tuple[int | None, str | None]:

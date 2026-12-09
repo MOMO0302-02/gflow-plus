@@ -53,13 +53,16 @@ from gflow_cli.api.transports._mc_common import (
 from gflow_cli.api.transports._mc_mention import MentionMixin
 from gflow_cli.api.transports.batchexecute import (
     GenerationRecord,
+    RpcError,
     generation_record,
     generation_records_carrying,
     image_records,
     parse_frames,
+    rpc_errors,
 )
 from gflow_cli.api.video import VideoStarted
 from gflow_cli.errors import (
+    FlowApiError,
     GFlowError,
     TransportTimeoutError,
     UiSelectorDriftError,
@@ -140,11 +143,48 @@ def _image_request_listener(
     return on_request, unguarded
 
 
+def _ogiz0b_rpc_error(err: RpcError) -> FlowApiError:
+    """Turn an unclassified ``ogiZ0b`` error envelope into a ``FlowApiError`` naming code/reason."""
+    route = f"batchexecute:{IMAGE_SUBMIT_RPC}"
+    reasons_str = ", ".join(err.reasons)
+    is_internal = err.code == 13 or any(r.upper() == "INTERNAL" for r in err.reasons)
+    log.warning(
+        "migrated.image_submit_rpc_error",
+        rpcid=err.rpcid,
+        code=err.code,
+        reasons=list(err.reasons),
+    )
+    if is_internal:
+        suffix = f": {reasons_str}" if reasons_str else ": INTERNAL"
+        return FlowApiError(
+            f"Flow image submit failed with transient server error (gRPC {err.code}{suffix})",
+            code=err.code,
+            route=route,
+            charged="maybe",
+            next_action="reconcile",
+            remediation_hint=(
+                "Flow returned a transient server INTERNAL error (gRPC 13), not a "
+                "content policy rejection. Check the project in Flow before running it again."
+            ),
+        )
+    detail = (
+        f"Flow refused image submit: {reasons_str} (gRPC {err.code})"
+        if reasons_str
+        else f"Flow refused image submit (gRPC {err.code})"
+    )
+    return FlowApiError(
+        detail,
+        code=err.code,
+        route=route,
+    )
+
+
 def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[GeneratedImage]:
     """Extract GeneratedImage DTOs from an ogiZ0b batchexecute response.
 
-    Raises refusal exception (ContentPolicyError, WafRejectionError) if Flow refused the submit.
-    Raises WireFormatError if no ogiZ0b frame or records were returned.
+    Raises refusal exception (ContentPolicyError, WafRejectionError) if Flow refused the submit,
+    FlowApiError if Flow returned another gRPC error envelope for ``ogiZ0b``, or WireFormatError
+    if no ogiZ0b frame or records were returned.
     """
     refusal = _submit_refusal(text, (IMAGE_SUBMIT_RPC,))
     if refusal is not None:
@@ -157,6 +197,9 @@ def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[Genera
         for record in image_records(rpcid, payload)
     ]
     if not records:
+        rpc_err = next((err for err in rpc_errors(text) if err.rpcid == IMAGE_SUBMIT_RPC), None)
+        if rpc_err is not None:
+            raise _ogiz0b_rpc_error(rpc_err)
         log.warning(
             "migrated.image_submit_unparsed_reply",
             rpcid=IMAGE_SUBMIT_RPC,

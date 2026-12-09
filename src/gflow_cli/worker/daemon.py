@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import structlog
 
@@ -16,7 +16,7 @@ from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.credit_cap import resolve_max_credits
 from gflow_cli.api.dto import GeneratedImage, GenerationCheckpoint, ProjectInfo
 from gflow_cli.api.image import GenerateImageRequest
-from gflow_cli.api.video import GenerateVideoRequest, VideoStarted
+from gflow_cli.api.video import GenerateVideoRequest, VideoStarted, VideoStatus
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import OperationKind
 from gflow_cli.data.recorder import (
@@ -29,6 +29,8 @@ from gflow_cli.data.redaction import redact_error_detail
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import (
+    CONTENT_SAFETY_REASONS,
+    ContentPolicyError,
     DataIntegrityError,
     DataStoreError,
     FlowApiError,
@@ -57,6 +59,78 @@ def _apply_configured_video_cap(
     configured = getattr(settings, "max_credits", None)
     effective = resolve_max_credits(request.max_credits, configured)
     return replace(request, max_credits=effective) if effective != request.max_credits else request
+
+
+def _resolve_image_target(
+    output_file: Path | None,
+    out_dir: Path,
+    *,
+    media_name: str,
+    index: int,
+    total: int,
+    ensure_out_dir: bool,
+) -> Path:
+    if output_file is not None:
+        target = output_file if total == 1 else numbered_path(output_file, index)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+    target = image_output_path(out_dir, job_id=media_name, index=index)
+    if ensure_out_dir:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _format_failed_video_reason(status: VideoStatus) -> str:
+    reasons = ", ".join(status.failure_reasons)
+    err_msg = status.error_message or ""
+    if reasons and err_msg:
+        if all(r in err_msg for r in status.failure_reasons):
+            return err_msg
+        return f"{reasons} ({err_msg})"
+    return reasons or err_msg or "Unknown reason"
+
+
+def _is_internal_video_failure(status: VideoStatus) -> bool:
+    if any(r.upper() == "INTERNAL" for r in status.failure_reasons):
+        return True
+    err_msg = status.error_message or ""
+    return bool(re.search(r"\bINTERNAL\b|\bcode 13\b", err_msg))
+
+
+def _raise_for_failed_video(status: VideoStatus, *, flow_media_id: str | None) -> NoReturn:
+    detail_reason = _format_failed_video_reason(status)
+    err_msg = status.error_message or ""
+    if any(r in CONTENT_SAFETY_REASONS for r in status.failure_reasons) or any(
+        token in err_msg for token in CONTENT_SAFETY_REASONS
+    ):
+        raise ContentPolicyError(
+            f"Video generation failed: {detail_reason}",
+            operation_id=flow_media_id or None,
+        )
+    if _is_internal_video_failure(status):
+        raise FlowApiError(
+            f"Video generation failed with transient Flow server INTERNAL error: {detail_reason}",
+            charged="maybe",
+            next_action="reconcile",
+            operation_id=flow_media_id or None,
+            remediation_hint=(
+                "Flow reported a transient server INTERNAL error (code 13), not a "
+                "content policy rejection. Flow took this job and may have charged for "
+                "it; check the project on Flow before running it again."
+            ),
+        )
+    raise FlowApiError(
+        f"Video generation failed: {detail_reason}",
+        # #1201: Flow took the submit; same answer as CLI video_result.
+        next_action="reconcile",
+        operation_id=flow_media_id or None,
+        # Not the class's "retry the API call": Flow may have billed it.
+        remediation_hint=(
+            "Flow took this job and then reported it failed, so it may "
+            "have charged for it. Check the project on Flow before "
+            "running it again."
+        ),
+    )
 
 
 async def run_counted(job: Awaitable[None]) -> None:
@@ -209,7 +283,7 @@ class FlowWorker:
         headless = task.payload.get("headless", settings.headless)
         transport = task.payload.get("transport", settings.transport)
         out_dir = (
-            Path(task.payload["out_dir"]) if "out_dir" in task.payload else settings.output_dir
+            Path(task.payload["out_dir"]) if task.payload.get("out_dir") else settings.output_dir
         )
 
         # #341: bound before the try so the failure funnel below can persist a
@@ -265,7 +339,7 @@ class FlowWorker:
                             client,
                             req,
                             path="image",
-                            project_id=project_flow_id,
+                            project_id=project_id,
                             tool_specs=tuple(task.payload.get("tool_specs", ())),
                             quiet=True,
                         )
@@ -310,18 +384,19 @@ class FlowWorker:
 
                         input_media_ids = [r.name for r in req.refs] if hasattr(req, "refs") else []
                         saved_paths: list[Path] = []
+                        ensure_out_dir = bool(task.payload.get("out_dir")) and not (
+                            settings.storage_uri
+                        )
                         try:
                             for i, img in enumerate(images, start=1):
-                                if output_file is not None:
-                                    if len(images) == 1:
-                                        target = output_file
-                                    else:
-                                        target = numbered_path(output_file, i)
-                                    target.parent.mkdir(parents=True, exist_ok=True)
-                                else:
-                                    target = image_output_path(
-                                        settings.output_dir, job_id=img.media_name, index=i
-                                    )
+                                target = _resolve_image_target(
+                                    output_file,
+                                    out_dir,
+                                    media_name=img.media_name,
+                                    index=i,
+                                    total=len(images),
+                                    ensure_out_dir=ensure_out_dir,
+                                )
                                 saved = await client.download_image(img, target)
                                 saved_paths.append(saved)
                         except BaseException:
@@ -416,6 +491,7 @@ class FlowWorker:
                     ) as client:
                         # #864: as `gflow video t2v --project-name` does. Without a
                         # name, client.generate_video creates the project itself.
+                        explicit_project_id = project_id
                         project_name = task.payload.get("project_name")
                         if project_id is None and project_name:
                             created = await client.create_project(title=project_name)
@@ -428,7 +504,7 @@ class FlowWorker:
                                 client,
                                 req,
                                 path="video",
-                                project_id=project_id,
+                                project_id=explicit_project_id,
                                 tool_specs=tuple(task.payload.get("tool_specs", ())),
                                 quiet=True,
                             ),
@@ -493,23 +569,7 @@ class FlowWorker:
                         logger.warning("Failed to record completed video", exc_info=exc)
 
                     if not result.status.succeeded:
-                        reasons = (
-                            ", ".join(result.status.failure_reasons)
-                            if result.status.failure_reasons
-                            else result.status.error_message or "Unknown reason"
-                        )
-                        raise FlowApiError(
-                            f"Video generation failed: {reasons}",
-                            # #1201: Flow took the submit; same answer as CLI video_result.
-                            next_action="reconcile",
-                            operation_id=flow_media_id or None,
-                            # Not the class's "retry the API call": Flow may have billed it.
-                            remediation_hint=(
-                                "Flow took this job and then reported it failed, so it may "
-                                "have charged for it. Check the project on Flow before "
-                                "running it again."
-                            ),
-                        )
+                        _raise_for_failed_video(result.status, flow_media_id=flow_media_id)
                 except Exception as exc:
                     logger.warning("Failed during video generation or recording", exc_info=exc)
                     raise

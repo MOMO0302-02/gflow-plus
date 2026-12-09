@@ -366,16 +366,14 @@ CONTENT_SAFETY_REASONS: frozenset[str] = frozenset(
         "PUBLIC_ERROR_UNSAFE_CONTENT",
         "PUBLIC_ERROR_UNSAFE_FACE",
         "PUBLIC_ERROR_UNSAFE_IDENTITY",
+        "PUBLIC_ERROR_MINOR",
+        "PUBLIC_ERROR_SPEECH_EDIT",
     }
 )
-"""Flow's content-safety ``details[].reason`` values on an HTTP 400.
+"""Flow's content-safety reason tokens (HTTP 400 ``details[].reason`` and migrated RPC/video).
 
-Lives here, next to :class:`ContentPolicyError` whose docstring documents the
-wire shape, because ``errors`` is a leaf module: ``api.client``,
-``api.transports.*`` and ``diagnostics`` can all import it, and none of them can
-import each other (``client`` imports ``transports``; ``diagnostics`` must stay
-leaf-level because ``FlowApiClient`` owns the ``IncidentRecorder``). Before #528
-this set was maintained in three places and the transports had no copy at all.
+Lives here next to :class:`ContentPolicyError` because ``errors`` is a leaf module imported by
+``api.client``, ``api.transports.*``, ``worker.daemon``, and ``diagnostics`` (#528).
 """
 
 
