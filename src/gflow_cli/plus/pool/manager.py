@@ -21,7 +21,15 @@ import structlog
 
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
+from gflow_cli.plus.pool._batch import prepare_batch_items
+from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
 from gflow_cli.plus.pool._lane_wait import LaneWaitQueue, probe_scheduler_availability
+from gflow_cli.plus.pool._retry import (
+    build_retry_payload,
+    partition_retry_targets,
+    strip_cross_profile_refs,
+)
+from gflow_cli.plus.pool._wait import IncludeJobsMode, wait_for_jobs
 from gflow_cli.plus.pool.executor import (
     check_existing_output,
     execute_via_worker,
@@ -30,6 +38,7 @@ from gflow_cli.plus.pool.executor import (
     lookup_media_owner,
     validate_payload,
 )
+from gflow_cli.plus.pool.media_recovery import lookup_orphan_queue_handles
 from gflow_cli.plus.pool.models import (
     AccountHealth,
     AttemptRecord,
@@ -45,14 +54,7 @@ from gflow_cli.plus.pool.scheduler import (
     is_profile_locked,
 )
 from gflow_cli.plus.pool.state_store import PlusStateStore, utc_now_iso
-from gflow_cli.plus.pool.workflows import (
-    extract_ref_tokens,
-    is_job_ref,
-    materialize_payload,
-    parse_batch_item,
-    rewrite_payload_refs,
-    validate_no_cycles,
-)
+from gflow_cli.plus.pool.workflows import is_job_ref, materialize_payload
 
 log = structlog.get_logger(__name__)
 
@@ -61,7 +63,6 @@ JobExecutor = Callable[[str, str, dict[str, Any]], Awaitable[ExecutionOutcome]]
 _TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
     {"succeeded", "failed", "indeterminate", "cancelled"}
 )
-_MAX_SAFE_WAIT_S = 35.0
 _LANE_POLL_S = 0.5
 _JOB_POLL_S = 0.5
 _CANCEL_CHECK_S = 30.0
@@ -97,6 +98,7 @@ class PoolJobManager:
         self._owners = OwnerRegistry(self._store.db_path.parent / "plus_owners")
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._batch_projects: dict[tuple[str, str], str] = {}
+        self._startup_recovered = False
         self._lane_queue = LaneWaitQueue(
             poll_interval_fn=lambda: _LANE_POLL_S,
             probe_fn=lambda kinds: probe_scheduler_availability(self._scheduler, kinds),
@@ -259,17 +261,7 @@ class PoolJobManager:
             self._owners.forget(job.owner)
             job.owner = self._owners.owner_id
             if job.status == "running" and job.kind == "video":
-                job.status = "indeterminate"
-                job.may_have_spent = True
-                job.error = {
-                    "type": "owner-exited",
-                    "detail": (
-                        "The gflow process running this video exited before it finished. "
-                        "Flow may have generated and charged it: check gflow data or Flow "
-                        "before submitting it again."
-                    ),
-                    "charged": "maybe",
-                }
+                _mark_orphan_video_indeterminate(job)
                 self._store.save_job(job)
                 abandoned.append(job.job_id)
                 continue
@@ -295,13 +287,14 @@ class PoolJobManager:
         *,
         batch_id: str | None = None,
         skip_if_exists: bool = True,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Submit a batch (or dependency DAG) of items across all healthy lanes."""
+        """Submit (or dry-run validate) a batch or dependency DAG across all healthy lanes."""
         if not items:
             msg = "Batch items must not be empty"
             raise ValueError(msg)
         resolved_batch = batch_id or f"batch-{uuid.uuid4().hex[:8]}"
-        prepared = self._prepare_batch_items(items, skip_if_exists=skip_if_exists)
+        prepared = prepare_batch_items(items, store=self._store, skip_if_exists=skip_if_exists)
         jobs = [
             self._build_job(
                 job_id=entry["job_id"],
@@ -316,77 +309,25 @@ class PoolJobManager:
             )
             for entry in prepared
         ]
+        skipped_existing = sum(1 for j in jobs if j.status == "succeeded")
+        queued_count = sum(1 for j in jobs if j.status == "queued")
+        if dry_run:
+            return {
+                "dry_run": True,
+                "batch_id": resolved_batch,
+                "total": len(jobs),
+                "skipped_existing": skipped_existing,
+                "would_queue": queued_count,
+                "jobs": [j.to_brief_dict() for j in jobs],
+            }
         self._persist_and_start(jobs)
         return {
             "batch_id": resolved_batch,
             "total": len(jobs),
-            "skipped_existing": sum(1 for j in jobs if j.status == "succeeded"),
-            "queued": sum(1 for j in jobs if j.status == "queued"),
+            "skipped_existing": skipped_existing,
+            "queued": queued_count,
             "jobs": [j.to_public_dict() for j in jobs],
         }
-
-    def _prepare_batch_items(
-        self,
-        items: Sequence[dict[str, Any]],
-        *,
-        skip_if_exists: bool,
-    ) -> list[dict[str, Any]]:
-        """Pre-allocate IDs, resolve ``job:<label|index>`` refs, and reject cycles upfront."""
-        allocated_ids: list[str] = [f"job-{uuid.uuid4().hex[:10]}" for _ in items]
-        labels: list[str] = [
-            str(item.get("label") or f"item-{idx:02d}") for idx, item in enumerate(items, start=1)
-        ]
-        label_to_id: dict[str, str] = {}
-        index_to_id: dict[str, str] = {}
-        for idx, (jid, lbl) in enumerate(zip(allocated_ids, labels, strict=True), start=1):
-            label_to_id[lbl] = jid
-            index_to_id[str(idx)] = jid
-
-        def _resolve_token(tok: str) -> str:
-            if tok in label_to_id:
-                return label_to_id[tok]
-            if tok in index_to_id:
-                return index_to_id[tok]
-            if self._store.get_job(tok) is not None:
-                return tok
-            raise ValueError(f"Unknown upstream job reference: {tok!r}")
-
-        kind_by_id: dict[str, JobKind] = {}
-        prepared: list[dict[str, Any]] = []
-        edges: dict[str, list[str]] = {}
-        for idx, item in enumerate(items):
-            jid = allocated_ids[idx]
-            raw_media = item.get("media_id")
-            upstream_kind: JobKind | None = None
-            if is_job_ref(raw_media):
-                ref_id = _resolve_token(str(raw_media)[4:].strip())
-                upstream_kind = kind_by_id.get(ref_id)
-            kind, task_type, payload = parse_batch_item(item, upstream_kind=upstream_kind)
-            kind_by_id[jid] = kind
-            raw_deps = item.get("depends_on")
-            explicit: list[str] = (
-                [str(d) for d in cast("list[object]", raw_deps)]
-                if isinstance(raw_deps, list)
-                else ([str(raw_deps)] if raw_deps else [])
-            )
-            dep_tokens = extract_ref_tokens(payload, explicit)
-            dep_ids = [_resolve_token(tok) for tok in dep_tokens]
-            rewritten = rewrite_payload_refs(payload, _resolve_token)
-            edges[jid] = dep_ids
-            prepared.append(
-                {
-                    "job_id": jid,
-                    "label": labels[idx],
-                    "kind": kind,
-                    "task_type": task_type,
-                    "payload": rewritten,
-                    "profile": item.get("profile"),
-                    "depends_on": dep_ids,
-                    "skip_if_exists": bool(item.get("skip_if_exists", skip_if_exists)),
-                }
-            )
-        validate_no_cycles(edges)
-        return prepared
 
     def get_job(self, job_id: str) -> PoolJob | None:
         return self._store.get_job(job_id)
@@ -400,16 +341,24 @@ class PoolJobManager:
     ) -> list[PoolJob]:
         return self._store.list_jobs(batch_id=batch_id, status=status, limit=limit)
 
-    def batch_summary(self, batch_id: str) -> dict[str, Any]:
-        """Counts cover the whole batch; ``jobs`` lists at most the 500 newest."""
+    def batch_summary(
+        self,
+        batch_id: str,
+        *,
+        status: JobStatus | None = None,
+        limit: int = 500,
+        verbose: bool = True,
+    ) -> dict[str, Any]:
+        """Counts cover the whole batch; ``jobs`` honours optional ``status`` and ``limit``."""
         counts = self._store.count_job_statuses(batch_id)
-        jobs = self._store.list_jobs(batch_id=batch_id, limit=500)
+        jobs = self._store.list_jobs(batch_id=batch_id, status=status, limit=limit)
+        serialized = [j.to_public_dict() if verbose else j.to_brief_dict() for j in jobs]
         return {
             "batch_id": batch_id,
             "done": (counts["queued"] + counts["running"]) == 0,
             "total": sum(counts.values()),
             "counts": counts,
-            "jobs": [j.to_public_dict() for j in jobs],
+            "jobs": serialized,
         }
 
     def active_job_count(self) -> int:
@@ -423,67 +372,50 @@ class PoolJobManager:
         job_ids: Sequence[str] = (),
         batch_id: str | None = None,
         timeout_s: float | None = None,
+        include_jobs: IncludeJobsMode = "active",
     ) -> dict[str, Any]:
-        """Wait up to ``min(timeout_s, 35s)`` for jobs to finish, never exceeding MCP timeouts.
-
-        Reads job state from the store, so it also waits on jobs another gflow
-        process runs. Each job comes back in its brief form; ``get_job`` has the rest.
-        """
-        cap = min(
-            float(timeout_s if timeout_s is not None else self._settings.default_wait_timeout_s),
-            _MAX_SAFE_WAIT_S,
+        """Wait up to ``min(timeout_s, 35s)`` for jobs to finish, never exceeding MCP timeouts."""
+        resolved_timeout = (
+            timeout_s if timeout_s is not None else self._settings.default_wait_timeout_s
         )
-        cap = max(0.05, cap)
-        if batch_id and not job_ids:
-            return await self._wait_batch(batch_id, cap)
-        targets = list(job_ids)
+        return await wait_for_jobs(
+            self._store,
+            job_ids=job_ids,
+            batch_id=batch_id,
+            timeout_s=resolved_timeout,
+            include_jobs=include_jobs,
+        )
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + cap
-        while True:
-            jobs = self._store.get_jobs(targets)
-            remaining = [j.job_id for j in jobs if j.status not in _TERMINAL_STATUSES]
-            left = deadline - loop.time()
-            if not remaining or left <= 0:
-                break
-            await asyncio.sleep(min(_JOB_POLL_S, left))
-        return {
-            "done": len(remaining) == 0,
-            "timed_out": len(remaining) > 0,
-            "waited_cap_s": cap,
-            "counts": _count_statuses(jobs),
-            "remaining_job_ids": remaining,
-            "jobs": [j.to_brief_dict() for j in jobs],
-        }
-
-    async def _wait_batch(self, batch_id: str, cap: float) -> dict[str, Any]:
-        """Wait on a whole batch by status counts, so batches past 500 jobs are not cut off.
-
-        ``counts`` and ``remaining_job_ids`` cover every job; ``jobs`` lists the 500 newest.
-        """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + cap
-        while True:
-            counts = self._store.count_job_statuses(batch_id)
-            left = deadline - loop.time()
-            if counts["queued"] + counts["running"] == 0 or left <= 0:
-                break
-            await asyncio.sleep(min(_JOB_POLL_S, left))
-        remaining = [j.job_id for j in self._store.list_unfinished_jobs(batch_id)]
-        jobs = self._store.list_jobs(batch_id=batch_id, limit=500)
-        return {
-            "done": len(remaining) == 0,
-            "timed_out": len(remaining) > 0,
-            "waited_cap_s": cap,
-            "counts": counts,
-            "remaining_job_ids": remaining,
-            "jobs": [j.to_brief_dict() for j in jobs],
-        }
+    def cancel_jobs(
+        self,
+        *,
+        job_id: str | None = None,
+        job_ids: Sequence[str] | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel one job, a list of job_ids, or all queued jobs in a batch atomically."""
+        provided = sum(bool(x) for x in (job_id, job_ids, batch_id))
+        if provided == 0:
+            return problem_envelope(
+                "Cancel Target Required", "Provide job_id, job_ids, or batch_id to cancel."
+            )
+        if provided > 1:
+            return problem_envelope(
+                "Ambiguous Cancel Target", "Provide only one of job_id, job_ids, or batch_id."
+            )
+        if job_id:
+            return self.cancel_job(job_id)
+        return _cancel_many_jobs(self._store, self._tasks, job_ids=job_ids, batch_id=batch_id)
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         job = self._store.get_job(job_id)
         if job is None:
-            return {"status": "error", "error": f"Unknown job_id: {job_id}"}
+            return problem_envelope(
+                "Unknown Job",
+                f"Unknown job_id: {job_id}",
+                status=404,
+                problem_type=NOT_FOUND_TYPE,
+            )
         if job.status in _TERMINAL_STATUSES:
             return {"status": "ok", "job_id": job_id, "job_status": job.status, "changed": False}
         if job.status == "queued":
@@ -521,22 +453,24 @@ class PoolJobManager:
         job_id: str | None = None,
         job_ids: Sequence[str] | None = None,
         batch_id: str | None = None,
+        label: str | None = None,
         force_spent: bool = False,
         preferred_profile: str | None = None,
         skip_if_exists: bool = True,
     ) -> dict[str, Any]:
-        """Re-submit one failed/cancelled job, explicit ``job_ids``, or all in a batch.
+        """Re-submit one failed/cancelled job, explicit ``job_ids``, a batch, or a label pattern.
 
         Hard credit-safety invariant: jobs with ``may_have_spent=True`` or status
-        ``indeterminate`` are skipped unless ``force_spent=True`` is explicitly set.
+        ``indeterminate`` are skipped unless ``force_spent=True`` is explicitly set,
+        and already-superseded jobs are never re-queued on repeated batch retries.
         """
         targets, err = self._resolve_retry_targets(
-            job_id=job_id, job_ids=job_ids, batch_id=batch_id
+            job_id=job_id, job_ids=job_ids, batch_id=batch_id, label=label
         )
         if err is not None:
-            return {"status": "error", "error": err}
+            return err
 
-        retryable, skipped = _partition_retry_targets(targets, force_spent=force_spent)
+        retryable, skipped = partition_retry_targets(targets, force_spent=force_spent)
         replacements = {orig.job_id: f"job-{uuid.uuid4().hex[:10]}" for orig in retryable}
 
         def remap(jid: str) -> str:
@@ -548,7 +482,7 @@ class PoolJobManager:
                 job_id=replacements[orig.job_id],
                 kind=orig.kind,
                 task_type=orig.task_type,
-                payload=rewrite_payload_refs(orig.payload, remap),
+                payload=build_retry_payload(orig, remap=remap, preferred_profile=preferred_profile),
                 batch_id=orig.batch_id,
                 label=orig.label,
                 preferred_profile=preferred_profile or orig.preferred_profile,
@@ -557,7 +491,9 @@ class PoolJobManager:
             )
             for orig in retryable
         ]
-        self._persist_and_start(new_jobs)
+        self._store.create_jobs(new_jobs)
+        self._store.mark_jobs_superseded(replacements)
+        self._start_queued(new_jobs)
         for orig, new_job in zip(retryable, new_jobs, strict=True):
             retried.append({"original_job_id": orig.job_id, "new_job": new_job.to_brief_dict()})
         return {
@@ -574,21 +510,35 @@ class PoolJobManager:
         job_id: str | None,
         job_ids: Sequence[str] | None,
         batch_id: str | None,
-    ) -> tuple[list[PoolJob], str | None]:
+        label: str | None = None,
+    ) -> tuple[list[PoolJob], dict[str, Any] | None]:
         if job_id:
             found = self._store.get_job(job_id)
             if found is None:
-                return [], f"Unknown job_id: {job_id}"
+                return [], problem_envelope(
+                    "Unknown Job",
+                    f"Unknown job_id: {job_id}",
+                    status=404,
+                    problem_type=NOT_FOUND_TYPE,
+                )
             return [found], None
         if job_ids is not None:
             return self._store.get_jobs(list(job_ids)), None
+        if label:
+            return [
+                j
+                for j in self._store.list_jobs_by_label(label, batch_id=batch_id)
+                if j.status in ("failed", "cancelled", "indeterminate") and not j.superseded_by
+            ], None
         if batch_id:
             return [
                 j
                 for j in self._store.list_jobs(batch_id=batch_id, limit=None)
-                if j.status in ("failed", "cancelled", "indeterminate")
+                if j.status in ("failed", "cancelled", "indeterminate") and not j.superseded_by
             ], None
-        return [], "Provide job_id or batch_id to retry."
+        return [], problem_envelope(
+            "Retry Target Required", "Provide job_id, job_ids, batch_id, or label to retry."
+        )
 
     def _is_cancelled(self, job_id: str) -> bool:
         return self._store.get_job_status(job_id) == "cancelled"
@@ -923,34 +873,12 @@ class PoolJobManager:
         """Adapt payload for ``profile``: strip cross-account refs on failover and
         inject sticky ``project_id`` when none was explicitly requested."""
         exec_payload = dict(job.payload)
-
-        # If a job bound in-project refs to its upstream profile but failed over to
-        # another account, fall back to the local file paths so the new account uploads cleanly.
         if job.preferred_profile and profile != job.preferred_profile:
-            stripped_in_project = False
-            for slot in ("start_image", "end_image"):
-                ref_key = f"{slot}_ref"
-                local_key = f"{ref_key}_local_path"
-                if exec_payload.get(ref_key) and exec_payload.get(local_key):
-                    exec_payload[slot] = exec_payload[local_key]
-                    for suffix in ("", "_display_name", "_local_path", "_local_sha256"):
-                        exec_payload.pop(f"{ref_key}{suffix}", None)
-                    stripped_in_project = True
-            if job.kind == "image" and exec_payload.get("refs") and exec_payload.get("ref_meta"):
-                meta_map = cast("dict[str, dict[str, Any]]", exec_payload["ref_meta"])
-                raw_refs = cast("list[str]", exec_payload["refs"])
-                fallback_paths = [
-                    str(meta_map[mid]["local_path"])
-                    for mid in raw_refs
-                    if mid in meta_map and meta_map[mid].get("local_path")
-                ]
-                if len(fallback_paths) == len(raw_refs):
-                    exec_payload["ref_paths"] = fallback_paths
-                    exec_payload.pop("refs", None)
-                    exec_payload.pop("ref_meta", None)
-                    stripped_in_project = True
-            if stripped_in_project:
-                exec_payload.pop("project_id", None)
+            exec_payload = strip_cross_profile_refs(
+                exec_payload,
+                kind=job.kind,
+                target_profile=profile,
+            )
 
         if (
             self._settings.sticky_project
@@ -1018,6 +946,7 @@ class PoolJobManager:
                         exec_payload,
                         proxy=proxy,
                         on_submit_done=submit_hook,
+                        task_id=f"plus-{job.job_id}-{uuid.uuid4().hex[:6]}",
                     )
                 elif submit_hook is not None and self._executor_accepts_submit_hook:
                     outcome = await cast("Any", self._executor)(
@@ -1063,6 +992,42 @@ class PoolJobManager:
             )
 
 
+def _mark_orphan_video_indeterminate(job: PoolJob) -> None:
+    """Mark an orphaned running video indeterminate while preserving any assigned Flow handles."""
+    media_id, project_id = lookup_orphan_queue_handles(job)
+    job.status = "indeterminate"
+    job.may_have_spent = True
+    detail = (
+        "The gflow process running this video exited before it finished. "
+        "Flow may have generated and charged it: check gflow data or Flow "
+        "before submitting it again."
+    )
+    if media_id:
+        detail += (
+            f" Preserved media_id={media_id}; recover it at 0 credits with "
+            "gflow_download_media or gflow_plus_recover_media."
+        )
+    err: dict[str, Any] = {
+        "type": "owner-exited",
+        "detail": detail,
+        "charged": "maybe",
+    }
+    if media_id:
+        err["media_id"] = media_id
+    if project_id:
+        err["project_id"] = project_id
+    job.error = err
+    if media_id or project_id:
+        preserved: dict[str, Any] = {
+            "profile": job.assigned_profile,
+            "media_id": media_id,
+            "output_paths": [],
+        }
+        if project_id:
+            preserved["project_id"] = project_id
+        job.result = preserved
+
+
 def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -1072,32 +1037,6 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
         if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
             return True
     return False
-
-
-def _partition_retry_targets(
-    targets: Sequence[PoolJob], *, force_spent: bool
-) -> tuple[list[PoolJob], list[dict[str, Any]]]:
-    retryable: list[PoolJob] = []
-    skipped: list[dict[str, Any]] = []
-    for orig in targets:
-        if orig.status not in ("failed", "cancelled", "indeterminate"):
-            skipped.append(
-                {"job_id": orig.job_id, "reason": f"status is {orig.status}, not retryable"}
-            )
-            continue
-        if (orig.may_have_spent or orig.status == "indeterminate") and not force_spent:
-            skipped.append(
-                {
-                    "job_id": orig.job_id,
-                    "reason": (
-                        "may_have_spent is true; check Flow / gflow_plus_list_media first, "
-                        "or pass force_spent=True to confirm re-submission"
-                    ),
-                }
-            )
-            continue
-        retryable.append(orig)
-    return retryable, skipped
 
 
 def _is_lock_attempt(attempt: dict[str, Any]) -> bool:
@@ -1112,13 +1051,43 @@ def _is_lock_attempt(attempt: dict[str, Any]) -> bool:
     )
 
 
-def _count_statuses(jobs: Sequence[PoolJob]) -> dict[str, int]:
-    counts: dict[str, int] = dict.fromkeys(
-        ("queued", "running", "succeeded", "failed", "indeterminate", "cancelled"), 0
-    )
-    for job in jobs:
-        counts[job.status] += 1
-    return counts
+def _cancel_many_jobs(
+    store: PlusStateStore,
+    tasks: dict[str, asyncio.Task[None]],
+    *,
+    job_ids: Sequence[str] | None,
+    batch_id: str | None,
+) -> dict[str, Any]:
+    unique_ids = list(dict.fromkeys(job_ids)) if job_ids else None
+    cancelled_ids, counts = store.cancel_queued_jobs(job_ids=unique_ids, batch_id=batch_id)
+    total_found = sum(counts.values())
+    if total_found == 0:
+        detail = (
+            f"No jobs found for batch_id {batch_id!r}."
+            if batch_id
+            else f"Unknown job_id(s): {', '.join((unique_ids or [])[:10])}"
+        )
+        return problem_envelope(
+            "Cancel Target Not Found", detail, status=404, problem_type=NOT_FOUND_TYPE
+        )
+    for jid in cancelled_ids:
+        task = tasks.get(jid)
+        if task and not task.done():
+            task.cancel()
+    cancelled_count = len(cancelled_ids)
+    result: dict[str, Any] = {
+        "status": "ok",
+        "cancelled_count": cancelled_count,
+        "already_terminal_or_running_count": total_found - cancelled_count,
+        "counts": counts,
+        "cancelled_job_ids": cancelled_ids,
+    }
+    if batch_id:
+        result["batch_id"] = batch_id
+    if unique_ids is not None and total_found < len(unique_ids):
+        found = {j.job_id for j in store.get_jobs(unique_ids)}
+        result["missing_job_ids"] = [jid for jid in unique_ids if jid not in found]
+    return result
 
 
 def _skipped_ledger(payload: dict[str, Any], profile: str, existing: Path) -> dict[str, Any]:
@@ -1190,3 +1159,15 @@ def get_pool_manager() -> PoolJobManager:
 def reset_pool_manager() -> None:
     global _default_manager
     _default_manager = None
+
+
+async def shutdown_pool_manager_if_active(*, timeout_s: float = 10.0) -> int:
+    """Cancel and drain background pool tasks if the singleton manager was initialized."""
+    if _default_manager is None:
+        return 0
+    tasks = [t for t in list(_default_manager._tasks.values()) if not t.done()]  # pyright: ignore[reportPrivateUsage]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout_s)
+    return len(tasks)
