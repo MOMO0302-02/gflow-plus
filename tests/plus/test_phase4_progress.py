@@ -272,7 +272,11 @@ def test_progress_report_on_10k_rows_counts_failures_throughput_eta_and_phase(
     con = sqlite3.connect(db_path)
     try:
         con.executemany(
-            "INSERT INTO plus_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO plus_jobs ("
+            "job_id, batch_id, label, kind, task_type, status, preferred_profile, "
+            "assigned_profile, payload_json, result_json, error_json, may_have_spent, "
+            "attempts_json, depends_on_json, created_at, updated_at, owner"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
         con.commit()
