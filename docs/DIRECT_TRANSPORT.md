@@ -31,10 +31,11 @@ Flow's own submit. Everything else is routed to `ui_automation` before any reque
 
 | Request | Direct | Measured by |
 |---|---|---|
-| Text-to-image, model `nano2` / `nano21` (sent as `BELUGA`) | yes | 10 consecutive live generations |
+| Text-to-image, model `nano3` / `nb3` (sent as `BELUGA_THINKING_MED`, optional `resolution` `1k`/`2k` and `thinking_level` `low`/`medium`/`high`) | yes | `ogiZ0b` 18-slot capture (`entry[14]` = 2/3/4, `entry[17]` = 1/2), 2026-12-09 |
+| Text-to-image, model `nano2` / `nano21` (sent as `BELUGA`, optional `thinking_level` `low`/`medium`/`high`) | yes | 10 consecutive live generations |
 | Aspect 9:16, 16:9 | yes | live generations (768x1376, 1376x768) |
 | Aspect 1:1, 4:3, 3:4 | yes | captures of Flow's own submit |
-| Aspect 2:3, 3:2, 4:5, 5:4, 21:9, 1:4, 4:1, 1:8, 8:1 (`nano2` only) | yes | route-aborted captures of Flow's own submit (`entry[4]` = 6 to 14, model `BELUGA`), 2026-12-05 |
+| Aspect 2:3, 3:2, 4:5, 5:4, 21:9, 1:4, 4:1, 1:8, 8:1 (`nano3` or `nano2`) | yes | route-aborted captures of Flow's own submit (`entry[4]` = 6 to 14), 2026-12-05 / 2026-12-09 |
 | Count 1 to 4 | yes | live generations: 2, 3 and 4 entries in one request returned 2, 3 and 4 images |
 | One ref made in this run: a `gflow run` row's `"ref": "batch:N"`, one image | yes | a live `gflow run` |
 | One `--ref ./photo.png` (a local file not yet in the catalog), one image | yes | uploaded by one direct `maseQ` request (reCAPTCHA action `UPLOAD_IMAGE`), then generated directly; a live generation |

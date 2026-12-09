@@ -20,7 +20,7 @@
 |---|---|---|
 | `gflow_plus_health` | 查所有账号的健康状态、积分、冷却时间、热浏览器和推荐账号 | 否 |
 | `gflow_plus_pool_status` | 读缓存的账号状态和任务数，不开浏览器、不联网 | 否 |
-| `gflow_plus_submit_image` | 提交出图任务（文生图 / 图生图），立即返回 `job_id` | 是 |
+| `gflow_plus_submit_image` | 提交出图任务（文生图 / 图生图，默认 `nano3` / Nano Banana 3，支持原生 `1k`/`2k` 分辨率、`thinking_level`、14 张参考图与全 14 种比例），立即返回 `job_id` | 是 |
 | `gflow_plus_submit_video` | 提交视频任务（文生视频 / 图生视频 / 参考图·参考视频·角色生视频），支持 `reference_videos`（本地 `.mp4/.mov` 或已有视频 `media_id` 零上传复用，可与参考图混用），立即返回 `job_id`，可用 `max_credits` 设积分上限 | 是 |
 | `gflow_plus_submit_upscale` | 非阻塞提交图片（2K/4K）或视频（1080p/720p/270p/4K）放大任务，自动路由到素材归属账号 | 视频 4K 是 |
 | `gflow_plus_submit_extend` | 非阻塞提交单段视频续拍任务，自动路由到归属账号且绝不跨号重试 | 是 |
