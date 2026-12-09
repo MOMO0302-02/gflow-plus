@@ -1363,3 +1363,193 @@ async def test_an_error_proven_unsent_after_the_click_stays_failed(temp_db: Data
     row = await _run_t2i_failing(temp_db, "abort1347", unsent, after_submit=True)
     assert row.status == "failed"
     assert row.error["charged"] == "no"
+
+
+@pytest.mark.asyncio
+async def test_worker_t2i_uses_payload_out_dir_for_single_and_batch(
+    temp_db: DataStore, tmp_path: Path
+) -> None:
+    """M2 regression: worker image downloads must honour payload['out_dir'] instead of
+    hardcoding settings.output_dir."""
+    custom_out = tmp_path / "custom_out_dir"
+    repo = QueueRepository(temp_db)
+    single = repo.enqueue_task(
+        task_id="task-t2i-custom-outdir",
+        profile_name="default",
+        task_type="t2i",
+        payload={"prompt": "a lantern", "aspect": "1:1", "count": 1, "out_dir": str(custom_out)},
+    )
+    batch = repo.enqueue_task(
+        task_id="task-t2i-batch-outdir",
+        profile_name="default",
+        task_type="t2i",
+        payload={"prompt": "two lanterns", "aspect": "1:1", "count": 2, "out_dir": str(custom_out)},
+    )
+
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    fake_client.create_project.return_value = MagicMock(project_id="project-abc", title="T")
+    fake_client.generate_image.return_value = FakeGeneratedImage(media_name="media-out-1")
+    fake_client.generate_images_batch.return_value = [
+        FakeGeneratedImage(media_name="media-out-b1"),
+        FakeGeneratedImage(media_name="media-out-b2"),
+    ]
+    fake_client.download_image.side_effect = lambda _img, target: target
+
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(single)
+        await worker.process_task(batch)
+
+    targets = [call.args[1] for call in fake_client.download_image.await_args_list]
+    assert len(targets) == 3
+    for target in targets:
+        assert target.is_relative_to(custom_out), f"{target} not under {custom_out}"
+        assert target.parent.is_dir()
+    assert repo.get_task("task-t2i-custom-outdir").status == "completed"  # type: ignore[union-attr]
+    assert repo.get_task("task-t2i-batch-outdir").status == "completed"  # type: ignore[union-attr]
+    worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_reasons", "error_message"),
+    [
+        (("PUBLIC_ERROR_MINOR",), "Flow failed the generation (code 3): PUBLIC_ERROR_MINOR"),
+        (
+            ("PUBLIC_ERROR_SPEECH_EDIT",),
+            "Flow failed the generation (code 3): PUBLIC_ERROR_SPEECH_EDIT",
+        ),
+        ((), "Flow failed the generation (code 3): PUBLIC_ERROR_UNSAFE_GENERATION"),
+    ],
+)
+async def test_worker_video_content_safety_maps_to_content_policy_error(
+    temp_db: DataStore,
+    failure_reasons: tuple[str, ...],
+    error_message: str,
+) -> None:
+    """M5 regression: migrated video failures carrying CONTENT_SAFETY_REASONS must classify
+    as ContentPolicyError (exit 5), not generic FlowApiError (api-error)."""
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="task-t2v-safety",
+        profile_name="default",
+        task_type="t2v",
+        payload={"prompt": "a crane", "aspect": "16:9"},
+    )
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    fake_client.generate_video.return_value = VideoResult(
+        status=VideoStatus(
+            media_id="media-safety",
+            status="MEDIA_GENERATION_STATUS_FAILED",
+            failure_reasons=failure_reasons,
+            error_message=error_message,
+        ),
+        local_path=None,
+        project_id="project-v",
+        flow_operation_id="op-s",
+    )
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(task)
+
+    updated = repo.get_task("task-t2v-safety")
+    assert updated is not None and updated.status == "failed" and updated.error is not None
+    assert updated.error["type"] == "https://gflow-cli.dev/errors/content-policy"
+    assert updated.error["exit_code"] == 5
+    assert updated.error["retryable"] is False
+    assert updated.error["operation_id"] == "media-safety"
+    worker.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_video_code_13_internal_stays_charged_maybe_and_non_retryable(
+    temp_db: DataStore,
+) -> None:
+    """M5 regression: code 13 INTERNAL stays FlowApiError with charged='maybe' and
+    next_action='reconcile' (not auto-retried), while distinguishing itself from content policy."""
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="task-t2v-internal-13",
+        profile_name="default",
+        task_type="t2v",
+        payload={"prompt": "a crane", "aspect": "16:9"},
+    )
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    fake_client.generate_video.return_value = VideoResult(
+        status=VideoStatus(
+            media_id="media-internal",
+            status="MEDIA_GENERATION_STATUS_FAILED",
+            failure_reasons=("INTERNAL",),
+            error_message="Flow failed the generation (code 13): INTERNAL",
+        ),
+        local_path=None,
+        project_id="project-v",
+        flow_operation_id="op-int",
+    )
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(task)
+
+    updated = repo.get_task("task-t2v-internal-13")
+    assert updated is not None and updated.status == "failed" and updated.error is not None
+    err = updated.error
+    assert err["type"] == "https://gflow-cli.dev/errors/api-error"
+    assert (err["charged"], err["next_action"], err["retryable"]) == ("maybe", "reconcile", False)
+    assert err["operation_id"] == "media-internal"
+    assert "INTERNAL" in err["detail"]
+    assert "content policy" in err["remediation_hint"].lower()
+    assert "retry" not in err["remediation_hint"].lower()
+    worker.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_literal_at_handle_without_project_id_succeeds_for_image_and_video(
+    temp_db: DataStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M9 regression: prompts carrying literal '@cloudeiy_' without an explicit project_id
+    must not fail mention parsing on either image (auto-created project) or video jobs."""
+
+    async def _fail_build(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("mention catalog must not be queried without explicit project_id")
+
+    monkeypatch.setattr("gflow_cli.services.mentions.AssetIndex.build_for_project", _fail_build)
+
+    prompt = "Remove watermark '@cloudeiy_' from bottom right"
+    repo = QueueRepository(temp_db)
+    t_img = repo.enqueue_task(
+        task_id="task-m9-img",
+        profile_name="default",
+        task_type="t2i",
+        payload={"prompt": prompt, "aspect": "1:1", "count": 1},
+    )
+    t_vid = repo.enqueue_task(
+        task_id="task-m9-vid",
+        profile_name="default",
+        task_type="t2v",
+        payload={"prompt": prompt, "aspect": "16:9"},
+    )
+    t_vid_named = repo.enqueue_task(
+        task_id="task-m9-vid-named",
+        profile_name="default",
+        task_type="t2v",
+        payload={"prompt": prompt, "aspect": "16:9", "project_name": "Fresh Reel"},
+    )
+
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    fake_client.create_project.return_value = MagicMock(project_id="project-new", title="T")
+    fake_client.generate_image.return_value = FakeGeneratedImage(media_name="media-m9-img")
+    fake_client.generate_video.return_value = _completed_video_result("media-m9-vid")
+
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(t_img)
+        await worker.process_task(t_vid)
+        await worker.process_task(t_vid_named)
+
+    assert repo.get_task("task-m9-img").status == "completed"  # type: ignore[union-attr]
+    assert repo.get_task("task-m9-vid").status == "completed"  # type: ignore[union-attr]
+    assert repo.get_task("task-m9-vid-named").status == "completed"  # type: ignore[union-attr]
+    assert fake_client.generate_image.await_args.kwargs["req"].prompt == prompt
+    assert fake_client.generate_video.await_args_list[0].kwargs["req"].prompt == prompt
+    assert fake_client.generate_video.await_args_list[1].kwargs["req"].prompt == prompt
+    worker.close()

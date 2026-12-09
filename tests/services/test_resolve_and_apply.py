@@ -14,7 +14,6 @@ import pytest
 
 from gflow_cli.api.image import GenerateImageRequest
 from gflow_cli.api.video import GenerateVideoRequest, VideoModel
-from gflow_cli.errors import ConfigurationError
 from gflow_cli.services import mentions
 from gflow_cli.services.mentions import AssetIndex, _model_str, resolve_and_apply
 
@@ -60,10 +59,63 @@ async def test_video_path_appends_entity_only(patch_index: None) -> None:
     assert out.reference_entities == ("e1-uuid-12345678901234567890123456",)
 
 
-async def test_missing_project_raises_when_mentions_present(patch_index: None) -> None:
-    req = GenerateImageRequest(prompt="A @Zoro")
-    with pytest.raises(ConfigurationError, match="explicit --project"):
-        await resolve_and_apply(None, req, path="image", project_id=None, tool_specs=())
+async def test_missing_project_treats_at_handle_as_literal_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fail_build(cls: Any, client: Any, project_id: str, **_: Any) -> AssetIndex:
+        raise AssertionError("AssetIndex.build_for_project must not run without project_id")
+
+    monkeypatch.setattr(
+        "gflow_cli.services.mentions.AssetIndex.build_for_project",
+        classmethod(_fail_build),
+    )
+    img_req = GenerateImageRequest(prompt="Remove watermark '@cloudeiy_' cleanly")
+    img_out = await resolve_and_apply(
+        None,  # type: ignore[arg-type]
+        img_req,
+        path="image",
+        project_id=None,
+        tool_specs=(),
+    )
+    assert img_out is img_req
+    assert img_out.prompt == "Remove watermark '@cloudeiy_' cleanly"
+
+    vid_req = GenerateVideoRequest(
+        prompt="Remove '@cloudeiy_' from the corner", model=VideoModel.VEO_3_1_FAST
+    )
+    vid_out = await resolve_and_apply(
+        None,  # type: ignore[arg-type]
+        vid_req,
+        path="video",
+        project_id=None,
+        tool_specs=(),
+    )
+    assert vid_out is vid_req
+    assert vid_out.prompt == "Remove '@cloudeiy_' from the corner"
+
+
+async def test_missing_project_still_applies_tool_specs_with_literal_at_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel_tool = object()
+
+    def _fake_apply(
+        text: str, specs: tuple[str, ...], *, category: str, quiet: bool
+    ) -> tuple[str, str, Any]:
+        return f"EXPANDED::{text}", text, sentinel_tool
+
+    monkeypatch.setattr("gflow_cli._cli_helpers.apply_tool_option", _fake_apply)
+    req = GenerateImageRequest(prompt="Clean '@cloudeiy_' handle")
+    out = await resolve_and_apply(
+        None,  # type: ignore[arg-type]
+        req,
+        path="image",
+        project_id=None,
+        tool_specs=("creative-director",),
+    )
+    assert out.prompt == "EXPANDED::Clean '@cloudeiy_' handle"
+    assert out.original_prompt == "Clean '@cloudeiy_' handle"
+    assert out.tool is sentinel_tool
 
 
 async def test_no_mentions_no_tools_is_passthrough(patch_index: None) -> None:

@@ -86,6 +86,13 @@ def test_400_unsafe_identity_maps_to_content_policy() -> None:
         _raise_for_non_retryable(_Resp(400), body, route="batchGenerateImages")
 
 
+@pytest.mark.parametrize("reason", ["PUBLIC_ERROR_MINOR", "PUBLIC_ERROR_SPEECH_EDIT"])
+def test_400_minor_and_speech_edit_map_to_content_policy(reason: str) -> None:
+    body = _flow_400_body(reason)
+    with pytest.raises(ContentPolicyError, match="content-safety"):
+        _raise_for_non_retryable(_Resp(400), body, route="batchGenerateImages")
+
+
 def test_400_content_policy_error_carries_reason_in_remediation() -> None:
     body = _flow_400_body("PUBLIC_ERROR_UNSAFE_GENERATION")
     with pytest.raises(ContentPolicyError) as exc_info:
