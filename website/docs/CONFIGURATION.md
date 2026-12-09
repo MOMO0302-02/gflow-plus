@@ -95,15 +95,23 @@ Set, `image t2i`/`i2i`, `video t2v`/`i2v`/`r2v`, `gflow run` and the MCP
 **CLI override:** command-specific output flags such as `--out` for image
 commands and `--out-dir` for video commands.
 
-**MCP boundary:** an MCP tool cannot direct a write outside this directory. A tool's
-`output` / `out_dir` is resolved against it and refused when it resolves outside
-([MCP.md](MCP.md), GHSA-hqfj-4jww-76f2), so set it to wherever an agent's files
-should land.
+**MCP boundary:** an MCP tool cannot direct a write outside this directory (or the extra
+roots configured in [`GFLOW_CLI_ALLOWED_OUTPUT_DIRS`](#gflow_cli_allowed_output_dirs)). A
+tool's `output` / `out_dir` is resolved against `GFLOW_CLI_OUTPUT_DIR` and refused when it
+resolves outside every allowed root ([MCP.md](MCP.md), GHSA-hqfj-4jww-76f2), so set it to
+wherever an agent's files should land.
 
 If [`GFLOW_CLI_STORAGE_URI`](#gflow_cli_storage_uri) is set, generated asset
 bytes are uploaded to the configured cloud bucket instead of this local output
 root. `GFLOW_CLI_OUTPUT_DIR` still matters for local mode and for deriving the
 default image/video key layout. See [EXTERNAL_STORAGE.md](EXTERNAL_STORAGE.md).
+
+### `GFLOW_CLI_ALLOWED_OUTPUT_DIRS`
+
+**What:** Optional allowlist of extra local root directories that MCP output paths (`out_file`, `out_dir`) may resolve into alongside `GFLOW_CLI_OUTPUT_DIR`.
+**Values:** `;`- or `,`-separated directory paths (for example `/path/to/project_a;/path/to/project_b` or `D:\outputs;D:\projects`). `GFLOW_CLI_OUTPUT_DIR` is always included first as the base for relative paths.
+**Default:** unset (only `GFLOW_CLI_OUTPUT_DIR` is allowed).
+**Security:** Keeps GHSA-hqfj-4jww-76f2 path confinement active while allowing an agent to save assets directly into multiple approved workspaces.
 
 ### `GFLOW_CLI_STORAGE_URI`
 
