@@ -157,6 +157,8 @@ class CharacterGenerationMixin(BatchCaptureMixin):
     #: not localized, which is why matching entries by display text is permitted
     #: here where the locale-invariance rule otherwise forbids it.
     _CHARACTER_MODEL_MATCHERS: ClassVar[dict[str, ModelMenuMatcher]] = {
+        "nano3": ModelMenuMatcher("Nano Banana 3"),
+        "nb3": ModelMenuMatcher("Nano Banana 3"),
         "nano2": ModelMenuMatcher("Nano Banana 2", excludes="Lite"),
         "nanopro": ModelMenuMatcher("Nano Banana Pro", excludes=None),
     }

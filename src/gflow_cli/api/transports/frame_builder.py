@@ -18,7 +18,7 @@ import base64
 import json
 from urllib.parse import urlencode
 
-from gflow_cli.api.image import Aspect
+from gflow_cli.api.image import Aspect, ImageResolution, ThinkingLevel
 
 # entry[4], as Flow's own submit sends it (route-aborted captures, 2026-11-22). 9:16 and
 # 16:9 are also proven by direct POSTs (768x1376, 1376x768); the other three by capture.
@@ -54,6 +54,9 @@ def build_ogiz0b_body(
     aspect: Aspect = Aspect.PORTRAIT,
     references: tuple[tuple[str, str], ...] = (),
     characters: tuple[tuple[str, str], ...] = (),
+    thinking_level: ThinkingLevel | None = None,
+    resolution: ImageResolution | None = None,
+    entry_request_ids: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Return the form-encoded ``f.req`` + ``at`` body for one ``ogiZ0b`` POST.
 
@@ -64,9 +67,18 @@ def build_ogiz0b_body(
     2026-11-22 with one reference). ``characters`` are ``(entity_id, name)``: each at
     ``entry[10]`` and as a character chip, the text then starting with one space (captured
     2026-11-23 with one character). The two are never combined: that shape is unmeasured.
+
+    When ``thinking_level``, ``resolution``, or ``entry_request_ids`` is supplied (e.g.
+    Nano Banana 3 ``BELUGA_THINKING_MED``), each entry extends beyond the legacy 12-slot
+    shape with ``[req_uuid_1, req_uuid_2, thinking_int]`` (15 slots) or
+    ``[req_uuid_1, req_uuid_2, thinking_int, null, null, res_int]`` (18 slots, measured
+    2026-12-09). When all three are omitted, the 12-slot entry is preserved verbatim.
     """
     if not entry_seeds:
         msg = "entry_seeds must name at least one image"
+        raise ValueError(msg)
+    if entry_request_ids and len(entry_request_ids) != len(entry_seeds):
+        msg = "entry_request_ids must match entry_seeds length"
         raise ValueError(msg)
     ctx: list[object] = [None, 22, None, None, None, project_id, None, None, None, None]
     ctx.append([recaptcha_token, 1])
@@ -76,14 +88,74 @@ def build_ogiz0b_body(
     media = [[media_id, None, None, None, 1] for media_id, _ in references] or None
     entities = [[entity_id] for entity_id, _ in characters] or None
     document = _prompt_document(prompt, references, characters)
+    extended = thinking_level is not None or resolution is not None or bool(entry_request_ids)
     entries = [
-        [None, None, media, seed, _ASPECT_WIRE[aspect], model, None, ctx.copy(), document]
-        + [None, entities, None]
-        for seed in entry_seeds
+        _build_ogiz0b_entry(
+            media=media,
+            seed=seed,
+            aspect_wire=_ASPECT_WIRE[aspect],
+            model=model,
+            ctx=ctx,
+            document=document,
+            entities=entities,
+            extended=extended,
+            req_ids=entry_request_ids[idx] if entry_request_ids else (None, None),
+            thinking_level=thinking_level,
+            resolution=resolution,
+        )
+        for idx, seed in enumerate(entry_seeds)
     ]
     inner = [None, entries, 1, ctx, [batch_id]]
     f_req = json.dumps([[["ogiZ0b", json.dumps(inner, separators=(",", ":")), None, "generic"]]])
     return urlencode({"f.req": f_req, "at": at_token})
+
+
+def _build_ogiz0b_entry(
+    *,
+    media: list[list[str | int | None]] | None,
+    seed: int,
+    aspect_wire: int,
+    model: str,
+    ctx: list[object],
+    document: list[object],
+    entities: list[list[str]] | None,
+    extended: bool,
+    req_ids: tuple[str | None, str | None],
+    thinking_level: ThinkingLevel | None,
+    resolution: ImageResolution | None,
+) -> list[object]:
+    """Assemble one ``ogiZ0b`` entry (12-slot legacy or 15/18-slot extended)."""
+    entry: list[object] = [
+        None,
+        None,
+        media,
+        seed,
+        aspect_wire,
+        model,
+        None,
+        ctx.copy(),
+        document,
+        None,
+        entities,
+        None,
+    ]
+    if not extended:
+        return entry
+    is_nb3 = model == "BELUGA_THINKING_MED"
+    thinking_wire: int | None = (
+        thinking_level.wire_value()
+        if thinking_level is not None
+        else (ThinkingLevel.MEDIUM.wire_value() if is_nb3 else None)
+    )
+    res_wire: int | None = (
+        resolution.wire_value()
+        if resolution is not None
+        else (ImageResolution.RES_1K.wire_value() if is_nb3 else None)
+    )
+    entry.extend([req_ids[0], req_ids[1], thinking_wire])
+    if res_wire is not None:
+        entry.extend([None, None, res_wire])
+    return entry
 
 
 def build_maseq_body(

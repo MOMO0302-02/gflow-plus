@@ -733,7 +733,7 @@ class AgenticFlowUiDriver:
         expected_count: int,
         *,
         out_dir: Path | None = None,  # NOSONAR
-        model: str = "NARWHAL",
+        model: str = "BELUGA_THINKING_MED",
         aspect: str | None = None,
     ) -> list[GeneratedImage]:
         """Poll the DOM until ``expected_count`` distinct new media UUIDs appear.

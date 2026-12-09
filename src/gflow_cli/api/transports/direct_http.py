@@ -39,10 +39,13 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-# The model name an ogiZ0b body carries on flow.google.com. Only BELUGA is measured (the
-# page sends it for "Nano Banana 2.1", which replaced NARWHAL in Flow's catalogue, #958);
+# The model name an ogiZ0b body carries on flow.google.com. BELUGA_THINKING_MED (Nano
+# Banana 3, measured 2026-12-09) and BELUGA (Nano Banana 2.1, #958) are measured;
 # every other model routes to the UI transport until its wire name is captured.
-_WIRE_MODEL: dict[Model, str] = {Model.NARWHAL: "BELUGA"}
+_WIRE_MODEL: dict[Model, str] = {
+    Model.BELUGA_THINKING_MED: "BELUGA_THINKING_MED",
+    Model.NARWHAL: "BELUGA",
+}
 
 _ORIGIN = "https://flow.google.com"
 _MINT_BUDGET_S = 10.0  # how long a freshly navigated page gets to load reCAPTCHA
@@ -85,7 +88,7 @@ def direct_can_serve(request: GenerateImageRequest) -> bool:
         and _characters_measured(request)
         and not request.ref_paths
         and not request.instructions
-        and request.thinking_level is None
+        and (request.resolution is None or request.model is Model.BELUGA_THINKING_MED)
         and "@" not in request.prompt
         and resolve_ui_mode(request.ui_mode) is not UiMode.AGENTIC
     )
@@ -342,6 +345,18 @@ async def run_direct_images(
         mint_started = time.perf_counter()
         token = await _mint(page, project_id, _SUBMIT[1])
         mint_ms = int((time.perf_counter() - mint_started) * 1000)
+        needs_extended = (
+            request.model is Model.BELUGA_THINKING_MED
+            or request.thinking_level is not None
+            or request.resolution is not None
+        )
+        entry_request_ids = (
+            tuple(
+                (str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()) for _ in range(request.count)
+            )
+            if needs_extended
+            else ()
+        )
         body = build_ogiz0b_body(
             prompt=request.prompt,
             model=_WIRE_MODEL[request.model],
@@ -353,6 +368,9 @@ async def run_direct_images(
             aspect=request.aspect,
             references=tuple((ref.name, ref.display_name) for ref in request.refs),
             characters=characters,
+            thinking_level=request.thinking_level,
+            resolution=request.resolution,
+            entry_request_ids=entry_request_ids,
         )
         log.info(
             "direct.frame_built",

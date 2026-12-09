@@ -561,6 +561,7 @@ IMAGE_ASPECT_MENU_RATIO: dict[ImageAspect, str] = {
     ImageAspect.LANDSCAPE_EIGHT_ONE: "8:1",
 }
 IMAGE_MODEL_MENU_MATCHERS: dict[ImageModel, ModelMenuMatcher] = {
+    ImageModel.BELUGA_THINKING_MED: ModelMenuMatcher("Nano Banana 3"),
     # Exact enough to exclude the separate "Nano Banana 2 Lite" entry without
     # depending on the decorative banana glyph that precedes both live labels.
     ImageModel.NARWHAL: ModelMenuMatcher("Nano Banana 2", excludes=("Lite",)),
@@ -569,12 +570,14 @@ IMAGE_MODEL_MENU_MATCHERS: dict[ImageModel, ModelMenuMatcher] = {
 }
 
 #: Wire tokens an ``ogiZ0b`` body may carry for a model, where not just its own name.
+#: "Nano Banana 3" sends ``BELUGA_THINKING_MED`` (measured 2026-12-09).
 #: "Nano Banana 2.1" REPLACED "Nano Banana 2" in the menu and sends ``BELUGA``; Flow's
 #: catalogue no longer lists ``NARWHAL`` at all (#958, measured on two accounts 2026-10-08,
 #: ``scripts/dev/spike_nano_banana_21_wire.py``). Accepting BELUGA is only safe while the
 #: two are never offered side by side: the "already selected" shortcut in
 #: ``_select_image_model`` would then let a ``nano2`` request run 2.1 unnoticed.
 IMAGE_MODEL_WIRE_TOKENS: dict[ImageModel, tuple[str, ...]] = {
+    ImageModel.BELUGA_THINKING_MED: ("BELUGA_THINKING_MED",),
     ImageModel.NARWHAL: ("NARWHAL", "BELUGA"),
 }
 

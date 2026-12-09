@@ -37,6 +37,7 @@ __all__ = [
     "Aspect",
     "GenerateImageRequest",
     "ImageRef",
+    "ImageResolution",
     "AgentInstruction",
     "Model",
     "ProjectBrief",
@@ -101,13 +102,15 @@ class Aspect(StrEnum):
 
 
 class Model(StrEnum):
-    """Image model — wire string sent as `imageModelName`.
+    """Image model — wire string sent as `imageModelName` or `ogiZ0b` `entry[5]`.
 
-    Confirmed values from sample 06/07: ``NARWHAL`` (a.k.a. Nano Banana 2).
-    Other values are inferred from Flow's UI labels and will be verified on
-    first capture.
+    Confirmed values: ``BELUGA_THINKING_MED`` (Nano Banana 3, default since
+    2026-12-09), ``NARWHAL`` (labs) / ``BELUGA`` (flow.google.com, Nano Banana 2.1),
+    ``GEM_PIX_2`` (Nano Banana Pro), ``HARBOR_SEAL`` (Nano Banana 2 Lite),
+    ``IMAGEN_3_5`` (Imagen 4).
     """
 
+    BELUGA_THINKING_MED = "BELUGA_THINKING_MED"
     NARWHAL = "NARWHAL"
     GEM_PIX_2 = "GEM_PIX_2"
     IMAGEN_3_5 = "IMAGEN_3_5"
@@ -117,11 +120,11 @@ class Model(StrEnum):
     def from_cli(cls, cli: str | None) -> Model:
         """Map a friendly CLI alias to the wire enum.
 
-        Defaults to NARWHAL when ``cli`` is ``None``. Aliases are matched
-        case-insensitively after stripping whitespace.
+        Defaults to BELUGA_THINKING_MED (Nano Banana 3) when ``cli`` is ``None``.
+        Aliases are matched case-insensitively after stripping whitespace.
         """
         if cli is None:
-            return cls.NARWHAL
+            return cls.BELUGA_THINKING_MED
         key = cli.strip().lower()
         if key not in _MODEL_FROM_CLI:
             msg = (
@@ -133,6 +136,35 @@ class Model(StrEnum):
                 msg,
             )
         return _MODEL_FROM_CLI[key]
+
+
+class ImageResolution(StrEnum):
+    """Native image output resolution for Nano Banana 3 (1K / 2K)."""
+
+    RES_1K = "1k"
+    RES_2K = "2k"
+
+    @classmethod
+    def from_cli(cls, cli: str | None) -> ImageResolution | None:
+        if cli is None:
+            return None
+        key = cli.strip().lower()
+        if key not in _IMAGE_RESOLUTION_FROM_CLI:
+            msg = f"Unknown image resolution {cli!r}; choose from {sorted({r.value for r in cls})}"
+            raise ValueError(msg)
+        return _IMAGE_RESOLUTION_FROM_CLI[key]
+
+    def wire_value(self) -> int:
+        """Map this resolution to Flow's ``ogiZ0b`` ``entry[17]`` wire integer."""
+        return 1 if self is ImageResolution.RES_1K else 2
+
+
+_IMAGE_RESOLUTION_FROM_CLI: Mapping[str, ImageResolution] = MappingProxyType(
+    {
+        "1k": ImageResolution.RES_1K,
+        "2k": ImageResolution.RES_2K,
+    },
+)
 
 
 class ThinkingLevel(StrEnum):
@@ -168,6 +200,14 @@ class ThinkingLevel(StrEnum):
         msg = f"Unexpected thinking-level toggle option count: {option_count}"
         raise ValueError(msg)
 
+    def wire_value(self) -> int:
+        """Map this level to Flow's ``ogiZ0b`` ``entry[14]`` wire integer."""
+        return {
+            ThinkingLevel.LOW: 2,
+            ThinkingLevel.MEDIUM: 3,
+            ThinkingLevel.HIGH: 4,
+        }[self]
+
 
 _THINKING_LEVEL_FROM_CLI: Mapping[str, ThinkingLevel] = MappingProxyType(
     {
@@ -199,11 +239,9 @@ _ASPECT_FROM_CLI: Mapping[str, Aspect] = MappingProxyType(
     },
 )
 
-#: Ratios only flow.google.com's 2026-12 image aspect MENU offers. Selecting one hides the
-#: model picker and binds Nano Banana 2.1 (every route-aborted ogiZ0b capture carried
-#: BELUGA, scripts/dev/spike_image_aspect_wire.py, 2026-12-05), so they run with ``nano2``
-#: only, and nowhere but that composer: the legacy radios, labs, the agent-only composer
-#: and the agentic driver never offered them.
+#: Ratios only flow.google.com's 2026-12 image aspect MENU offers. Both Nano Banana 3
+#: (``BELUGA_THINKING_MED``) and Nano Banana 2.1 (``BELUGA``) support all 14 ratios;
+#: the legacy radios, labs, the agent-only composer and the agentic driver never offered them.
 MENU_ONLY_ASPECTS: frozenset[Aspect] = frozenset(
     {
         Aspect.PORTRAIT_TWO_THREE,
@@ -241,10 +279,24 @@ def refuse_menu_only_aspect(aspect: Aspect, *, route: str) -> None:
 
 _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
     {
+        # BELUGA_THINKING_MED — Nano Banana 3 (HTrJv family key: paper_volcano)
+        "beluga_thinking_med": Model.BELUGA_THINKING_MED,
+        "beluga-thinking-med": Model.BELUGA_THINKING_MED,
+        "nano3": Model.BELUGA_THINKING_MED,
+        "nb3": Model.BELUGA_THINKING_MED,
+        "nano-3": Model.BELUGA_THINKING_MED,
+        "nano_3": Model.BELUGA_THINKING_MED,
+        "nano-banana-3": Model.BELUGA_THINKING_MED,
+        "nano_banana_3": Model.BELUGA_THINKING_MED,
+        "nanobanana3": Model.BELUGA_THINKING_MED,
+        "paper_volcano": Model.BELUGA_THINKING_MED,
+        "paper-volcano": Model.BELUGA_THINKING_MED,
         # NARWHAL — Nano Banana 2.1 on flow.google.com (wire BELUGA); a labs request
         # carries NARWHAL (last seen there as Nano Banana 2)
         "narwhal": Model.NARWHAL,
         "nano2": Model.NARWHAL,
+        "nb2": Model.NARWHAL,
+        "nb2.1": Model.NARWHAL,
         "nano21": Model.NARWHAL,
         "nano2.1": Model.NARWHAL,
         "nano-2.1": Model.NARWHAL,
@@ -275,12 +327,13 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
     },
 )
 
-# The name Flow's model menu shows for each tier (en, read 2026-10-08), for
-# display only: never match the menu with it (locale-invariance rule).
+# The name Flow's model menu shows for each tier, for display only:
+# never match the menu with it (locale-invariance rule).
 MODEL_LABELS: Mapping[Model, str] = MappingProxyType(
     {
+        Model.BELUGA_THINKING_MED: "Nano Banana 3",
         Model.NARWHAL: "Nano Banana 2.1 (labs last showed Nano Banana 2)",
-        Model.GEM_PIX_2: "Nano Banana Pro",
+        Model.GEM_PIX_2: "Nano Banana Pro (retiring 2026-12-22)",
         Model.HARBOR_SEAL: "Nano Banana 2 Lite",
         Model.IMAGEN_3_5: "Imagen 4 (not in Flow's menu)",
     },
@@ -288,12 +341,14 @@ MODEL_LABELS: Mapping[Model, str] = MappingProxyType(
 
 # Per-model I2I reference-image cap (live-observed). Flow silently keeps only
 # the first N references when more are attached, so the request is rejected up
-# front rather than letting the caller believe every ref was used. NARWHAL
-# (Nano Banana 2) and GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 (Imagen 4)
-# accepts 3. MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
-MAX_IMAGE_REFERENCES = 10
+# front rather than letting the caller believe every ref was used.
+# BELUGA_THINKING_MED (Nano Banana 3) accepts 14 (HTrJv `[null, 10, 14]`, 2026-12-09);
+# NARWHAL (Nano Banana 2.1) and GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 accepts 3.
+# MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
+MAX_IMAGE_REFERENCES = 14
 _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
     {
+        Model.BELUGA_THINKING_MED: 14,
         Model.NARWHAL: 10,
         Model.GEM_PIX_2: 10,
         # ponytail: NOT observed. Lite's cap has never been measured (#787 checked t2i
@@ -569,7 +624,7 @@ class GenerateImageRequest:
 
     prompt: str
     aspect: Aspect = Aspect.PORTRAIT
-    model: Model = Model.NARWHAL
+    model: Model = Model.BELUGA_THINKING_MED
     refs: tuple[ImageRef, ...] = ()
     # Local reference-image files for I2I — attached through the editor's media
     # dialog by the ui_automation transport (the REST uploadImage path 401s).
@@ -599,6 +654,8 @@ class GenerateImageRequest:
     ui_mode: UiMode | None = None
     # Requested Flow image thinking level (None → leave Flow's toggle untouched).
     thinking_level: ThinkingLevel | None = None
+    # Requested native output resolution for Nano Banana 3 (1k / 2k; None → Flow default 1k).
+    resolution: ImageResolution | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt or not self.prompt.strip():
@@ -614,11 +671,20 @@ class GenerateImageRequest:
             raise ValueError(
                 msg,
             )
-        if self.aspect in MENU_ONLY_ASPECTS and self.model is not Model.NARWHAL:
+        if self.aspect in MENU_ONLY_ASPECTS and self.model not in (
+            Model.BELUGA_THINKING_MED,
+            Model.NARWHAL,
+        ):
             msg = (
-                f"the {aspect_ratio_label(self.aspect)} aspect ratio runs on Nano Banana 2.1 "
-                f"only (Flow hides the model picker for it); use --model nano2, not "
+                f"the {aspect_ratio_label(self.aspect)} aspect ratio runs on Nano Banana 3 or "
+                f"Nano Banana 2.1 only; use --model nano3 or --model nano2, not "
                 f"{self.model.value}"
+            )
+            raise ValueError(msg)
+        if self.resolution is not None and self.model is not Model.BELUGA_THINKING_MED:
+            msg = (
+                f"native {self.resolution.value} image resolution is only supported by "
+                f"Nano Banana 3 (--model nano3), not {self.model.value}"
             )
             raise ValueError(msg)
 
@@ -655,6 +721,17 @@ def _build_batch_generate_images_body(
     recaptcha_token=token)`` before calling this function.
     """
     refuse_menu_only_aspect(req.aspect, route="the labs batchGenerateImages REST path")
+    if req.resolution is not None:
+        from gflow_cli.errors import ConfigurationError  # noqa: PLC0415 - import-light module
+
+        raise ConfigurationError(
+            detail=(
+                f"native {req.resolution.value} image resolution is only supported on "
+                "flow.google.com, not the labs batchGenerateImages REST path"
+            ),
+            remediation_hint="Drop --resolution or generate on flow.google.com.",
+            charged="no",
+        )
     cc = _client_context(
         project_id=project_id,
         recaptcha_token=req.recaptcha_token,

@@ -1033,6 +1033,36 @@ def thinking_level_option(func: Callable[..., Any]) -> Callable[..., Any]:
     )(func)
 
 
+def image_resolution_option(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Shared ``--resolution`` Click option for Nano Banana 3 image generation (1k / 2k)."""
+    from gflow_cli.api.image import ImageResolution
+
+    return click.option(
+        "--resolution",
+        "resolution",
+        type=click.Choice([r.value for r in ImageResolution], case_sensitive=False),
+        default=None,
+        help=(
+            "Native image output resolution for Nano Banana 3: '1k' or '2k' "
+            "(when omitted, Flow's default 1k is used)."
+        ),
+    )(func)
+
+
+def validate_image_resolution_for_model(model: str, resolution: str | None) -> None:
+    """Raise ``click.UsageError`` when ``--resolution`` is paired with a non-NB3 model."""
+    if resolution is None:
+        return
+    from gflow_cli.api.image import Model
+
+    model_enum = Model.from_cli(model)
+    if model_enum is not Model.BELUGA_THINKING_MED:
+        raise click.UsageError(
+            f"--resolution {resolution!r} is only supported by Nano Banana 3 "
+            f"(--model nano3), not {model_enum.value}."
+        )
+
+
 def validate_t2i_flags(
     *,
     is_multi_prompt: bool,
@@ -1043,10 +1073,14 @@ def validate_t2i_flags(
     output_format: str,
     ui_mode: str | None,
     thinking_level: str | None,
+    model: str | None = None,
+    resolution: str | None = None,
 ) -> None:
     """Validate single-prompt-only and arm-conflict flags on ``gflow image t2i``."""
     from gflow_cli.config import UiMode
 
+    if model is not None:
+        validate_image_resolution_for_model(model, resolution)
     if ui_mode == UiMode.CLASSIC.value and instructions:
         raise click.UsageError(
             "--ui-mode classic is incompatible with -i (instructions need the agentic UI)."

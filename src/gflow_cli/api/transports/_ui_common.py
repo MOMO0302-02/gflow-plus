@@ -84,6 +84,7 @@ IMAGE_MODEL_OPTION_SELECTORS: dict[Model, tuple[str, ...]] = {
     # matches raw innerText, which carries a newline between the emoji and the
     # label. Keeping a selector that only matches in the fixture would make the
     # governance test bless something that cannot work against Flow.
+    Model.BELUGA_THINKING_MED: ("[role='menuitem']:has-text('Nano Banana 3')",),
     Model.NARWHAL: ("[role='menuitem']:has-text('Nano Banana 2'):not(:has-text('Lite'))",),
     Model.GEM_PIX_2: ("[role='menuitem']:has-text('Nano Banana Pro')",),
     Model.HARBOR_SEAL: ("[role='menuitem']:has-text('Nano Banana 2 Lite')",),

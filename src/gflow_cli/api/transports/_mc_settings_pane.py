@@ -16,7 +16,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.credit_cap import enforce_credit_cap, parse_credit_quote
-from gflow_cli.api.image import MENU_ONLY_ASPECTS, ThinkingLevel
+from gflow_cli.api.image import MENU_ONLY_ASPECTS, ImageResolution, ThinkingLevel
 from gflow_cli.api.image import Aspect as ImageAspect
 from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.model_catalog import retires_on
@@ -188,20 +188,32 @@ class SettingsPaneMixin(EditorGateMixin):
         await self._close_pane(page, strict=True)
         return quoted
 
+    async def _model_picker_visible(self, page: Page, pane: Any) -> bool:
+        """Whether the settings pane currently renders a visible model picker button."""
+        button = (
+            pane.locator(f"button:not({ASPECT_MENU_TRIGGER_CLASS})")
+            .filter(has=_ligature(page, "arrow_drop_down"))
+            .first
+        )
+        return bool(await button.count()) and bool(await button.is_visible())
+
     async def apply_image_settings(self, page: Page, request: GenerateImageRequest) -> None:
-        """Bind Image mode, model, thinking level, aspect, and count with read-back."""
+        """Bind Image mode, model, resolution, thinking level, aspect, and count with read-back."""
         pane = await self._open_pane(page)
         try:
             await self._select(page, pane, axis="mode", lig="image")
-            # Aspect FIRST: a menu-only ratio still bound from an earlier run hides the
-            # model picker, which only reappears once a classic ratio is picked.
+            # Aspect FIRST: a menu-only ratio still bound from an earlier run may hide the
+            # model picker on legacy builds; on 2026-12-09 builds both Nano Banana 3 and
+            # Nano Banana 2.1 remain selectable on 21:9, so always select when visible.
             await self._select_image_aspect(page, pane, request.aspect)
-            if request.aspect in MENU_ONLY_ASPECTS:
-                # Flow hides the picker and binds Nano Banana 2.1; the request already
-                # refused any other model, and the ogiZ0b guard checks the wire token.
+            if request.aspect in MENU_ONLY_ASPECTS and not await self._model_picker_visible(
+                page, pane
+            ):
                 log.info("migrated.image_model_locked_by_aspect", aspect=request.aspect.value)
             else:
                 await self._select_image_model(page, pane, request.model)
+            if request.resolution is not None:
+                await self._select_image_resolution(page, pane, request.resolution)
             if request.thinking_level is not None:
                 await self._select_image_thinking_level(page, pane, request.thinking_level)
             await self._select(page, pane, axis="count", text=f"x{request.count}")
@@ -210,12 +222,80 @@ class SettingsPaneMixin(EditorGateMixin):
                 model=request.model.value,
                 aspect=request.aspect.value,
                 count=request.count,
+                resolution=request.resolution.value if request.resolution else None,
                 thinking_level=request.thinking_level.value if request.thinking_level else None,
             )
         except BaseException:
             await self._close_pane(page, strict=False)
             raise
         await self._close_pane(page, strict=True)
+
+    async def _find_image_resolution_group(self, pane: Any) -> Any:
+        """Locate the unique 1K/2K image resolution radiogroup in the image pane."""
+        groups = pane.locator(RADIOGROUP)
+        group_count = await groups.count()
+        candidates: list[Any] = []
+        for idx in range(group_count):
+            group = groups.nth(idx)
+            if await group.locator("mat-icon, .google-symbols").count():
+                continue
+            radios = group.locator(RADIO)
+            labels = [" ".join(t.split()).upper() for t in await radios.all_text_contents()]
+            if {"1K", "2K"}.issubset(labels):
+                candidates.append(group)
+        if not candidates:
+            raise ConfigurationError(
+                detail=(
+                    "the migrated Flow host renders no 1K/2K image resolution control for this "
+                    f"model ({group_count} option groups shown)"
+                ),
+                remediation_hint="Omit --resolution or select Nano Banana 3 (--model nano3).",
+                charged="no",
+            )
+        if len(candidates) > 1:
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: {len(candidates)} ambiguous 1K/2K radiogroups matched "
+                    "while locating image resolution toggle (host=migrated)"
+                ),
+                charged="no",
+            )
+        return candidates[0]
+
+    async def _select_image_resolution(
+        self, page: Page, pane: Any, resolution: ImageResolution
+    ) -> None:
+        """Select native 1K or 2K image resolution on Nano Banana 3 with read-back."""
+        radios = (await self._find_image_resolution_group(pane)).locator(RADIO)
+        labels = [" ".join(t.split()).upper() for t in await radios.all_text_contents()]
+        wanted = resolution.value.upper()
+        hits = [i for i, lbl in enumerate(labels) if lbl == wanted]
+        if len(hits) != 1:
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: image resolution {wanted!r} matched {len(hits)} radios "
+                    f"({', '.join(labels)}) (host=migrated)"
+                ),
+                charged="no",
+            )
+        target_idx = hits[0]
+        target = radios.nth(target_idx)
+        if await target.get_attribute("aria-checked") == "true":
+            log.info("migrated.image_resolution_already_selected", resolution=resolution.value)
+            return
+        await target.click(timeout=4000)
+        deadline = time.monotonic() + 3.0
+        while await radios.nth(target_idx).get_attribute("aria-checked") != "true":
+            if time.monotonic() >= deadline:
+                raise UiSelectorDriftError(
+                    detail=(
+                        f"migrated host: image resolution radio {wanted!r} did not become "
+                        "aria-checked (host=migrated)"
+                    ),
+                    charged="no",
+                )
+            await asyncio.sleep(0.1)
+        log.info("migrated.image_resolution_selected", resolution=resolution.value)
 
     async def _find_thinking_level_group(self, pane: Any) -> Any:
         """Locate the unique locale-invariant thinking-level radiogroup in the image pane."""
@@ -670,7 +750,7 @@ class SettingsPaneMixin(EditorGateMixin):
                     f"'{model.value}' — a gap in gflow's table, not a reading of Flow's menu"
                 ),
                 remediation_hint=(
-                    "Use nano2 or nano-pro. GFLOW_CLI_FLOW_HOST=labs.google only "
+                    "Use nano3, nano2 or nano-pro. GFLOW_CLI_FLOW_HOST=labs.google only "
                     "helps if Flow still serves you labs."
                 ),
             )

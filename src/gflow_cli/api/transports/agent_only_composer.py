@@ -1745,6 +1745,8 @@ def unported_image(request: GenerateImageRequest) -> str | None:
         return f"the {request.aspect.value} aspect ratio"
     if not 1 <= request.count <= 4:
         return f"a count of {request.count}"
+    if request.resolution is not None:
+        return "an explicit resolution"
     return None
 
 
