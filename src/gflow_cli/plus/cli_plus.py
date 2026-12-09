@@ -115,10 +115,9 @@ def pool_status(as_json: bool) -> None:
     """Show cached lane health and recent job summary (no browser/network call)."""
     manager = get_pool_manager()
     report = manager.scheduler.health_report()
-    recent = manager.list_jobs(limit=20)
     payload: dict[str, Any] = {
         **report,
-        "recent_jobs_count": len(recent),
+        "recent_jobs_count": manager.store.count_recent_jobs(limit=20),
         "active_jobs": manager.active_job_count(),
     }
     if as_json:
@@ -197,8 +196,19 @@ def _render_progress_tables(report: dict[str, Any]) -> None:
     default=None,
     help="Filter by SQL LIKE pattern on job label (e.g. 'scene_%').",
 )
+@click.option(
+    "--since-hours",
+    default=None,
+    type=float,
+    help="Filter to jobs created within the last N hours.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def pool_progress(batch_id: str | None, label: str | None, as_json: bool) -> None:
+def pool_progress(
+    batch_id: str | None,
+    label: str | None,
+    since_hours: float | None,
+    as_json: bool,
+) -> None:
     """Show SQL status counts, throughput, top failures, ETA, and running jobs (read-only)."""
     settings = get_settings()
     worker_db = settings.db_path or (settings.home / "gflow.db")
@@ -207,6 +217,7 @@ def pool_progress(batch_id: str | None, label: str | None, as_json: bool) -> Non
             get_plus_settings().resolved_state_db_path(),
             batch_id=batch_id,
             label=label,
+            since_hours=since_hours,
             worker_db_path=worker_db,
         )
     except ValueError as exc:
@@ -215,6 +226,45 @@ def pool_progress(batch_id: str | None, label: str | None, as_json: bool) -> Non
         click.echo(json_output.dumps(report))
         return
     _render_progress_tables(report)
+
+
+@spends_credits(False)
+@pool_group.command("batches")
+@click.option("--limit", default=20, show_default=True, type=int, help="Max batches to return.")
+@click.option(
+    "--status",
+    default=None,
+    help="Optional filter: active, done, or a job status (failed, running, ...).",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def pool_batches(limit: int, status: str | None, as_json: bool) -> None:
+    """List recent batch_id values and per-status counts from plus_state.db."""
+    manager = get_pool_manager()
+    try:
+        batches = manager.store.list_batches(limit=limit, status=status)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--status'") from exc
+    if as_json:
+        click.echo(json_output.dumps({"status": "ok", "count": len(batches), "batches": batches}))
+        return
+    table = Table(title="gflow plus — Pool Batches")
+    table.add_column("Batch ID", style="cyan")
+    table.add_column("Total", justify="right")
+    table.add_column("OK", justify="right")
+    table.add_column("Fail", justify="right")
+    table.add_column("Active", justify="right")
+    table.add_column("Updated")
+    for b in batches:
+        c = cast("dict[str, int]", b["counts"])
+        table.add_row(
+            str(b["batch_id"]),
+            str(b["total"]),
+            str(c["succeeded"]),
+            str(c["failed"] + c["indeterminate"]),
+            str(c["queued"] + c["running"]),
+            str(b["updated_at"]),
+        )
+    console.print(table)
 
 
 @spends_credits(False)
@@ -394,6 +444,7 @@ def plus_run_batch(
 @pool_group.command("retry")
 @click.option("--job-id", default=None, help="Retry one failed/cancelled job_id.")
 @click.option("--batch-id", default=None, help="Retry all failed/cancelled jobs in a batch_id.")
+@click.option("--label", default=None, help="Retry failed/cancelled jobs matching SQL LIKE label.")
 @click.option(
     "--force-spent",
     is_flag=True,
@@ -401,12 +452,20 @@ def plus_run_batch(
     help="Allow retrying indeterminate/may_have_spent jobs after manual Flow verification.",
 )
 @click.option("--profile", default=None, help="Override target profile for retried jobs.")
+@click.option(
+    "--skip-if-exists/--no-skip-if-exists",
+    default=True,
+    show_default=True,
+    help="Skip jobs whose output_file already exists and is non-empty.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def pool_retry(
     job_id: str | None,
     batch_id: str | None,
+    label: str | None,
     force_spent: bool,
     profile: str | None,
+    skip_if_exists: bool,
     as_json: bool,
 ) -> None:
     """Re-submit failed or cancelled pool jobs safely and wait for them to finish."""
@@ -416,8 +475,10 @@ def pool_retry(
         result = await manager.retry_jobs(
             job_id=job_id,
             batch_id=batch_id,
+            label=label,
             force_spent=force_spent,
             preferred_profile=profile,
+            skip_if_exists=skip_if_exists,
         )
         retried = cast("list[dict[str, Any]]", result.get("retried", []))
         new_ids = [str(entry["new_job"]["job_id"]) for entry in retried]
@@ -433,7 +494,9 @@ def pool_retry(
         click.echo(json_output.dumps(result))
         return
     if result.get("status") != "ok":
-        console.print(f"[red]{result.get('error')}[/red]")
+        err = result.get("error")
+        msg = cast("dict[str, Any]", err).get("detail") if isinstance(err, dict) else err
+        console.print(f"[red]{msg}[/red]")
         return
     console.print(f"Retried: {result['retried_count']} | Skipped: {result['skipped_count']}")
     for entry in cast("list[dict[str, Any]]", result["retried"]):
@@ -458,6 +521,7 @@ async def _dispatch_profile_control(
     profile: str | None,
     proxy: str | None,
     profiles: str | None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     if action in ("set-active", "set_active"):
         try:
@@ -465,19 +529,53 @@ async def _dispatch_profile_control(
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="'--profiles'") from exc
         return {"status": "ok", "action": action, **res}
-    bulk = await _dispatch_bulk_profile_control(scheduler, action, profile)
-    if bulk is not None:
-        return bulk
-    if not profile or profile == "*":
-        raise click.BadParameter(f"action={action!r} requires --profile <name>")
+    if action == "prune":
+        pruned = scheduler.prune_stale_accounts()
+        return {"status": "ok", "action": action, "pruned": pruned, "pruned_count": len(pruned)}
+    try:
+        bulk = await _dispatch_bulk_profile_control(scheduler, action, profile)
+        if bulk is not None:
+            return bulk
+        if not profile or profile == "*":
+            raise click.BadParameter(f"action={action!r} requires --profile <name>")
+        return await _dispatch_single_cli_profile_control(
+            scheduler, action, profile, proxy, project_id
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--profile'") from exc
+
+
+async def _dispatch_single_cli_profile_control(
+    scheduler: AccountPoolScheduler,
+    action: str,
+    profile: str,
+    proxy: str | None,
+    project_id: str | None,
+) -> dict[str, Any]:
     if action == "set_proxy":
         return await _set_pool_profile_proxy(scheduler, profile, proxy)
+    if action == "set_sticky_project":
+        if not project_id or not project_id.strip():
+            raise click.BadParameter("action='set_sticky_project' requires --project-id <id>")
+        scheduler.set_sticky_project(profile, project_id.strip())
+        return {
+            "status": "ok",
+            "action": action,
+            "profile": profile,
+            "project_id": project_id.strip(),
+        }
     if action in ("include", "exclude"):
         disabled = action == "exclude"
         scheduler.set_disabled(profile, disabled=disabled)
         if disabled:
             await scheduler.close_warm_browsers(profile)
         return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
+    if action == "refresh":
+        return {
+            "status": "ok",
+            "action": action,
+            "account": await scheduler.refresh_profile(profile),
+        }
     return {"status": "ok", "action": action, "account": await scheduler.renew_profile(profile)}
 
 
@@ -511,6 +609,8 @@ async def _dispatch_bulk_profile_control(
         [
             "clear_cooldown",
             "renew",
+            "refresh",
+            "prune",
             "exclude",
             "include",
             "set-active",
@@ -518,6 +618,7 @@ async def _dispatch_bulk_profile_control(
             "close_browser",
             "set_proxy",
             "clear_proxy",
+            "set_sticky_project",
             "clear_sticky_project",
         ]
     ),
@@ -533,19 +634,25 @@ async def _dispatch_bulk_profile_control(
     default=None,
     help="Proxy URL for set_proxy (http://host:port, https://host:port, or socks5://host:port).",
 )
+@click.option(
+    "--project-id",
+    default=None,
+    help="Flow project_id for set_sticky_project.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def pool_profile_control(
     action: str,
     profile: str | None,
     profiles: str | None,
     proxy: str | None,
+    project_id: str | None,
     as_json: bool,
 ) -> None:
-    """Clear cooldowns, renew sessions, toggle active profiles, bind proxies, or close browsers."""
+    """Clear cooldowns, renew/refresh sessions, prune, toggle profiles, bind proxies/projects."""
 
     async def _run() -> dict[str, Any]:
         return await _dispatch_profile_control(
-            get_pool_manager().scheduler, action, profile, proxy, profiles
+            get_pool_manager().scheduler, action, profile, proxy, profiles, project_id
         )
 
     result = asyncio.run(_run())
@@ -563,6 +670,7 @@ def pool_profile_control(
     help="Filter by media type.",
 )
 @click.option("--profile", default=None, help="Filter by profile name (default: all accounts).")
+@click.option("--project-id", default=None, help="Filter by Flow project_id.")
 @click.option("--query", default=None, help="Substring search on prompt, media_id, model, or path.")
 @click.option("--limit", default=20, show_default=True, type=int, help="Max rows to return.")
 @click.option("--offset", default=0, show_default=True, type=int, help="Pagination offset.")
@@ -570,6 +678,7 @@ def pool_profile_control(
 def plus_media(
     kind: str,
     profile: str | None,
+    project_id: str | None,
     query: str | None,
     limit: int,
     offset: int,
@@ -578,7 +687,12 @@ def plus_media(
     """List or search local catalogued assets across all saved Flow accounts."""
     typed_kind = cast("Any", kind)
     result = query_cross_account_media(
-        kind=typed_kind, profile=profile, query=query, limit=limit, offset=offset
+        kind=typed_kind,
+        profile=profile,
+        project_id=project_id,
+        query=query,
+        limit=limit,
+        offset=offset,
     )
     if as_json:
         click.echo(json_output.dumps(result))

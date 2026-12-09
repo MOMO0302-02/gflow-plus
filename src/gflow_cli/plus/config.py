@@ -119,10 +119,11 @@ class PlusSettings(BaseSettings):
         ),
     )
     hide_sync_tools: bool = Field(
-        default=False,
+        default=True,
         description=(
-            "When true, hide legacy blocking single-account MCP generation/upscale tools "
-            "(gflow_generate_*, gflow_upscale_*) so agents always use gflow_plus_submit_*."
+            "When true (default), hide legacy blocking single-account MCP generation/upscale tools "
+            "(gflow_generate_*, gflow_upscale_*) so agents always use gflow_plus_submit_*. "
+            "Set GFLOW_PLUS_HIDE_SYNC_TOOLS=0 to restore them."
         ),
     )
     profile_proxies: str = Field(
