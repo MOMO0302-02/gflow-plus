@@ -23,6 +23,8 @@ from typing import Any, cast
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api.image import ImageResolution, ThinkingLevel
+from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports.migrated_video_upscale import VALID_VIDEO_SCALES
 from gflow_cli.api.video import MAX_REFERENCE_VIDEOS, is_media_uuid
@@ -279,6 +281,25 @@ def _validate_reference_videos(payload: dict[str, Any], *, allow_job_refs: bool)
         _require_local_image(Path(text), f"reference_videos[{idx}]")
 
 
+def _validate_image_pre_submit_options(payload: dict[str, Any]) -> None:
+    """Validate image model/resolution/thinking_level even when DAG job refs defer codec decode."""
+    raw_model = payload.get("model")
+    raw_res = payload.get("resolution")
+    raw_think = payload.get("thinking_level")
+    try:
+        model = ImageModel.from_cli(str(raw_model)) if raw_model else ImageModel.BELUGA_THINKING_MED
+        res = ImageResolution.from_cli(str(raw_res)) if raw_res is not None else None
+        if raw_think is not None:
+            ThinkingLevel.from_cli(str(raw_think))
+    except ValueError as exc:
+        raise QueueSchemaError(str(exc)) from exc
+    if res is not None and model is not ImageModel.BELUGA_THINKING_MED:
+        raise QueueSchemaError(
+            f"native {res.value} image resolution is only supported by Nano Banana 3 "
+            f"(model='nano3'), not {model.value}"
+        )
+
+
 def _validate_pre_submit_semantics(
     task_type: str,
     payload: dict[str, Any],
@@ -293,6 +314,8 @@ def _validate_pre_submit_semantics(
             "reference_entities and reference_entity_names must have the same length "
             f"({len(entities)} vs {len(entity_names)})"
         )
+    if task_type in ("t2i", "i2i"):
+        _validate_image_pre_submit_options(payload)
 
     if task_type in ("t2v", "i2v", "r2v"):
         has_start = bool(

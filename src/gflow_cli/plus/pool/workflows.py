@@ -516,7 +516,7 @@ def _extract_image_payload(item: dict[str, Any]) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "prompt": prompt,
         "aspect": item.get("aspect", "9:16"),
-        "model": item.get("model", "nano2"),
+        "model": item.get("model", "nano3"),
         "count": int(item.get("count", 1)),
     }
     if ref_paths:
@@ -528,6 +528,8 @@ def _extract_image_payload(item: dict[str, Any]) -> dict[str, Any]:
         "project_id",
         "project_name",
         "out_dir",
+        "resolution",
+        "thinking_level",
     ):
         if item.get(key) is not None:
             payload[key] = item[key]
