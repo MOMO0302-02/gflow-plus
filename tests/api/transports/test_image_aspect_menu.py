@@ -154,8 +154,13 @@ def test_menu_only_ratios_are_exactly_the_nine_new_ones() -> None:
 def test_a_menu_only_ratio_with_another_model_is_refused_up_front(model: ImageModel) -> None:
     from gflow_cli.api.image import GenerateImageRequest
 
-    with pytest.raises(ValueError, match=r"21:9 aspect ratio runs on Nano Banana 2\.1 only"):
+    with pytest.raises(
+        ValueError, match=r"21:9 aspect ratio runs on Nano Banana 3 or Nano Banana 2\.1 only"
+    ):
         GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("21:9"), model=model)
+    GenerateImageRequest(
+        prompt="x", aspect=ImageAspect.from_cli("21:9"), model=ImageModel.BELUGA_THINKING_MED
+    )
     GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("21:9"), model=ImageModel.NARWHAL)
 
 
@@ -188,9 +193,23 @@ async def test_a_menu_only_ratio_never_touches_the_hidden_model_picker() -> None
     from gflow_cli.api.image import GenerateImageRequest
 
     composer, calls = _settings_composer()
+    composer._model_picker_visible = AsyncMock(return_value=False)  # type: ignore[method-assign]  # noqa: SLF001
     request = GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("8:1"))
     await composer.apply_image_settings(MagicMock(), request)
     assert calls == ["select:mode", "aspect:", "select:count"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [ImageModel.BELUGA_THINKING_MED, ImageModel.NARWHAL])
+async def test_a_menu_only_ratio_selects_model_when_picker_is_visible(model: ImageModel) -> None:
+    """2026-12-09 live Flow keeps the model picker visible on 21:9 for NB3 and NB2.1."""
+    from gflow_cli.api.image import GenerateImageRequest
+
+    composer, calls = _settings_composer()
+    composer._model_picker_visible = AsyncMock(return_value=True)  # type: ignore[method-assign]  # noqa: SLF001
+    request = GenerateImageRequest(prompt="x", aspect=ImageAspect.from_cli("21:9"), model=model)
+    await composer.apply_image_settings(MagicMock(), request)
+    assert calls == ["select:mode", "aspect:", "model:", "select:count"]
 
 
 @pytest.mark.asyncio

@@ -1044,7 +1044,12 @@ async def test_count_is_matched_on_its_number_not_the_english_prefix(
 
     # In image settings:
     page2 = FakePage()
-    page2.dom.models = ["🍌 Nano Banana 2", "🍌 Nano Banana 2 Lite", "🍌 Nano Banana Pro"]
+    page2.dom.models = [
+        "🍌 Nano Banana 3",
+        "🍌 Nano Banana 2",
+        "🍌 Nano Banana 2 Lite",
+        "🍌 Nano Banana Pro",
+    ]
     page2.dom.model_label = "🍌 Nano Banana 2 Lite"
     page2.dom.groups["resolution"] = [Radio("", "4K"), Radio("", "480p", checked=True)]
     page2.dom.groups["count"] = [
@@ -3747,7 +3752,7 @@ async def test_an_image_submit_missing_its_reference_is_refused_not_reported_as_
     missing = "44444444-4444-4444-8444-444444444444"
     page = FakePage()
     page.dom.prompt = "a blue cup"
-    page.scripted_request = ("ogiZ0b", '[["ogiZ0b", "NARWHAL no-reference-here"]]')
+    page.scripted_request = ("ogiZ0b", '[["ogiZ0b", "BELUGA_THINKING_MED no-reference-here"]]')
     page.scripted_responses = [(_batch_url("ogiZ0b"), _image_frame())]
 
     with pytest.raises(WireFormatError) as info:
@@ -4009,8 +4014,13 @@ def _image_page() -> FakePage:
     """A FakePage on a migrated project, wired for the image axes."""
     page = FakePage(url="https://flow.google.com/project/p1")
     page.dom.prompt = "a blue cup"
-    page.dom.models = ["🍌 Nano Banana 2", "🍌 Nano Banana 2 Lite", "🍌 Nano Banana Pro"]
-    page.dom.model_label = "🍌 Nano Banana 2"
+    page.dom.models = [
+        "🍌 Nano Banana 3",
+        "🍌 Nano Banana 2",
+        "🍌 Nano Banana 2 Lite",
+        "🍌 Nano Banana Pro",
+    ]
+    page.dom.model_label = "🍌 Nano Banana 3"
     page.dom.groups["aspect"] = [
         Radio("crop_16_9", "16:9", checked=True),
         Radio("crop_landscape", "4:3"),

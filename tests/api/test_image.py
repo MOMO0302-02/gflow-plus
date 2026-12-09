@@ -114,9 +114,10 @@ class TestImageModel:
         assert Model.from_cli("image4") is Model.IMAGEN_3_5
 
     def test_default_when_none(self) -> None:
-        assert Model.from_cli(None) is Model.NARWHAL
+        assert Model.from_cli(None) is Model.BELUGA_THINKING_MED
 
     def test_wire_value(self) -> None:
+        assert Model.BELUGA_THINKING_MED.value == "BELUGA_THINKING_MED"
         assert Model.NARWHAL.value == "NARWHAL"
         assert Model.GEM_PIX_2.value == "GEM_PIX_2"
         assert Model.HARBOR_SEAL.value == "HARBOR_SEAL"
@@ -190,6 +191,7 @@ class TestGenerateImageRequest:
 
 class TestReferenceCap:
     def test_cap_values(self) -> None:
+        assert reference_cap_for(Model.BELUGA_THINKING_MED) == 14
         assert reference_cap_for(Model.NARWHAL) == 10
         assert reference_cap_for(Model.GEM_PIX_2) == 10
         assert reference_cap_for(Model.HARBOR_SEAL) == 3
@@ -226,9 +228,17 @@ class TestReferenceCap:
         req = GenerateImageRequest(
             prompt="ten refs",
             model=Model.NARWHAL,
+            refs=tuple(ImageRef(f"ref-{i}") for i in range(10)),
+        )
+        assert len(req.refs) == 10
+
+    def test_nano3_allows_fourteen(self) -> None:
+        req = GenerateImageRequest(
+            prompt="fourteen refs",
+            model=Model.BELUGA_THINKING_MED,
             refs=tuple(ImageRef(f"ref-{i}") for i in range(MAX_IMAGE_REFERENCES)),
         )
-        assert len(req.refs) == MAX_IMAGE_REFERENCES
+        assert len(req.refs) == 14 == MAX_IMAGE_REFERENCES
 
     def test_cap_counts_entities_with_image_refs(self) -> None:
         # Character entities count toward the SAME per-model cap as image refs.

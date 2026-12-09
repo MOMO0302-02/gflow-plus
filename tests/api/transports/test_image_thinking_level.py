@@ -106,7 +106,9 @@ def test_thinking_level_enum_and_radio_index() -> None:
         ThinkingLevel.MEDIUM.radio_index(2)
 
 
-def test_direct_http_declines_explicit_thinking_level() -> None:
+def test_direct_http_serves_measured_thinking_level_and_resolution() -> None:
+    from gflow_cli.api.image import ImageResolution
+
     base = GenerateImageRequest(prompt="red apple", aspect=Aspect.LANDSCAPE, model=Model.NARWHAL)
     assert direct_can_serve(base) is True
     high = GenerateImageRequest(
@@ -115,7 +117,22 @@ def test_direct_http_declines_explicit_thinking_level() -> None:
         model=Model.NARWHAL,
         thinking_level=ThinkingLevel.HIGH,
     )
-    assert direct_can_serve(high) is False
+    assert direct_can_serve(high) is True
+    nb3_2k = GenerateImageRequest(
+        prompt="red apple",
+        aspect=Aspect.LANDSCAPE,
+        model=Model.BELUGA_THINKING_MED,
+        thinking_level=ThinkingLevel.HIGH,
+        resolution=ImageResolution.RES_2K,
+    )
+    assert direct_can_serve(nb3_2k) is True
+    unmeasured = GenerateImageRequest(
+        prompt="red apple",
+        aspect=Aspect.LANDSCAPE,
+        model=Model.GEM_PIX_2,
+        thinking_level=ThinkingLevel.HIGH,
+    )
+    assert direct_can_serve(unmeasured) is False
 
 
 def test_worker_codec_decodes_thinking_level() -> None:

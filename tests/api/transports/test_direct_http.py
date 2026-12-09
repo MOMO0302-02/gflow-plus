@@ -691,11 +691,17 @@ async def test_direct_http_sends_the_migrated_wire_model(
         return httpx.Response(200, text=_valid_ogiz0b_text())
 
     transport._http_transport = httpx.MockTransport(handler)
-    await transport.generate_images(project_id="proj-123", request=GenerateImageRequest(prompt="x"))
+    await transport.generate_images(
+        project_id="proj-123", request=GenerateImageRequest(prompt="x", model=Model.NARWHAL)
+    )
     assert builder.call_args.kwargs["model"] == "BELUGA"
+    await transport.generate_images(project_id="proj-123", request=GenerateImageRequest(prompt="x"))
+    assert builder.call_args.kwargs["model"] == "BELUGA_THINKING_MED"
 
 
-@pytest.mark.parametrize("model", [m for m in Model if m is not Model.NARWHAL])
+@pytest.mark.parametrize(
+    "model", [m for m in Model if m not in (Model.BELUGA_THINKING_MED, Model.NARWHAL)]
+)
 def test_a_model_with_no_measured_migrated_wire_name_is_not_served(model: Model) -> None:
     assert not direct_can_serve(GenerateImageRequest(prompt="x", model=model))
 

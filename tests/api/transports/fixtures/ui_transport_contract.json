@@ -4,7 +4,7 @@
     "_CHARACTER_BODY_REFERENCE_SELECTOR": "str: \"button[data-card-open]:has(img[src*='media.getMediaUrlRedirect']):has(i.google-symbols:text-is('cancel')), img[src*='flow-content.google/image/']\"",
     "_CHARACTER_EDITOR_READY_SELECTOR": "str: 'div[role=\"textbox\"][data-slate-editor=\"true\"], div.ProseMirror[contenteditable=\"true\"]'",
     "_CHARACTER_MODEL_CHIP_HINT": "str: 'Nano Banana'",
-    "_CHARACTER_MODEL_MATCHERS": "dict: {'nano2': ModelMenuMatcher(contains='Nano Banana 2', excludes='Lite'), 'nanopro': ModelMenuMatcher(contains='Nano Banana Pro', excludes=None)}",
+    "_CHARACTER_MODEL_MATCHERS": "dict: {'nano3': ModelMenuMatcher(contains='Nano Banana 3', excludes='[Lower Priority]'), 'nb3': ModelMenuMatcher(contains='Nano Banana 3', excludes='[Lower Priority]'), 'nano2': ModelMenuMatcher(contains='Nano Banana 2', excludes='Lite'), 'nanopro': ModelMenuMatcher(contains='Nano Banana Pro', excludes=None)}",
     "_CHARACTER_MODEL_PICKER_TRIGGER_SELECTORS": "tuple: (\"button:has(i.google-symbols:text-is('arrow_drop_down'))\", \"button:has(mat-icon:text-is('arrow_drop_down'))\", \"[role='button']:has(i.google-symbols:text-is('arrow_drop_down'))\", \"[role='button']:has(mat-icon:text-is('arrow_drop_down'))\")",
     "_CHARACTER_ROUTE_ATTEMPTS": "int: 4",
     "_CHARACTER_ROUTE_BACKOFF_MS": "int: 2500",
@@ -79,7 +79,7 @@
   "module_names": {
     "CHANGELOG_IFRAME_SELECTORS": "tuple: (\"iframe[src*='/flow/changelogs/']\", \"iframe[src*='/changelogs/']\")",
     "FLOW_URL": "str: 'https://labs.google/fx/tools/flow?hl=en'",
-    "IMAGE_MODEL_OPTION_SELECTORS": "dict: {<Model.NARWHAL: 'NARWHAL'>: (\"[role='menuitem']:has-text('Nano Banana 2'):not(:has-text('Lite'))\",), <Model.GEM_PIX_2: 'GEM_PIX_2'>: (\"[role='menuitem']:has-text('Nano Banana Pro')\",), <Model.HARBOR_SEAL: 'HARBOR_SEAL'>: (\"[role='menuitem']:has-text('Nano Banana 2 Lite')\",), <Model.IMAGEN_3_5: 'IMAGEN_3_5'>: (\"[role='menuitem']:has-text('Imagen 4')\",)}",
+    "IMAGE_MODEL_OPTION_SELECTORS": "dict: {<Model.BELUGA_THINKING_MED: 'BELUGA_THINKING_MED'>: (\"[role='menuitem']:has-text('Nano Banana 3')\",), <Model.NARWHAL: 'NARWHAL'>: (\"[role='menuitem']:has-text('Nano Banana 2'):not(:has-text('Lite'))\",), <Model.GEM_PIX_2: 'GEM_PIX_2'>: (\"[role='menuitem']:has-text('Nano Banana Pro')\",), <Model.HARBOR_SEAL: 'HARBOR_SEAL'>: (\"[role='menuitem']:has-text('Nano Banana 2 Lite')\",), <Model.IMAGEN_3_5: 'IMAGEN_3_5'>: (\"[role='menuitem']:has-text('Imagen 4')\",)}",
     "IMAGE_MODEL_PICKER_TRIGGER": "str: \"button[aria-haspopup='menu']:has(.google-symbols:text-is('arrow_drop_down'))\"",
     "IMAGE_TAB_IN_MENU_SELECTORS": "tuple: (\"[role='menu'] [role='tab'][aria-controls*='IMAGE']\", \"[role='tab'][aria-controls*='IMAGE']\", \"[role='menu'] [role='tab']:has-text('Imagem')\", \"[role='menu'] [role='tab']:has-text('Image')\", \"[role='menu'] [role='tab']:has(i:text('image'))\")",
     "MODE_SWITCH_TRIGGER_SELECTORS": "tuple: (\"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_16_9'))\", \"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_9_16'))\", \"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_square'))\", \"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_portrait'))\", \"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_landscape'))\", \"button[aria-haspopup='menu']:has(i.google-symbols:text('crop_original'))\")",
