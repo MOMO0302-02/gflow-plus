@@ -402,14 +402,20 @@ class TestMcpResources:
     """Verify MCP resources are registered and return content."""
 
     @pytest.mark.asyncio
-    async def test_mcp_guide_returns_content(self) -> None:
-        """gflow://docs/mcp-guide should return agent instructions."""
+    async def test_mcp_guide_returns_content(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """gflow://docs/mcp-guide leads with gflow_plus_* tools and honours sync-hide policy."""
         from gflow_cli.mcp.resources import mcp_guide
 
+        monkeypatch.delenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", raising=False)
         content = await mcp_guide()
-        assert "gflow_generate_image" in content
-        assert "gflow_generate_video" in content
+        assert "gflow_plus_submit_image" in content
+        assert "gflow_plus_submit_video" in content
         assert "Use tools, not shell commands" in content
+
+        monkeypatch.setenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", "0")
+        with_legacy = await mcp_guide()
+        assert "gflow_generate_image" in with_legacy
+        assert "gflow_generate_video" in with_legacy
 
     @pytest.mark.asyncio
     async def test_db_schema_resource(self) -> None:

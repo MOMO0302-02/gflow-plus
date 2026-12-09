@@ -334,14 +334,22 @@ async def test_submit_upscale_and_extend_confine_paths_and_auto_route(
 def test_hide_sync_tools_policy_removes_only_blocking_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mcp_server_mod._register_surfaces()  # pyright: ignore[reportPrivateUsage]
     mgr = mcp_server_mod.server._tool_manager  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", "0")
+    mcp_server_mod._register_surfaces()  # pyright: ignore[reportPrivateUsage]
     saved = {
         name: mgr.get_tool(name)
         for name in mcp_server_mod._SYNC_GENERATION_TOOLS  # pyright: ignore[reportPrivateUsage]
     }
     try:
-        monkeypatch.setenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", "1")
+        # Opt-out (GFLOW_PLUS_HIDE_SYNC_TOOLS=0) keeps sync tools visible
+        assert mcp_server_mod.hide_sync_tools_active() is False
+        for sync_tool in mcp_server_mod._SYNC_GENERATION_TOOLS:  # pyright: ignore[reportPrivateUsage]
+            assert sync_tool in mgr._tools  # pyright: ignore[reportPrivateUsage]
+
+        # Default (unset env var) hides the 4 blocking sync tools while keeping Plus tools
+        monkeypatch.delenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", raising=False)
+        assert mcp_server_mod.hide_sync_tools_active() is True
         mcp_server_mod._apply_hide_sync_policy()  # pyright: ignore[reportPrivateUsage]
         names = set(mgr._tools.keys())  # pyright: ignore[reportPrivateUsage]
         for sync_tool in mcp_server_mod._SYNC_GENERATION_TOOLS:  # pyright: ignore[reportPrivateUsage]
@@ -351,6 +359,8 @@ def test_hide_sync_tools_policy_removes_only_blocking_tools(
         assert "gflow_plus_submit_upscale" in names
         assert "gflow_plus_submit_extend" in names
         assert "gflow_plus_list_media" in names
+        assert "gflow_plus_list_batches" in names
+        assert "gflow_plus_recover_media" in names
     finally:
         for name, tool in saved.items():
             if tool is not None:

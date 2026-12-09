@@ -117,6 +117,7 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "plus pool progress": None,
     "plus pool pick": None,
     "plus pool jobs": None,
+    "plus pool batches": None,
     "plus pool retry": _IMAGE,
     "plus pool profile-control": None,
     "plus media": None,

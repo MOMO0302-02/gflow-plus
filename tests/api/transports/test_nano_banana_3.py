@@ -269,6 +269,101 @@ async def test_settings_pane_resolution_missing_and_ambiguous(page: Page) -> Non
 
 
 @pytest.mark.asyncio
+async def test_settings_pane_awaits_delayed_nb3_model_switch_and_1k_2k_render(
+    page: Page,
+) -> None:
+    """M4 regression: switching Nano Banana Pro (2 radiogroups) -> Nano Banana 3 (4 radiogroups)
+    asynchronously must wait for menu dismissal / model bind AND poll for 1K/2K radiogroup."""
+    delayed_html = """<!doctype html><html><body>
+<div class="cdk-overlay-pane">
+  <flow-prompt-box-settings>
+    <div class="settings-content">
+      <mat-button-toggle-group role="radiogroup">
+        <mat-button-toggle>
+          <button role="radio" aria-checked="true"><mat-icon>image</mat-icon>图片</button>
+        </mat-button-toggle>
+        <mat-button-toggle>
+          <button role="radio" aria-checked="false"><mat-icon>videocam</mat-icon>视频</button>
+        </mat-button-toggle>
+      </mat-button-toggle-group>
+      <button class="aspect-ratio-menu-trigger" aria-haspopup="menu">
+        16:9<mat-icon>arrow_drop_down</mat-icon>
+      </button>
+      <button id="model-picker" aria-haspopup="menu">
+        🍌 Nano Banana Pro<mat-icon>arrow_drop_down</mat-icon>
+      </button>
+      <div id="dynamic-slot"></div>
+      <mat-button-toggle-group role="radiogroup">
+        <mat-button-toggle><button role="radio" aria-checked="true">x1</button></mat-button-toggle>
+        <mat-button-toggle><button role="radio" aria-checked="false">x2</button></mat-button-toggle>
+      </mat-button-toggle-group>
+    </div>
+  </flow-prompt-box-settings>
+</div>
+<div class="cdk-overlay-pane model-menu" style="display:none">
+  <button role="menuitem">🍌 Nano Banana 3</button>
+  <button role="menuitem">🍌 Nano Banana Pro</button>
+</div>
+<script>
+const picker = document.getElementById('model-picker');
+const menu = document.querySelector('.model-menu');
+const slot = document.getElementById('dynamic-slot');
+picker.addEventListener('click', () => { menu.style.display = 'block'; });
+menu.querySelectorAll('[role="menuitem"]').forEach(item => {
+  item.addEventListener('click', () => {
+    const label = item.textContent;
+    setTimeout(() => {
+      menu.style.display = 'none';
+      picker.innerHTML = label + '<mat-icon>arrow_drop_down</mat-icon>';
+    }, 150);
+    if (label.includes('Nano Banana 3')) {
+      setTimeout(() => {
+        slot.innerHTML = `
+          <mat-button-toggle-group role="radiogroup" id="res-group">
+            <mat-button-toggle>
+              <button role="radio" aria-checked="true">1K</button>
+            </mat-button-toggle>
+            <mat-button-toggle>
+              <button role="radio" aria-checked="false">2K</button>
+            </mat-button-toggle>
+          </mat-button-toggle-group>
+          <mat-button-toggle-group role="radiogroup">
+            <mat-button-toggle>
+              <button role="radio" aria-checked="true">Low</button>
+            </mat-button-toggle>
+            <mat-button-toggle>
+              <button role="radio" aria-checked="false">High</button>
+            </mat-button-toggle>
+          </mat-button-toggle-group>`;
+        slot.querySelectorAll('mat-button-toggle-group').forEach(g => {
+          const btns = [...g.querySelectorAll('button[role="radio"]')];
+          btns.forEach(b => b.addEventListener('click', () => {
+            btns.forEach(o => o.setAttribute('aria-checked', String(o === b)));
+          }));
+        });
+      }, 450);
+    }
+  });
+});
+</script>
+</body></html>"""
+    await page.set_content(delayed_html)
+    pane = page.locator(".cdk-overlay-pane").first
+    mixin = SettingsPaneMixin()
+
+    # Starts with only 2 radiogroups; selecting NB3 waits for menu hide & picker update,
+    # then _select_image_resolution polls until the delayed 1K/2K radiogroup mounts.
+    await mixin._select_image_model(page, pane, Model.BELUGA_THINKING_MED)  # pyright: ignore[reportPrivateUsage]
+    assert "Nano Banana 3" in (await page.locator("#model-picker").inner_text())
+    assert not await page.locator(".model-menu").is_visible()
+
+    await mixin._select_image_resolution(page, pane, ImageResolution.RES_2K)  # pyright: ignore[reportPrivateUsage]
+    res_radios = page.locator("#res-group button[role='radio']")
+    assert await res_radios.nth(1).get_attribute("aria-checked") == "true"
+    assert await res_radios.nth(0).get_attribute("aria-checked") == "false"
+
+
+@pytest.mark.asyncio
 async def test_settings_pane_21_9_picker_visibility_check(page: Page) -> None:
     mixin = SettingsPaneMixin()
 

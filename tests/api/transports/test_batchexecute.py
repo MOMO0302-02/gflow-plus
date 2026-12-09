@@ -196,6 +196,18 @@ def test_failed_record_carries_flows_error_code_and_text() -> None:
     )
 
 
+def test_failed_record_captures_error_reasons_from_status_cell() -> None:
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    payload = poll_payload(4, error=(3, "Generation blocked"))
+    payload[2][0][0][5][8][2] = ["PUBLIC_ERROR_MINOR", "PUBLIC_ERROR_SPEECH_EDIT"]
+    rec = generation_record("jwpduf", payload)
+    assert rec.is_failed
+    assert rec.error_code == 3
+    assert rec.error_message == "Generation blocked"
+    assert rec.error_reasons == ("PUBLIC_ERROR_MINOR", "PUBLIC_ERROR_SPEECH_EDIT")
+
+
 def test_records_without_a_flow_error_have_no_error_fields() -> None:
     from gflow_cli.api.transports.batchexecute import generation_record
 
@@ -398,6 +410,16 @@ def test_rpc_errors_on_a_bare_status_has_no_reason() -> None:
 
     body = ')]}\'\n[["wrb.fr","MZZa6b",null,null,null,[5],"generic"]]\n'
     assert rpc_errors(body) == [RpcError("MZZa6b", 5, ())]
+
+
+def test_rpc_errors_reads_status_message_in_slot_1() -> None:
+    from gflow_cli.api.transports.batchexecute import RpcError, rpc_errors
+
+    body = ')]}\'\n[["wrb.fr","ogiZ0b",null,null,null,[3,"PUBLIC_ERROR_MINOR"],"generic"]]\n'
+    assert rpc_errors(body) == [RpcError("ogiZ0b", 3, ("PUBLIC_ERROR_MINOR",))]
+
+    internal = ')]}\'\n[["wrb.fr","ogiZ0b",null,null,null,[13,"INTERNAL"],"generic"]]\n'
+    assert rpc_errors(internal) == [RpcError("ogiZ0b", 13, ("INTERNAL",))]
 
 
 def test_rpc_errors_ignores_payload_frames_and_non_envelopes() -> None:

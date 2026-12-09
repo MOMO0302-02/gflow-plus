@@ -95,6 +95,7 @@ CLI_TO_MCP: dict[str, str] = {
     "plus health": "gflow_plus_health",
     "plus pool status": "gflow_plus_pool_status",
     "plus pool progress": "gflow_plus_progress",
+    "plus pool batches": "gflow_plus_list_batches",
     "plus pool pick": "gflow_plus_pool_status",
     "plus pool jobs": "gflow_plus_job_status",
     "plus pool retry": "gflow_plus_retry_job",

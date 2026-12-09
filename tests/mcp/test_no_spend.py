@@ -19,13 +19,23 @@ def registered_server(monkeypatch: pytest.MonkeyPatch):
     # with GFLOW_MCP_NO_SPEND exported (the dogfooding the docs advertise)
     # would otherwise break all three tests (post-merge review).
     monkeypatch.delenv("GFLOW_MCP_NO_SPEND", raising=False)
+    # Opt out of default sync-tool hiding here so no-spend tests can inspect
+    # the full registry (both legacy sync tools and gflow_plus_* tools).
+    monkeypatch.setenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", "0")
     from gflow_cli.mcp import server as server_mod
 
-    server_mod._register_surfaces()
     mgr = server_mod.server._tool_manager
-    # Save the exact Tool objects so restore keeps registration metadata
-    # (descriptions) intact for the rest of the session-wide registry.
-    saved = {n: mgr.get_tool(n) for n in server_mod._SPEND_TOOLS}
+    saved_before = {
+        n: mgr.get_tool(n) for n in (*server_mod._SPEND_TOOLS, *server_mod._SYNC_GENERATION_TOOLS)
+    }
+    server_mod._register_surfaces()
+    saved = {
+        n: mgr.get_tool(n) or saved_before.get(n)
+        for n in (*server_mod._SPEND_TOOLS, *server_mod._SYNC_GENERATION_TOOLS)
+    }
+    for name, tool in saved.items():
+        if tool is not None and mgr.get_tool(name) is None:
+            mgr._tools[name] = tool
     yield server_mod
     for name, tool in saved.items():
         if tool is not None and mgr.get_tool(name) is None:

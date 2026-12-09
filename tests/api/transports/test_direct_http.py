@@ -18,7 +18,14 @@ from gflow_cli.api.transports._mc_submit_observe import ogiz0b_reply_images
 from gflow_cli.api.transports.direct_http import DirectHttpTransport, direct_can_serve
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import get_settings
-from gflow_cli.errors import NetworkError, WafRejectionError, WireFormatError
+from gflow_cli.errors import (
+    ContentPolicyError,
+    FlowApiError,
+    NetworkError,
+    WafRejectionError,
+    WireFormatError,
+    is_retryable,
+)
 from tests.api.transports.test_migrated_images import MEDIA, URL, WORKFLOW, image_payload
 
 
@@ -97,6 +104,88 @@ def test_ogiz0b_reply_images_refusal() -> None:
     text = f")]}}'\n{err_body}"
     with pytest.raises(WafRejectionError):
         ogiz0b_reply_images(text, req)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["PUBLIC_ERROR_MINOR", "PUBLIC_ERROR_SPEECH_EDIT", "PUBLIC_ERROR_UNSAFE_GENERATION"],
+)
+def test_ogiz0b_reply_images_content_safety_is_uncharged(reason: str) -> None:
+    req = GenerateImageRequest(prompt="a blue cup")
+    err_body = json.dumps(
+        [
+            [
+                "wrb.fr",
+                "ogiZ0b",
+                None,
+                None,
+                None,
+                [3, None, [["type.googleapis.com/google.rpc.ErrorInfo", [reason]]]],
+                "generic",
+            ]
+        ]
+    )
+    with pytest.raises(ContentPolicyError) as exc_info:
+        ogiz0b_reply_images(f")]}}'\n{err_body}", req)
+    assert reason in exc_info.value.detail
+    assert exc_info.value.charged == "no"
+    assert is_retryable(exc_info.value) is False
+
+
+def test_ogiz0b_reply_images_surfaces_other_grpc_error_instead_of_no_frame() -> None:
+    req = GenerateImageRequest(prompt="a blue cup")
+    err_body = json.dumps(
+        [
+            [
+                "wrb.fr",
+                "ogiZ0b",
+                None,
+                None,
+                None,
+                [8, None, [["type.googleapis.com/google.rpc.ErrorInfo", ["RESOURCE_EXHAUSTED"]]]],
+                "generic",
+            ]
+        ]
+    )
+    with pytest.raises(FlowApiError) as exc_info:
+        ogiz0b_reply_images(f")]}}'\n{err_body}", req)
+    assert not isinstance(exc_info.value, WireFormatError)
+    assert exc_info.value.code == 8
+    assert "RESOURCE_EXHAUSTED" in exc_info.value.detail
+    assert "gRPC 8" in exc_info.value.detail
+
+    bare_body = json.dumps([["wrb.fr", "ogiZ0b", None, None, None, [3], "generic"]])
+    with pytest.raises(FlowApiError) as bare_exc:
+        ogiz0b_reply_images(f")]}}'\n{bare_body}", req)
+    assert not isinstance(bare_exc.value, WireFormatError)
+    assert bare_exc.value.code == 3
+    assert "gRPC 3" in bare_exc.value.detail
+
+
+def test_ogiz0b_reply_images_code_13_internal_is_non_retryable_charged_maybe() -> None:
+    req = GenerateImageRequest(prompt="a blue cup")
+    err_body = json.dumps(
+        [
+            [
+                "wrb.fr",
+                "ogiZ0b",
+                None,
+                None,
+                None,
+                [13, None, [["type.googleapis.com/google.rpc.ErrorInfo", ["INTERNAL"]]]],
+                "generic",
+            ]
+        ]
+    )
+    with pytest.raises(FlowApiError) as exc_info:
+        ogiz0b_reply_images(f")]}}'\n{err_body}", req)
+    assert not isinstance(exc_info.value, ContentPolicyError)
+    assert exc_info.value.code == 13
+    assert exc_info.value.charged == "maybe"
+    assert exc_info.value.next_action == "reconcile"
+    assert is_retryable(exc_info.value) is False
+    assert "INTERNAL" in exc_info.value.detail
+    assert "content policy" in exc_info.value.remediation_hint.lower()
 
 
 def _valid_ogiz0b_text() -> str:

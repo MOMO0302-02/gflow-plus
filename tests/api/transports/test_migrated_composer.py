@@ -2005,9 +2005,66 @@ async def test_a_failed_video_result_names_flows_error(monkeypatch: pytest.Monke
         on_started=None,
     )
     assert result.status.status == "MEDIA_GENERATION_STATUS_FAILED"
+    assert result.status.failure_reasons == ("INTERNAL",)
     assert result.status.error_message == (
         "Flow failed the generation (code 13): Generation job finished with state: FAILED"
     )
+
+
+@pytest.mark.parametrize(
+    ("error_code", "error_message", "error_reasons", "expected_reasons"),
+    [
+        (3, "PUBLIC_ERROR_MINOR", (), ("PUBLIC_ERROR_MINOR",)),
+        (3, "PUBLIC_ERROR_SPEECH_EDIT", (), ("PUBLIC_ERROR_SPEECH_EDIT",)),
+        (3, "Blocked", ("PUBLIC_ERROR_UNSAFE_GENERATION",), ("PUBLIC_ERROR_UNSAFE_GENERATION",)),
+        (13, "INTERNAL", (), ("INTERNAL",)),
+        (None, None, (), ()),
+    ],
+)
+async def test_failed_video_result_populates_structured_failure_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: int | None,
+    error_message: str | None,
+    error_reasons: tuple[str, ...],
+    expected_reasons: tuple[str, ...],
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+
+    composer = MagicMock()
+    composer.apply_video_settings = AsyncMock(return_value=None)
+    composer.send_prompt = AsyncMock()
+    composer.submit_and_observe = AsyncMock(
+        return_value=GenerationRecord(
+            WF_OURS,
+            PROJ,
+            MEDIA,
+            4,
+            error_code=error_code,
+            error_message=error_message,
+            error_reasons=error_reasons,
+        )
+    )
+    monkeypatch.setattr(
+        migrated_composer,
+        "_prepare_video_composer",
+        AsyncMock(return_value=(PROJ, composer, "classic")),
+    )
+    watch = MagicMock(seen=lambda: False)
+    monkeypatch.setattr(migrated_composer, "SubmitWatch", lambda _page: nullcontext(watch))
+    result = await migrated_composer.run_video(
+        MagicMock(),
+        GenerateVideoRequest(prompt="a crane"),
+        project_id=PROJ,
+        save=AsyncMock(),
+        poll_timeout_s=2.0,
+        download=True,
+        on_started=None,
+    )
+    assert result.status.status == "MEDIA_GENERATION_STATUS_FAILED"
+    assert result.status.failure_reasons == expected_reasons
     composer.download.assert_not_called()
 
 

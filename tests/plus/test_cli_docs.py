@@ -22,6 +22,7 @@ EXPECTED_PLUS_TREE = {
     "plus pool progress": False,
     "plus pool pick": False,
     "plus pool jobs": False,
+    "plus pool batches": False,
     "plus pool retry": True,
     "plus pool profile-control": False,
     "plus media": False,

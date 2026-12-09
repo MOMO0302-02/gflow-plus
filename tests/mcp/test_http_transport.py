@@ -29,7 +29,14 @@ from gflow_cli.mcp.server import HTTP_PATH
 #: (``config.py``), and ``gflow serve`` now enforces that token on every
 #: request — so either one exported in the ambient shell turns this smoke into
 #: a confusing 401 on a path that is meant to be tokenless.
-_ISOLATED_ENV = frozenset({"GFLOW_MCP_NO_SPEND", "GFLOW_CLI_DAEMON_TOKEN", "GFLOW_DAEMON_TOKEN"})
+_ISOLATED_ENV = frozenset(
+    {
+        "GFLOW_MCP_NO_SPEND",
+        "GFLOW_CLI_DAEMON_TOKEN",
+        "GFLOW_DAEMON_TOKEN",
+        "GFLOW_PLUS_HIDE_SYNC_TOOLS",
+    }
+)
 
 
 def _free_port() -> int:
@@ -87,7 +94,8 @@ async def test_serve_speaks_streamable_http(tmp_path) -> None:
                 tools = await asyncio.wait_for(session.list_tools(), timeout=30)
                 tool_names = {t.name for t in tools.tools}
                 assert "gflow_list_projects" in tool_names, tool_names
-                assert "gflow_generate_image" in tool_names, tool_names
+                assert "gflow_plus_submit_image" in tool_names, tool_names
+                assert "gflow_generate_image" not in tool_names, tool_names
 
                 # #883: the models catalog over the live wire is the CLI's, verbatim.
                 from gflow_cli.cli_models import build_catalog
