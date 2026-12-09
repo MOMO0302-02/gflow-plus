@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-09
+
+### Added
+
+- **Batch cancel, batch discovery, enhanced retry, and pool-aware media recovery**:
+  - `gflow_plus_cancel_job` now accepts `job_id`, `job_ids`, or `batch_id` and cancels queued jobs atomically in one SQL transaction, returning `cancelled_count`, `already_terminal_or_running_count`, and a per-status breakdown.
+  - Added `gflow_plus_list_batches(limit, status)` (and CLI `gflow plus pool batches`) for indexed SQL `GROUP BY` batch summaries without scanning full job rows.
+  - Extended `gflow_plus_retry_job` (and `gflow plus pool retry`) with `job_ids`, `label` (SQL `LIKE` filter), and `skip_if_exists`.
+  - Added `gflow_plus_recover_media(job_id | media_id, profile, out_file, out_dir)` to download already-generated images or videos at **0 credits** through `WarmBrowserPool` + the profile lane lock (avoiding `ProfileLockedError`), updating `plus_jobs` to `succeeded` when `job_id` is given.
+- **Manifest batch submission, `dry_run`, and multi-root output allowlist**:
+  - `gflow_plus_submit_batch` now accepts `manifest_path` (mutually exclusive with `items`, loading JSON lists or `{"items": [...]}` from disk) and `dry_run=True` (runs full payload validation, DAG cycle checks, `skip_if_exists` disk counting, and pool health checks without writing to SQLite or starting jobs).
+  - Added `GFLOW_CLI_ALLOWED_OUTPUT_DIRS` (`;` or `,` separated list of extra allowed output roots, always including `GFLOW_CLI_OUTPUT_DIR`) enforced by MCP output confinement so agents can write to multiple project workspaces without disabling confinement security.
+- **`r2v` reference video audio stripping (`strip_audio`)**:
+  - Added `strip_audio: bool = False` to `gflow_plus_submit_video` and video batch items (valid only when `reference_videos` is supplied), remuxing video packets without audio streams into a cleaned-up temp file via PyAV (`src/gflow_cli/services/video_audio.py`) without modifying source files.
+- **Complete `gflow_plus_profile_control` actions**:
+  - Added `refresh` (single-profile credit refresh without renew), `prune` (prunes unknown stale accounts), and `set_sticky_project` (`project_id`) to `gflow_plus_profile_control` and `gflow plus pool profile-control`, and documented `"*"` support on `clear_sticky_project`.
+- **Lean polling, `compact` responses, `since_hours`, and proactive `pool_warning`**:
+  - `gflow_plus_wait_jobs` gained `include_jobs` (`"active"` default | `"failed"` | `"all"` | `"none"`) with bounded summaries and `truncated` flag for large batches; `gflow_plus_job_status` gained multi-ID `job_ids`.
+  - Added `compact=True` on `gflow_plus_pool_status`, `gflow_plus_health`, and `gflow_list_models`; added `since_hours` rolling window filter on `gflow_plus_progress` and `gflow plus pool progress`.
+  - Added proactive `pool_warning` on submit and unfinished wait responses when `healthy_profiles == 0`, plus opt-in `fail_if_unhealthy=True` on submit tools.
+
+### Changed
+
+- **Safe `gflow_plus_health` default**: `refresh` now defaults to `False` (accepting `False`, `"stale"`, or `True`) so routine health checks do not evict warm browsers or launch concurrent Chrome windows; `"stale"` refreshes only profiles past `credit_cache_ttl_s`.
+- **Blocking sync MCP tools hidden by default**: `GFLOW_PLUS_HIDE_SYNC_TOOLS` now defaults to `True`, hiding the 4 blocking sync tools (`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_image`, `gflow_upscale_video`) when Plus tools are registered (set `GFLOW_PLUS_HIDE_SYNC_TOOLS=0` to restore them). Updated `gflow://docs/mcp-guide` to lead with `gflow_plus_*` async pool tools and list all 6 `PLUS_SPEND_TOOLS` in `--no-spend` mode.
+- **Reduced synchronous event-loop I/O**: `_pool()` runs startup orphan recovery once per manager instance instead of on every tool call; `scheduler.health_report()` calls `snapshot_health()` once instead of 3 times; `gflow_plus_list_media` and `gflow_plus_progress` run on worker threads via `asyncio.to_thread`; `gflow_plus_pool_status` uses lightweight SQL counting; fixed Windows SQLite URI paths in `progress.py` via `.as_posix()`.
+
+### Fixed
+
+- **Strict unknown MCP tool parameter rejection**: `GflowMCPServer.call_tool` now rejects undeclared kwargs before invocation with `isError=True` and an RFC-9457 `Unknown Parameter` envelope carrying smart `"did you mean ...?"` hints (preventing silent parameter drops such as `reference_images` -> `ref_paths` or `first_frame` -> `start_image`).
+- **Batch Nano Banana 3 options**: Added `"resolution"` and `"thinking_level"` to `_IMAGE_BATCH_KEYS` so `gflow_plus_submit_batch` no longer rejects them.
+- **Double-charge prevention & cross-profile DAG retry**: Retried jobs now record `superseded_by` (SQLite schema migration) and are skipped by repeated `retry_jobs(batch_id=...)` calls; cross-profile retries strip origin-scoped Flow IDs (`project_id`, `start_image_ref`, `end_image_ref`, `ref_media_ids`) while keeping local file fallbacks.
+- **Up-front video & batch validation**: Added `resolution` (`"360p"`/`"720p"`) to `gflow_plus_submit_video`; validated DAG video items (including `job:<label>` refs) up front; rejected duplicate batch `label` values; fixed out-of-order/existing-job upscale kind classification; refused retired `IMAGEN_3_5` (`imagen4`) up front on migrated/default Flow.
+- **Worker image `out_dir`, NB3 1K/2K render race, `ogiZ0b`/safety errors, and literal `@` handling**:
+  - Fixed `FlowWorker` image download target to use `payload["out_dir"]` instead of hardcoded `settings.output_dir` (verified live: NB3 2K `1530x2720` via `submit_batch` landed directly inside custom `out_dir`).
+  - Awaited model-menu dismissal + trigger text read-back in `_select_image_model` and added a 3s poll in `_find_image_resolution_group`, eliminating the stale 2-radiogroup race when switching from Nano Banana Pro/2.1 to Nano Banana 3 with `resolution="2k"`.
+  - Surfaced real `ogiZ0b` gRPC rejection codes/reasons from `rpc_errors()` instead of collapsing them into generic `returned no ogiZ0b frame`; added `PUBLIC_ERROR_MINOR` and `PUBLIC_ERROR_SPEECH_EDIT` to `CONTENT_SAFETY_REASONS` and mapped migrated video safety rejections to `ContentPolicyError` (while keeping `code 13 / INTERNAL` `charged="maybe"`, non-auto-retried).
+  - Treated `@handle` in prompt text as literal text when no explicit `project_id` is passed, preventing false `Mentions require an explicit --project <id>.` failures on prompts mentioning handles/watermarks.
+- **Orphan recovery `media_id` preservation & pool-safe `gflow_download_media`**: `recover_orphans` now reads `gflow.db` `generation_queue` (read-only) to copy already-assigned `media_id`/`project_id` onto `owner-exited` `indeterminate` jobs; `gflow_download_media` and `gflow_plus_recover_media` route through `WarmBrowserPool` + profile lane lock and prefer the catalog's authoritative `flow_project_id` over stale job payloads (live-verified: recovered a 2.17 MB paid MP4 at 0 credits in 11s).
+- **Query, control, confinement, and shutdown edge cases**: `wait_jobs` rejects missing/both targets and unknown/empty batches/IDs with RFC-9457 errors and tracks `missing_job_ids`; chunked `get_jobs` queries to <= 400 bind variables; eliminated duplicate query and honored filters in `gflow_plus_job_status(batch_id=...)`; rejected misspelled profile names in `AccountPoolScheduler` control actions; pushed `gflow_plus_list_media` filters into SQL; tightened `_confine_outputs` (`local_only=True` for video `out_file`, reject regular files as `out_dir`, validate `project_id` format); standardized RFC-9457 error envelopes; cleanly closed `WarmBrowserPool` and cancelled pool tasks on MCP server shutdown.
+
 ## [1.8.0] - 2026-12-09
 
 ### Added
