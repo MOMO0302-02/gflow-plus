@@ -23,11 +23,13 @@ def test_models_json_lists_image_and_video() -> None:
     assert set(data) == {"image", "video"}
 
     by_img = {m["name"]: m for m in data["image"]["models"]}
-    assert {"NARWHAL", "GEM_PIX_2", "IMAGEN_3_5"} <= set(by_img)
+    assert {"BELUGA_THINKING_MED", "NARWHAL", "GEM_PIX_2", "IMAGEN_3_5"} <= set(by_img)
     # Caps must agree with the i2i ref-cap feature.
     assert by_img["IMAGEN_3_5"]["ref_cap"] == 3
     assert by_img["NARWHAL"]["ref_cap"] == 10
-    assert by_img["NARWHAL"]["default"] is True
+    assert by_img["NARWHAL"]["default"] is False
+    assert by_img["BELUGA_THINKING_MED"]["ref_cap"] == 14
+    assert by_img["BELUGA_THINKING_MED"]["default"] is True
 
     by_vid = {m["name"]: m for m in data["video"]["models"]}
     assert by_vid["omni_flash"]["ref_cap"] == 7
@@ -116,8 +118,9 @@ def test_image_models_carry_flow_product_label() -> None:
     """#1038: the catalog names each image model the way Flow's menu does."""
     by_img = {m["name"]: m for m in build_catalog()["image"]["models"]}
 
+    assert by_img["BELUGA_THINKING_MED"]["label"] == "Nano Banana 3"
     assert by_img["NARWHAL"]["label"] == "Nano Banana 2.1 (labs last showed Nano Banana 2)"
-    assert by_img["GEM_PIX_2"]["label"] == "Nano Banana Pro"
+    assert by_img["GEM_PIX_2"]["label"] == "Nano Banana Pro (retiring 2026-12-22)"
     assert by_img["HARBOR_SEAL"]["label"] == "Nano Banana 2 Lite"
     # Imagen 4 left Flow's menu (2026-08-26); never present it as a live name.
     assert by_img["IMAGEN_3_5"]["label"] == "Imagen 4 (not in Flow's menu)"

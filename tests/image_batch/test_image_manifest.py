@@ -97,7 +97,7 @@ class TestParseTsvManifest:
         items = parse_tsv_manifest("a beach\t\t\t\n")
         assert items[0].count == 1
         assert items[0].aspect_ratio == "9:16"
-        assert items[0].model == "nano2"
+        assert items[0].model == "nano3"
 
     def test_skips_comments_and_blanks(self) -> None:
         text = "# header\n\na beach\t2\n# another comment\na forest\n"

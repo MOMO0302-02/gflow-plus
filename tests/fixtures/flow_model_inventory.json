@@ -7,11 +7,12 @@
     "note": "An EMPTY read is instrument failure, never data. #539 recorded a previous capture taken after the menu closed and treated the emptiness as absence; that conclusion was wrong. Never write this file from an empty read."
   },
   "image": [
+    "🍌 Nano Banana 3",
     "🍌 Nano Banana Pro",
     "🍌 Nano Banana 2.1",
     "🍌 Nano Banana 2 Lite"
   ],
-  "_image_recaptured": "Image list re-read 2026-10-08 on denon82 and ffroliva (en) with scripts/dev/spike_nano_banana_21_wire.py, menu read WHILE OPEN: 'Nano Banana 2' was REPLACED by 'Nano Banana 2.1' (wire BELUGA), not added beside it (#958). The image and top-level provenance remain historical; see _video_recaptured for the newer video inventory.",
+  "_image_recaptured": "Image list updated 2026-12-09 from live flow.google.com menu & HTrJv catalog: Nano Banana 3 (BELUGA_THINKING_MED, family paper_volcano) added alongside Nano Banana 2.1 (BELUGA), Nano Banana 2 Lite (HARBOR_SEAL), and Nano Banana Pro (GEM_PIX_2, retiring 2026-12-22). Historical 2026-10-08 note: 'Nano Banana 2' was replaced by 'Nano Banana 2.1' (#958). The top-level provenance remains historical; see _video_recaptured for the newer video inventory.",
   "video": [
     "volume_upOmni 1.2 Flash",
     "volume_upOmni 1.1 Flash 12月5日に提供終了",

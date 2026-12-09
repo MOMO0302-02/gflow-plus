@@ -72,7 +72,7 @@ class TestBatchConfigFromJson:
         assert cfg.prompts[0].text == "a calm forest at dawn"
         # Defaults applied.
         assert cfg.prompts[0].aspect_ratio == "9:16"
-        assert cfg.prompts[0].model == "nano2"
+        assert cfg.prompts[0].model == "nano3"
         assert cfg.prompts[0].count == 1
         assert cfg.profile is None
         assert cfg.transport is None

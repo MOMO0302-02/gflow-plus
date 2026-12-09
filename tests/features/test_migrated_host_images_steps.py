@@ -153,6 +153,6 @@ def _shared_request(image_world: dict[str, Any]) -> None:
 def _shared_request_preserved(image_world: dict[str, Any]) -> None:
     request = image_world["transport"].request
     assert request is not None
-    assert request.model is Model.NARWHAL
+    assert request.model is Model.BELUGA_THINKING_MED
     assert request.count == 2
     assert request.ref_paths == (Path("reference.png"),)
