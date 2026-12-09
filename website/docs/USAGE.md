@@ -443,7 +443,7 @@ gflow video generate "knight walks forward" --ref armor.png      # video r2v
 
   ```text
   $ gflow image generate "a cat" --ref a.png --stdin
-  Error: No such option '--stdin'. Did you mean '--json'?
+  Error: No such option '--stdin'. (Did you mean one of: '--json', '--resolution'?)
   `gflow image generate` resolved to `gflow image i2i` (--ref was given).
 
   $ gflow video generate "a knight" --ref a.png --ui-mode classic
@@ -474,9 +474,10 @@ gflow video generate "knight walks forward" --ref armor.png      # video r2v
 Generate 1–4 images from one text prompt, or run a shell-friendly batch of 1–50
 prompts through one Flow session/project.
 
-> **Migrated `flow.google.com` accounts (#639):** T2I is supported with Nano Banana 2.1
-> (`nano2`, #958), Nano Banana 2 Lite (`nano2-lite`) and Nano Banana Pro (`nano-pro`), all five aspects (`16:9`,
-> `4:3`, `1:1`, `3:4`, `9:16`), and count 1–4. Without `--project` (and without `GFLOW_CLI_PROJECT`), gflow creates a fresh project
+> **Migrated `flow.google.com` accounts (#639):** T2I is supported with Nano Banana 3
+> (`nano3`, default, native `1k`/`2k`, up to 14 refs), Nano Banana 2.1
+> (`nano2`, #958), Nano Banana 2 Lite (`nano2-lite`) and Nano Banana Pro (`nano-pro`, retiring 2026-12-22), all 14 aspects (classic `16:9`,
+> `4:3`, `1:1`, `3:4`, `9:16` plus menu ratios on `nano3`/`nano2`), and count 1–4. Without `--project` (and without `GFLOW_CLI_PROJECT`), gflow creates a fresh project
 > there first ([#864](https://github.com/ffroliva/gflow-cli/issues/864)). The
 > migrated page owns its reCAPTCHA + `ogiZ0b` submit. A character id without its name,
 > Imagen 4, Agent instructions and `image batch` remain unavailable on that host and
@@ -506,8 +507,10 @@ Options:
                             to disable. Widen (e.g. 10-30) if runs hit WAF
                             403s. [default: 0.5-1.5; GFLOW_CLI_JITTER_RANGE
                             overrides the default]
-  --model [nano2|nano21|nano2.1|nano-2.1|nano-pro|nano2-lite|image4|imagen4]
-                            Image model alias.                [default: nano2]
+  --model [nano3|nb3|nano-3|nano2|nano21|nano2.1|nano-2.1|nano-pro|nano2-lite|image4|imagen4]
+                            Image model alias.                [default: nano3]
+  --resolution [1k|2k]      Native image output resolution for Nano Banana 3
+                            (when omitted, Flow's default 1k is used).
   --aspect [9:16|16:9|1:1|4:3|3:4]
                             Aspect ratio.                     [default: 9:16]
   -n, --count INTEGER       How many images to generate (1-4).  [default: 1]
@@ -546,8 +549,9 @@ Options:
 
 | Alias | Backing model | Notes |
 |---|---|---|
-| `nano2` (also `nano21`, `nano2.1`, `nano-2.1`) | Nano Banana 2 (`NARWHAL`) | Default. Fast, balanced quality. On `flow.google.com` Flow now offers Nano Banana 2.1 (wire `BELUGA`) in its place, and `nano2` selects it (#958). The `2.1` spellings select the same tier (#1038); a labs request for that tier carries `NARWHAL` (last seen there as Nano Banana 2). |
-| `nano-pro` | Nano Banana Pro (`GEM_PIX_2`) | Higher quality, slower. |
+| `nano3` (also `nb3`, `nano-3`) | Nano Banana 3 (`BELUGA_THINKING_MED`) | Default. Supports up to 14 references, all 14 aspect ratios, thinking levels (`low`/`medium`/`high`), and native `1k`/`2k` resolution (`--resolution`). |
+| `nano2` (also `nano21`, `nano2.1`, `nano-2.1`) | Nano Banana 2.1 (`NARWHAL` / `BELUGA`) | Fast, balanced quality, up to 10 references and all 14 aspect ratios. On `flow.google.com` Flow sends `BELUGA` (#958); labs requests carry `NARWHAL`. |
+| `nano-pro` | Nano Banana Pro (`GEM_PIX_2`) | Higher quality, slower; Flow lists it as retiring `2026-12-22`. |
 | `nano2-lite` | Nano Banana 2 Lite (`HARBOR_SEAL`) | Lightweight Nano Banana 2 variant. Its i2i reference cap is a provisional 3 and its daily quota is unmeasured (#787). |
 | `image4` | Imagen 4 (`IMAGEN_3_5`) | Photoreal-leaning Imagen variant. No longer in Flow's model menu (absent since 2026-08-26), and the flow.google.com composer refuses it before submit. |
 
@@ -652,8 +656,10 @@ Arguments:
 
 Options:
   --ref PATH_OR_UUID        Reference image. Repeat for multiple. [required]
-  --model [nano2|nano21|nano2.1|nano-2.1|nano-pro|nano2-lite|image4|imagen4]
-                            Image model alias.                [default: nano2]
+  --model [nano3|nb3|nano-3|nano2|nano21|nano2.1|nano-2.1|nano-pro|nano2-lite|image4|imagen4]
+                            Image model alias.                [default: nano3]
+  --resolution [1k|2k]      Native image output resolution for Nano Banana 3
+                            (when omitted, Flow's default 1k is used).
   --aspect [9:16|16:9|1:1|4:3|3:4]
                             Aspect ratio.                     [default: 9:16]
   -n, --count INTEGER       How many images to generate (1-4).  [default: 1]
@@ -2370,7 +2376,8 @@ catalog has not seen yet is recorded without one, as with `t2i --project`).
 | `prompts` | **yes** | — | 1–50 entries. |
 | `prompts[].text` | **yes** | — | 1–2000 chars. |
 | `prompts[].aspect_ratio` | no | `9:16` | `9:16` / `16:9` / `1:1` / `4:3` / `3:4`. |
-| `prompts[].model` | no | `nano2` | Any image `--model` value: `nano2`, `nano21`, `nano2.1`, `nano-2.1`, `nano-pro`, `nano2-lite`, `image4`, `imagen4`. |
+| `prompts[].model` | no | `nano3` | Any image `--model` value: `nano3`, `nb3`, `nano-3`, `nano2`, `nano21`, `nano2.1`, `nano-2.1`, `nano-pro`, `nano2-lite`, `image4`, `imagen4`. |
+| `prompts[].resolution` | no | — | Native output resolution for `nano3`: `1k` or `2k`. |
 | `prompts[].count` | no | `1` | 1–4. |
 | `prompts[].output_filename` | no | `prompt_<index>` | Filename stem; saved as `<stem>_<image-index>.png`. |
 | `prompts[].ref` | no | — | `"batch:N"` (generate from row N's image) or a local image file. See [Referencing an earlier row](#referencing-an-earlier-row) and [Referencing a local file](#referencing-a-local-file). |
