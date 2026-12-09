@@ -80,11 +80,14 @@ You have access to the following tools for generating media via Google Flow:
 
 ### gflow_generate_image
 Generate images using Google Flow's image models.
-- **Models:** nano2 (Nano Banana 2.1, fastest; `nano2.1` also accepted), nano2-lite
-  (Nano Banana 2 Lite), nano-pro (Nano Banana Pro), image4 (Imagen 4, no longer in
-  Flow's menu)
+- **Models:** nano3 (Nano Banana 3, default, up to 14 refs, native 1k/2k resolution),
+  nano2 (Nano Banana 2.1, up to 10 refs; `nano2.1` also accepted), nano2-lite
+  (Nano Banana 2 Lite), nano-pro (Nano Banana Pro, retiring 2026-12-22), image4
+  (Imagen 4, no longer in Flow's menu)
 - **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4; on flow.google.com also 2:3, 3:2, 4:5, 5:4,
-  21:9, 1:4, 4:1, 1:8, 8:1 (nano2 only: Flow locks Nano Banana 2.1 for them)
+  21:9, 1:4, 4:1, 1:8, 8:1 (nano3 or nano2 only)
+- **Resolution:** `1k` or `2k` (native output resolution, nano3 only; omit for default 1k)
+- **Thinking level:** `low`, `medium`, or `high` (omit to keep Flow's default)
 - **Count:** 1-4 images per call
 
 ### gflow_generate_video

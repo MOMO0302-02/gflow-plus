@@ -1011,38 +1011,12 @@ def _build_video_media_inputs(
 # ---------------------------------------------------------------------------
 
 
-def _validate_image_ui_and_thinking(
-    ui_mode: str | None, thinking_level: str | None
-) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    norm_ui = None
-    if ui_mode is not None:
-        norm_ui = ui_mode.lower()
-        if norm_ui not in {m.value for m in UiMode}:
-            return (
-                None,
-                None,
-                _bad_param(
-                    "Invalid ui_mode",
-                    f"Expected one of {[m.value for m in UiMode]}, got {norm_ui!r}.",
-                ),
-            )
-    norm_think = None
-    if thinking_level is not None:
-        from gflow_cli.api.image import ThinkingLevel
+def _validate_image_options(
+    ui_mode: str | None, thinking_level: str | None, resolution: str | None, model: str
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    from gflow_cli.mcp._image_option_helpers import validate_image_options
 
-        try:
-            resolved = ThinkingLevel.from_cli(thinking_level)
-        except ValueError:
-            return (
-                None,
-                None,
-                _bad_param(
-                    "Invalid thinking_level",
-                    f"Expected one of {[t.value for t in ThinkingLevel]}, got {thinking_level!r}.",
-                ),
-            )
-        norm_think = resolved.value if resolved is not None else None
-    return norm_ui, norm_think, None
+    return validate_image_options(ui_mode, thinking_level, resolution, model, bad_param=_bad_param)
 
 
 @server.tool(
@@ -1053,11 +1027,12 @@ def _validate_image_ui_and_thinking(
         "Generate an image using Google Flow's image models. "
         "Produces 1-4 images from a text prompt. "
         "out_file, if given, must resolve inside the configured output directory. "
-        "Models: nano2 (Nano Banana 2.1, fast; 'nano2.1' also accepted), "
+        "Models: nano3 (Nano Banana 3, default, up to 14 refs, native 1k/2k resolution), "
+        "nano2 (Nano Banana 2.1, up to 10 refs; 'nano2.1' also accepted), "
         "nano2-lite (Nano Banana 2 Lite), "
-        "nano-pro (Nano Banana Pro), image4 (Imagen 4, no longer in Flow's menu). "
+        "nano-pro (Nano Banana Pro, retiring 2026-12-22), image4 (Imagen 4, no longer in menu). "
         "Aspects: 1:1, 9:16, 16:9, 4:3, 3:4; on flow.google.com also 2:3, 3:2, 4:5, 5:4, "
-        "21:9, 1:4, 4:1, 1:8 and 8:1 (nano2 only: Flow locks Nano Banana 2.1 for them). "
+        "21:9, 1:4, 4:1, 1:8 and 8:1 (nano3 or nano2 only). "
         "The prompt supports @AssetName mentions to tag saved project characters/assets by name "
         "(resolves to referenceEntities/referenceImages). Reference a SAVED named asset via "
         "@Name; reference an arbitrary one-off image via reference_images. See "
@@ -1077,7 +1052,7 @@ def _validate_image_ui_and_thinking(
 @_guarded
 async def gflow_generate_image(
     prompt: str,
-    model: str = "nano2",
+    model: str = "nano3",
     aspect: str = "1:1",
     count: int = 1,
     reference_images: list[str] | None = None,
@@ -1090,10 +1065,11 @@ async def gflow_generate_image(
     instructions: list[str] | None = None,
     ui_mode: str | None = None,
     thinking_level: str | None = None,
+    resolution: str | None = None,
     out_file: OutFileParam = None,
     wait: _WaitParam = True,
 ) -> dict[str, Any]:
-    """Generate an image via Google Flow's Imagen.
+    """Generate an image via Google Flow's image models.
 
     Args:
         prompt: The text prompt describing the desired image. Supports ``@AssetName``
@@ -1101,10 +1077,11 @@ async def gflow_generate_image(
             referenceEntities / referenceImages, deduped against reference_images). Use
             ``@Name`` for a saved named asset; use ``reference_images`` for an arbitrary
             one-off image. See ``docs/REFERENCE_STRATEGIES.md``.
-        model: Model to use — 'nano2' (Nano Banana 2.1; 'nano2.1' also accepted), 'nano2-lite',
-            'nano-pro', or 'image4'.
+        model: Model to use — 'nano3' (Nano Banana 3, default, up to 14 refs, native 1k/2k),
+            'nano2' (Nano Banana 2.1; 'nano2.1' also accepted), 'nano2-lite',
+            'nano-pro' (retiring 2026-12-22), or 'image4'.
         aspect: Aspect ratio — '1:1', '9:16', '16:9', '4:3', '3:4'; on flow.google.com
-            also '2:3', '3:2', '4:5', '5:4', '21:9', '1:4', '4:1', '1:8', '8:1' (nano2 only).
+            also '2:3', '3:2', '4:5', '5:4', '21:9', '1:4', '4:1', '1:8', '8:1' (nano3 or nano2).
         count: Number of images to generate (1-4).
         reference_images: Optional list of reference images for image-to-image generation.
             Can be local file paths or UUIDs of previously uploaded assets.
@@ -1143,6 +1120,8 @@ async def gflow_generate_image(
         thinking_level: Optional image thinking level in Flow's settings pane —
             'low', 'medium', or 'high' (mirrors CLI ``--thinking-level``; omit
             to leave Flow's current setting untouched).
+        resolution: Optional native image output resolution for Nano Banana 3 —
+            '1k' or '2k' (mirrors CLI ``--resolution``; omit for Flow default 1k).
         out_file: Optional file to write, inside the configured output dir: a relative path
             is taken relative to it; an escape or a directory is refused (400 Invalid Output).
         wait: Block until the generation finishes (default) or run it in the background;
@@ -1162,7 +1141,7 @@ async def gflow_generate_image(
         return resolved
     output = resolved
 
-    ui_mode, thinking_level, ui_err = _validate_image_ui_and_thinking(ui_mode, thinking_level)
+    img_opts, ui_err = _validate_image_options(ui_mode, thinking_level, resolution, model)
     if ui_err is not None:
         return ui_err
 
@@ -1201,13 +1180,10 @@ async def gflow_generate_image(
         "model": model,
         "aspect": aspect,
         "count": count,
+        **img_opts,
     }
     if instructions:
         payload["instructions"] = list(instructions)
-    if ui_mode is not None:
-        payload["ui_mode"] = ui_mode
-    if thinking_level is not None:
-        payload["thinking_level"] = thinking_level
     if project is not None:
         payload["project_id"] = project
     if project_name is not None:

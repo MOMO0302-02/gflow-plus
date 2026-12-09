@@ -22,7 +22,14 @@ from gflow_cli._cli_helpers import (
 )
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import BatchSubmissionResult, ProjectInfo
-from gflow_cli.api.image import Aspect, GenerateImageRequest, ImageRef, Model, aspect_choices
+from gflow_cli.api.image import (
+    Aspect,
+    GenerateImageRequest,
+    ImageRef,
+    ImageResolution,
+    Model,
+    aspect_choices,
+)
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import get_settings, parse_jitter_range
 from gflow_cli.data.models import OperationKind
@@ -79,6 +86,9 @@ def _prompt_hash(text: str) -> str:
 
 ALLOWED_ASPECT_RATIOS: tuple[str, ...] = tuple(aspect_choices())
 ALLOWED_MODELS: tuple[str, ...] = (
+    "nano3",
+    "nb3",
+    "nano-3",
     "nano2",
     "nano21",
     "nano2.1",
@@ -88,6 +98,7 @@ ALLOWED_MODELS: tuple[str, ...] = (
     "image4",
     "imagen4",
 )
+ALLOWED_RESOLUTIONS: tuple[str, ...] = tuple(r.value for r in ImageResolution)
 MIN_PROMPTS = 1
 MAX_PROMPTS = 50
 # Maximum prompts allowed in a manifest batch. Intentionally small to keep
@@ -129,7 +140,7 @@ def resolve_jitter_range(spec: str | None) -> tuple[float, float]:
         raise ConfigurationError(str(exc)) from None
 
 
-DEFAULT_MODEL = "nano2"
+DEFAULT_MODEL = "nano3"
 DEFAULT_COUNT = 1
 MAX_PROMPT_FILE_BYTES = 512 * 1024
 
@@ -155,6 +166,7 @@ class BatchPromptItem:
     tool: AppliedTool | None = None
     ref: str | None = None
     reference_entity: str | None = None
+    resolution: str | None = None
 
 
 _BATCH_REF = re.compile(r"batch:(0|[1-9][0-9]*)", re.ASCII)
@@ -344,8 +356,38 @@ def read_prompt_file(path: Path) -> tuple[ParsedPromptLine, ...]:
 
 
 _ALLOWED_PROMPT_KEYS: frozenset[str] = frozenset(
-    {"text", "aspect_ratio", "model", "count", "output_filename", "ref", "reference_entity"},
+    {
+        "text",
+        "aspect_ratio",
+        "model",
+        "count",
+        "output_filename",
+        "ref",
+        "reference_entity",
+        "resolution",
+    },
 )
+
+
+def _parse_batch_resolution(raw: object, model: str, idx: int) -> str | None:
+    """Validate optional manifest ``resolution`` (1k / 2k, NB3 only)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        msg = f"prompts[{idx}].resolution must be a string."
+        raise ConfigurationError(msg)
+    try:
+        parsed = ImageResolution.from_cli(raw)
+    except ValueError as exc:
+        msg = f"prompts[{idx}].resolution {raw!r} is invalid. Valid: {list(ALLOWED_RESOLUTIONS)!r}."
+        raise ConfigurationError(msg) from exc
+    if parsed is not None and Model.from_cli(model) is not Model.BELUGA_THINKING_MED:
+        msg = (
+            f"prompts[{idx}].resolution {parsed.value!r} is only supported by "
+            f"Nano Banana 3 (model 'nano3'), not {model!r}."
+        )
+        raise ConfigurationError(msg)
+    return parsed.value if parsed is not None else None
 
 
 def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
@@ -427,6 +469,7 @@ def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
                 "`gflow image i2i --ref <media id>`."
             )
             raise ConfigurationError(msg)
+    resolution = _parse_batch_resolution(p.get("resolution"), model, idx)
     return BatchPromptItem(
         text=text_raw,
         aspect_ratio=aspect_ratio,
@@ -436,6 +479,7 @@ def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
         index=idx,
         ref=ref,
         reference_entity=reference_entity,
+        resolution=resolution,
     )
 
 
@@ -475,6 +519,7 @@ def prompt_items_from_parsed(
     aspect_ratio: str,
     model: str,
     count: int,
+    resolution: str | None = None,
 ) -> tuple[BatchPromptItem, ...]:
     _validate_item_values(
         aspect_ratio=aspect_ratio,
@@ -482,6 +527,7 @@ def prompt_items_from_parsed(
         count=count,
         label="prompt",
     )
+    norm_res = _parse_batch_resolution(resolution, model, 0)
     return tuple(
         BatchPromptItem(
             text=item.text,
@@ -490,6 +536,7 @@ def prompt_items_from_parsed(
             count=count,
             output_filename=f"prompt_{item.prompt_index}",
             index=item.prompt_index,
+            resolution=norm_res,
         )
         for item in parsed
     )
@@ -502,6 +549,7 @@ def prompt_items_from_texts(
     model: str,
     count: int,
     source_label: str,
+    resolution: str | None = None,
 ) -> tuple[BatchPromptItem, ...]:
     _validate_prompt_count(len(prompts))
     _validate_item_values(
@@ -510,6 +558,7 @@ def prompt_items_from_texts(
         count=count,
         label="prompt",
     )
+    norm_res = _parse_batch_resolution(resolution, model, 0)
     items: list[BatchPromptItem] = []
     for index, text in enumerate(prompts):
         _validate_prompt_text(text, source_label=source_label, line_number=None)
@@ -521,6 +570,7 @@ def prompt_items_from_texts(
                 count=count,
                 output_filename=f"prompt_{index}",
                 index=index,
+                resolution=norm_res,
             ),
         )
     return tuple(items)
@@ -554,6 +604,7 @@ async def run_one_image_prompt(
         prompt=item.text,
         aspect=Aspect.from_cli(item.aspect_ratio),
         model=Model.from_cli(item.model),
+        resolution=ImageResolution.from_cli(item.resolution),
         original_prompt=item.original_prompt,
         tool=item.tool,
         # An image already in this run's project (`batch:N`, or a local file uploaded
@@ -989,6 +1040,7 @@ def parse_tsv_manifest(
     default_count: int = DEFAULT_COUNT,
     default_aspect_ratio: str = DEFAULT_ASPECT_RATIO,
     default_model: str = DEFAULT_MODEL,
+    default_resolution: str | None = None,
     source_label: str = "manifest.tsv",
 ) -> tuple[BatchPromptItem, ...]:
     """Parse an image batch TSV manifest.
@@ -1034,6 +1086,7 @@ def parse_tsv_manifest(
             line_number=line_number,
         )
 
+        norm_res = _parse_batch_resolution(default_resolution, model, len(items))
         items.append(
             BatchPromptItem(
                 text=prompt,
@@ -1042,6 +1095,7 @@ def parse_tsv_manifest(
                 count=count,
                 output_filename=f"prompt_{len(items)}",
                 index=len(items),
+                resolution=norm_res,
             ),
         )
 
@@ -1055,12 +1109,13 @@ def parse_json_manifest(
     default_count: int = DEFAULT_COUNT,
     default_aspect_ratio: str = DEFAULT_ASPECT_RATIO,
     default_model: str = DEFAULT_MODEL,
+    default_resolution: str | None = None,
 ) -> tuple[BatchPromptItem, ...]:
     """Parse a JSON manifest (already decoded) into BatchPromptItems.
 
     Each entry may specify: ``text`` (required), ``count``, ``aspect_ratio``,
-    ``model``, ``output_filename``. Missing optional fields fall back to
-    defaults before validation.
+    ``model``, ``resolution``, ``output_filename``. Missing optional fields fall
+    back to defaults before validation.
     """
     if not isinstance(data, list):
         msg = "JSON manifest must be a top-level array."
@@ -1076,6 +1131,7 @@ def parse_json_manifest(
             "count": default_count,
             "aspect_ratio": default_aspect_ratio,
             "model": default_model,
+            **({"resolution": default_resolution} if default_resolution is not None else {}),
             **entry,
         }
         items.append(parse_batch_item_dict(entry_with_defaults, idx))
@@ -1089,6 +1145,7 @@ def parse_manifest_file(
     default_count: int = DEFAULT_COUNT,
     default_aspect_ratio: str = DEFAULT_ASPECT_RATIO,
     default_model: str = DEFAULT_MODEL,
+    default_resolution: str | None = None,
 ) -> tuple[BatchPromptItem, ...]:
     """Read and parse a manifest file, dispatching on ``.json`` / ``.tsv`` extension."""
     if not path.is_file():
@@ -1111,6 +1168,7 @@ def parse_manifest_file(
             default_count=default_count,
             default_aspect_ratio=default_aspect_ratio,
             default_model=default_model,
+            default_resolution=default_resolution,
         )
     if suffix == ".tsv":
         return parse_tsv_manifest(
@@ -1118,6 +1176,7 @@ def parse_manifest_file(
             default_count=default_count,
             default_aspect_ratio=default_aspect_ratio,
             default_model=default_model,
+            default_resolution=default_resolution,
             source_label=path.name,
         )
     msg = f"Unsupported manifest format {suffix!r}. Use .json or .tsv."
@@ -1135,6 +1194,7 @@ def _to_request(item: BatchPromptItem) -> GenerateImageRequest:
         prompt=item.text,
         aspect=Aspect.from_cli(item.aspect_ratio),
         model=Model.from_cli(item.model),
+        resolution=ImageResolution.from_cli(item.resolution),
         count=item.count,
         original_prompt=item.original_prompt,
         tool=item.tool,

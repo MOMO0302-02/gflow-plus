@@ -37,6 +37,7 @@ from gflow_cli._cli_helpers import (
     _validate_project_id,
     apply_tool_option,
     default_project,
+    image_resolution_option,
     out_file_option,
     output_format_option,
     run_with_handlers,
@@ -45,6 +46,7 @@ from gflow_cli._cli_helpers import (
     spends_credits,
     thinking_level_option,
     tool_option,
+    validate_image_resolution_for_model,
     validate_t2i_flags,
 )
 from gflow_cli.api import routes
@@ -55,6 +57,7 @@ from gflow_cli.api.image import (
     Aspect,
     GenerateImageRequest,
     ImageRef,
+    ImageResolution,
     Model,
     ThinkingLevel,
     recorded_in_project,
@@ -825,6 +828,7 @@ _ui_mode_option = click.option(
 )
 @_ui_mode_option
 @thinking_level_option
+@image_resolution_option
 def t2i(  # NOSONAR
     prompts: tuple[str, ...],
     prompts_file: Path | None,
@@ -833,6 +837,7 @@ def t2i(  # NOSONAR
     jitter_spec: str | None,
     ui_mode: str | None,
     thinking_level: str | None,
+    resolution: str | None,
     model: str,
     aspect: str,
     count: int,
@@ -861,6 +866,8 @@ def t2i(  # NOSONAR
         output_format=output_format,
         ui_mode=ui_mode,
         thinking_level=thinking_level,
+        model=model,
+        resolution=resolution,
     )
 
     if not is_multi_prompt:
@@ -894,6 +901,7 @@ def t2i(  # NOSONAR
                     ),
                     ui_mode=UiMode(ui_mode) if ui_mode else None,
                     thinking_level=ThinkingLevel.from_cli(thinking_level),
+                    resolution=ImageResolution.from_cli(resolution),
                 ),
                 count=count,
                 out=out,
@@ -914,12 +922,7 @@ def t2i(  # NOSONAR
         return
 
     batch_prompts = _build_t2i_batch_prompts(
-        prompts,
-        prompts_file,
-        read_stdin,
-        aspect,
-        model,
-        count,
+        prompts, prompts_file, read_stdin, aspect, model, count, resolution
     )
     # --tool now works on the batch path too (PR2): apply each tool per prompt
     # before submission (sequential Gemini calls, never fatal). Validation of an
@@ -969,6 +972,7 @@ def _build_t2i_batch_prompts(
     aspect: str,
     model: str,
     count: int,
+    resolution: str | None = None,
 ) -> tuple[BatchPromptItem, ...]:
     """Build batch prompt items from whichever input source was given.
 
@@ -977,7 +981,9 @@ def _build_t2i_batch_prompts(
     try:
         if prompts_file is not None:
             parsed = read_prompt_file(prompts_file)
-            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
+            return prompt_items_from_parsed(
+                parsed, aspect_ratio=aspect, model=model, count=count, resolution=resolution
+            )
         if read_stdin:
             raw_stdin = sys.stdin.read(MAX_PROMPT_FILE_BYTES + 1)
             if len(raw_stdin) > MAX_PROMPT_FILE_BYTES:
@@ -989,13 +995,16 @@ def _build_t2i_batch_prompts(
                     msg,
                 )
             parsed = parse_prompt_lines(raw_stdin, source_label="--stdin")
-            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
+            return prompt_items_from_parsed(
+                parsed, aspect_ratio=aspect, model=model, count=count, resolution=resolution
+            )
         return prompt_items_from_texts(
             prompts,
             aspect_ratio=aspect,
             model=model,
             count=count,
             source_label="positional",
+            resolution=resolution,
         )
     except ConfigurationError as exc:
         raise _as_usage_error(exc) from exc
@@ -1422,7 +1431,7 @@ _BATCH_TITLE = "gflow-cli image batch"
         "TSV format (tab-separated): prompt[\\tcount[\\taspect_ratio[\\tmodel]]]\n"
         "  Lines starting with # or blank lines are skipped.\n\n"
         'JSON format: [{"text": "...", "count": 2, "aspect_ratio": "16:9", '
-        '"model": "nano2"}, ...]\n\n'
+        '"model": "nano3", "resolution": "2k"}, ...]\n\n'
         "\b\n"
         "Examples:\n"
         "  gflow image batch prompts.tsv\n"
@@ -1485,6 +1494,7 @@ _BATCH_TITLE = "gflow-cli image batch"
     default=None,
     help="Override transport strategy.",
 )
+@image_resolution_option
 def batch(
     manifest: Path,
     count: int,
@@ -1496,6 +1506,7 @@ def batch(
     profile: str | None,
     tool_specs: tuple[str, ...],
     transport: str | None,
+    resolution: str | None,
 ) -> None:
     """Run MANIFEST (JSON or TSV) through Flow's image generator."""
     try:
@@ -1504,6 +1515,7 @@ def batch(
             default_count=count,
             default_aspect_ratio=aspect,
             default_model=model,
+            default_resolution=resolution,
         )
         for row in prompts:
             if row.ref is not None:
@@ -1597,6 +1609,7 @@ class _I2IParams:
     instructions: tuple[AgentInstruction, ...] | None = None
     ui_mode: UiMode | None = None
     thinking_level: ThinkingLevel | None = None
+    resolution: ImageResolution | None = None
 
 
 @spends_credits(True)
@@ -1689,6 +1702,7 @@ class _I2IParams:
 )
 @_ui_mode_option
 @thinking_level_option
+@image_resolution_option
 def i2i(  # NOSONAR
     prompt: str,
     refs: tuple[str, ...],
@@ -1708,9 +1722,11 @@ def i2i(  # NOSONAR
     instructions: tuple[str, ...],
     ui_mode: str | None,
     thinking_level: str | None,
+    resolution: str | None,
     output_format: str = "table",
 ) -> None:
     """Generate image(s) from PROMPT + reference image(s) (image-to-image)."""
+    validate_image_resolution_for_model(model, resolution)
     if ui_mode == UiMode.CLASSIC.value and instructions:
         msg = "--ui-mode classic is incompatible with -i (instructions need the agentic UI)."
         raise click.UsageError(msg)
@@ -1750,6 +1766,7 @@ def i2i(  # NOSONAR
         ),
         ui_mode=UiMode(ui_mode) if ui_mode else None,
         thinking_level=ThinkingLevel.from_cli(thinking_level),
+        resolution=ImageResolution.from_cli(resolution),
     )
     is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
@@ -1842,6 +1859,7 @@ async def _run_i2i(
                 instructions=params.instructions,
                 ui_mode=params.ui_mode,
                 thinking_level=params.thinking_level,
+                resolution=params.resolution,
             )
 
             # Resolve @-mentions (entities → reference_entities, media → refs) and

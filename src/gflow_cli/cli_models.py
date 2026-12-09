@@ -60,7 +60,7 @@ def build_catalog() -> dict[str, Any]:
             # Only aliases the `--model` Choice accepts, mapped back to this model.
             "aliases": [a for a in _IMAGE_CLI_MODELS if image_api.Model.from_cli(a) is m],
             "ref_cap": image_api.reference_cap_for(m),
-            "default": m is image_api.Model.NARWHAL,
+            "default": m is image_api.Model.BELUGA_THINKING_MED,
         }
         for m in image_api.Model
     ]

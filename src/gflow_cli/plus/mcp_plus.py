@@ -35,14 +35,28 @@ _ImageAspect = Annotated[
     Field(
         description=(
             "Aspect ratio: 9:16 (portrait), 16:9, 1:1, 4:3 or 3:4; also 2:3, 3:2, 4:5, 5:4, "
-            "21:9, 1:4, 4:1, 1:8 or 8:1 with model nano2 (Flow locks Nano Banana 2.1 for them)."
+            "21:9, 1:4, 4:1, 1:8 or 8:1 with model nano3 or nano2."
         )
     ),
 ]
 _VideoAspect = Annotated[str, Field(description="Aspect ratio: 9:16 (portrait) or 16:9.")]
 _ImageModel = Annotated[
     str,
-    Field(description="Image model alias: nano2, nano-pro, imagen4 or nano2-lite (gflow models)."),
+    Field(
+        description=(
+            "Image model alias: nano3 (Nano Banana 3, default, up to 14 refs, 1k/2k), "
+            "nano2 (Nano Banana 2.1), nano-pro (retiring 2026-12-22), nano2-lite or imagen4 "
+            "(gflow models)."
+        )
+    ),
+]
+_ImageResolution = Annotated[
+    str | None,
+    Field(description="Native image resolution for Nano Banana 3: '1k' or '2k' (default 1k)."),
+]
+_ThinkingLevel = Annotated[
+    str | None,
+    Field(description="Image thinking level: 'low', 'medium', or 'high' (default model setting)."),
 ]
 _VideoModel = Annotated[
     str,
@@ -178,8 +192,10 @@ async def gflow_plus_submit_image(
     prompt: str,
     *,
     aspect: _ImageAspect = "9:16",
-    model: _ImageModel = "nano2",
+    model: _ImageModel = "nano3",
     count: int = 1,
+    resolution: _ImageResolution = None,
+    thinking_level: _ThinkingLevel = None,
     ref_paths: Annotated[
         list[str] | None,
         Field(description="Local reference image paths; given, the job is image-to-image."),
@@ -204,20 +220,19 @@ async def gflow_plus_submit_image(
         "model": model,
         "count": count,
     }
-    if ref_paths:
-        payload["ref_paths"] = ref_paths
-    if reference_entities:
-        payload["reference_entities"] = reference_entities
-    if reference_entity_names:
-        payload["reference_entity_names"] = reference_entity_names
-    if outputs["output_file"]:
-        payload["output_file"] = outputs["output_file"]
-    if outputs["out_dir"]:
-        payload["out_dir"] = outputs["out_dir"]
-    if project_id:
-        payload["project_id"] = project_id
-    if project_name:
-        payload["project_name"] = project_name
+    for key, val in (
+        ("resolution", resolution),
+        ("thinking_level", thinking_level),
+        ("ref_paths", ref_paths or None),
+        ("reference_entities", reference_entities or None),
+        ("reference_entity_names", reference_entity_names or None),
+        ("output_file", outputs["output_file"] or None),
+        ("out_dir", outputs["out_dir"] or None),
+        ("project_id", project_id or None),
+        ("project_name", project_name or None),
+    ):
+        if val is not None:
+            payload[key] = val
 
     task_type = "i2i" if ref_paths else "t2i"
     try:
@@ -361,9 +376,11 @@ async def gflow_plus_submit_batch(
         Field(
             description=(
                 'Items to run. Each is {"kind": "image"|"video"|"upscale_image"|"upscale_video"|'
-                '"upscale"|"extend_video", ...}. Reference earlier items via "job:<label>" in '
+                '"upscale"|"extend_video", ...}. Image items default to model="nano3" and accept '
+                'optional resolution ("1k"|"2k", nano3 only) and thinking_level ("low"|"medium"|'
+                '"high"). Reference earlier items via "job:<label>" in '
                 "start_image/end_image/ref_paths/reference_images/reference_videos/media_id, e.g. "
-                '[{"kind":"image","label":"kf1","prompt":"..."}, '
+                '[{"kind":"image","label":"kf1","prompt":"...","resolution":"2k"}, '
                 '{"kind":"video","label":"v1","prompt":"...","start_image":"job:kf1"}].'
             )
         ),
