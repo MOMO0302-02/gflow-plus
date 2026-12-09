@@ -46,7 +46,7 @@ from gflow_cli.auth import verification
 from gflow_cli.cli_data import collect_usage_stats
 from gflow_cli.cli_image import lookup_project_in_catalog
 from gflow_cli.cli_instructions import classify_refs
-from gflow_cli.config import UiMode, get_settings
+from gflow_cli.config import UiMode, get_settings, resolve_allowed_output_dirs
 from gflow_cli.data.models import AssetKind, AssetLookup
 from gflow_cli.data.queries import list_projects
 from gflow_cli.data.repository import DataRepository, verified_local_path
@@ -699,15 +699,17 @@ def _bad_param(title: str, detail: str) -> dict[str, Any]:
 
 
 def _confine_to_output_dir(value: str) -> Path:
-    """Resolve a caller-supplied path and require it to stay inside the output directory.
+    """Resolve a caller-supplied path and require it to stay inside allowed output directories.
 
     MCP callers may be driven by untrusted content, so ``output`` / ``out_dir`` must not be
-    able to write outside ``settings.output_dir``. Relative values are taken relative to it.
+    able to write outside ``settings.output_dir`` (or ``GFLOW_CLI_ALLOWED_OUTPUT_DIRS``).
+    Relative values are taken relative to ``settings.output_dir``.
     Raises ``ValueError`` for escapes (``..``, absolute paths elsewhere, symlinks out).
     """
-    base = get_settings().output_dir.resolve()
+    roots = resolve_allowed_output_dirs(get_settings())
+    base = roots[0]
     candidate = (base / Path(value)).resolve()  # absolute `value` replaces base; checked below
-    if not candidate.is_relative_to(base):
+    if not any(candidate.is_relative_to(root) for root in roots):
         raise ValueError(
             f"path {value!r} is outside the configured output directory; pass a path relative to it"
         )
@@ -715,14 +717,14 @@ def _confine_to_output_dir(value: str) -> Path:
 
 
 def _confined_output_file(output: str) -> str | dict[str, Any]:
-    """``output`` resolved inside the output dir, or the 400 envelope refusing it."""
+    """``output`` resolved inside an allowed output dir, or the 400 envelope refusing it."""
     try:
         path = _confine_to_output_dir(output)
     except ValueError as exc:
         return _bad_param("Invalid Output", str(exc))
     # Mirrors the CLI's dir_okay=False: the file would land inside it, unrecorded (#1114).
-    # The output dir itself counts even before it exists ("" or ".").
-    if path.is_dir() or path == get_settings().output_dir.resolve():
+    # Any allowed output root itself counts even before it exists ("" or ".").
+    if path.is_dir() or path in resolve_allowed_output_dirs(get_settings()):
         return _bad_param("Invalid Output", f"Output '{output}' is a directory, not a file.")
     return str(path)
 
@@ -1594,14 +1596,15 @@ async def gflow_list_tools() -> dict[str, Any]:
     ),
 )
 @_guarded
-async def gflow_list_models() -> dict[str, Any]:
+async def gflow_list_models(*, compact: bool = False) -> dict[str, Any]:
     """Return the model catalog (``cli_models.build_catalog``), the MCP twin of
     ``gflow models --json`` (#883). Built from the enums the generate tools use, so
-    every alias it lists is accepted back as ``model``.
+    every alias it lists is accepted back as ``model``. Pass ``compact=True`` for a
+    token-lean summary omitting alias lists and wire codes.
     """
     from gflow_cli.cli_models import build_catalog
 
-    return build_catalog()
+    return build_catalog(compact=compact)
 
 
 @server.tool(
@@ -1822,11 +1825,21 @@ async def gflow_download_media(
         safe_out_dir = _confine_to_output_dir(out_dir) if out_dir else None
     except ValueError as exc:
         return _bad_param("Invalid out_dir", str(exc))
-    result = await download_media(
-        media_id=media_id,
-        profile=profile,
-        out_dir=safe_out_dir,
-    )
+    from gflow_cli.plus.pool.media_recovery import download_media_via_pool
+    from gflow_cli.services import media_recovery as _media_recovery_mod
+
+    if download_media is _media_recovery_mod.download_media:
+        result = await download_media_via_pool(
+            media_id=media_id,
+            profile=profile,
+            out_dir=safe_out_dir,
+        )
+    else:
+        result = await download_media(
+            media_id=media_id,
+            profile=profile,
+            out_dir=safe_out_dir,
+        )
     return {
         "status": "ok",
         "media_id": result.media_id,

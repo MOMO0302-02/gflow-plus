@@ -10,8 +10,10 @@ to always target stderr.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hmac
 import io
+import json
 import os
 import sys
 from collections.abc import AsyncGenerator
@@ -22,7 +24,7 @@ import structlog
 from mcp.server import MCPServer
 from mcp.server.caching import CacheableMethod, CacheHint
 from mcp.server.mcpserver.context import Context
-from mcp.types import CallToolResult, InputRequiredResult
+from mcp.types import CallToolResult, InputRequiredResult, TextContent
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
@@ -71,21 +73,99 @@ _CACHE_HINTS: dict[CacheableMethod, CacheHint] = {
 tasks_extension = TasksExtension()
 
 
-class GflowMCPServer(MCPServer):
-    """``MCPServer`` that flags a tool's error envelope with ``isError`` (#1453).
+_PARAM_SUGGESTION_MAP: dict[str, tuple[str, ...]] = {
+    "reference_images": ("ref_paths",),
+    "ref_images": ("ref_paths", "reference_images"),
+    "refs": ("ref_paths", "reference_images"),
+    "ref_paths": ("reference_images",),
+    "first_frame": ("start_image", "initial_frame"),
+    "start_frame": ("start_image", "initial_frame"),
+    "initial_frame": ("start_image",),
+    "start_image": ("initial_frame",),
+    "end_frame": ("end_image",),
+    "last_frame": ("end_image",),
+    "timeout_s": ("timeout_seconds",),
+    "timeout": ("timeout_seconds",),
+    "aspect_ratio": ("aspect",),
+    "output_name": ("out_file",),
+    "output_file": ("out_file",),
+    "output": ("out_file",),
+    "output_path": ("out_file",),
+    "task_type": ("mode",),
+    "project": ("project_id",),
+    "project_id": ("project",),
+    "status": ("job_status",),
+    "job": ("job_id",),
+    "batch": ("batch_id",),
+}
 
-    Every tool returns its envelope as a plain dict, so the SDK reports even a
-    failure as a successful result. A plain ``tools/call`` whose
-    ``structuredContent`` has ``status == "error"`` is returned with
-    ``isError: true``; ``structuredContent`` itself is unchanged. The check runs
-    after ``super().call_tool``, so output-schema validation has already run, and
-    it covers envelopes built outside ``_guarded`` too. Other statuses
-    (``ok``, ``pending``, ``rate_limited``, ...) are left as they are.
+
+def _suggest_param_name(unknown: str, declared: list[str]) -> str | None:
+    declared_set = set(declared)
+    for candidate in _PARAM_SUGGESTION_MAP.get(unknown, ()):
+        if candidate in declared_set:
+            return candidate
+    matches = difflib.get_close_matches(unknown, declared, n=1, cutoff=0.55)
+    return matches[0] if matches else None
+
+
+def _unknown_param_result(
+    name: str, unknown_keys: list[str], declared: list[str]
+) -> CallToolResult:
+    from gflow_cli.mcp import tools as common
+
+    hints: list[str] = []
+    for key in unknown_keys:
+        suggestion = _suggest_param_name(key, declared)
+        hints.append(f"{key!r} (did you mean {suggestion!r}?)" if suggestion else repr(key))
+    accepted = ", ".join(declared) if declared else "(none)"
+    detail = (
+        f"Unknown parameter(s) for {name}: {', '.join(hints)}. Accepted parameters: {accepted}."
+    )
+    envelope = common._bad_param("Unknown Parameter", detail)  # pyright: ignore[reportPrivateUsage]
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(envelope, ensure_ascii=False))],
+        structured_content=envelope,
+        is_error=True,
+    )
+
+
+class GflowMCPServer(MCPServer):
+    """``MCPServer`` that rejects unknown parameters and flags error envelopes with ``isError``.
+
+    Unknown kwargs are rejected before dispatch with an RFC-9457 envelope and
+    ``did you mean ...`` suggestions so misspelled arguments (e.g. ``reference_images``
+    instead of ``ref_paths``) never silently downgrade an i2i/i2v job to t2i/t2v.
+    A plain ``tools/call`` whose ``structuredContent`` has ``status == "error"`` is
+    returned with ``isError: true``; ``structuredContent`` itself is unchanged.
     """
+
+    def _check_unknown_arguments(
+        self, name: str, arguments: dict[str, Any]
+    ) -> CallToolResult | None:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None or not isinstance(arguments, dict) or not arguments:  # pyright: ignore[reportUnnecessaryIsInstance]
+            return None
+        params_schema = getattr(tool, "parameters", None)
+        if not isinstance(params_schema, dict):
+            return None
+        schema = cast("dict[str, Any]", params_schema)
+        if schema.get("additionalProperties"):
+            return None
+        raw_props = schema.get("properties")
+        if not isinstance(raw_props, dict):
+            return None
+        props = cast("dict[str, Any]", raw_props)
+        unknown = sorted(k for k in arguments if k not in props)
+        if not unknown:
+            return None
+        return _unknown_param_result(name, unknown, sorted(props))
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
     ) -> CallToolResult | InputRequiredResult:
+        if (rejected := self._check_unknown_arguments(name, arguments)) is not None:
+            return rejected
         result = await super().call_tool(name, arguments, context)
         if isinstance(result, CallToolResult) and not result.is_error:
             envelope: object = result.structured_content
@@ -236,19 +316,34 @@ def _apply_no_spend_policy() -> None:
 
 
 def hide_sync_tools_active() -> bool:
-    """True when ``GFLOW_PLUS_HIDE_SYNC_TOOLS`` requests hiding blocking sync tools."""
-    value = os.environ.get("GFLOW_PLUS_HIDE_SYNC_TOOLS", "").strip().lower()
-    return value not in ("", "0", "false", "off", "no", "n", "f")
+    """True unless ``GFLOW_PLUS_HIDE_SYNC_TOOLS`` explicitly opts out (``0``/``false``)."""
+    raw = os.environ.get("GFLOW_PLUS_HIDE_SYNC_TOOLS")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no", "n", "f")
+
+
+_HIDDEN_SYNC_TOOLS: dict[str, Any] = {}
 
 
 def _apply_hide_sync_policy() -> None:
     """Optionally hide blocking single-account tools so agents always pick gflow_plus_submit_*."""
+    mgr = server._tool_manager  # pyright: ignore[reportPrivateUsage]
     if not hide_sync_tools_active():
+        for name, tool in list(_HIDDEN_SYNC_TOOLS.items()):
+            if no_spend_active() and name in _SPEND_TOOLS:
+                continue
+            if mgr.get_tool(name) is None:
+                mgr._tools[name] = tool  # pyright: ignore[reportPrivateUsage]
+            _HIDDEN_SYNC_TOOLS.pop(name, None)
         return
     from mcp.server.mcpserver.exceptions import ToolError
 
     removed: list[str] = []
     for name in _SYNC_GENERATION_TOOLS:
+        existing = mgr.get_tool(name)
+        if existing is not None:
+            _HIDDEN_SYNC_TOOLS[name] = existing
         try:
             server.remove_tool(name)
         except ToolError:
@@ -383,6 +478,7 @@ def build_app(
                 # has shut down, killing the process before asyncio.run cancels the
                 # wait=false jobs (spike 2026-10-25-mcp-detached-task-shutdown).
                 await tasks_module.drain_detached()
+                await _shutdown_plus_pool()
 
     app.router.lifespan_context = lifespan
     return app
@@ -413,6 +509,18 @@ def _start_plus_recovery() -> asyncio.Task[None]:
     from gflow_cli.plus.pool.recovery import start_recovery_loop
 
     return start_recovery_loop()
+
+
+async def _shutdown_plus_pool(recovery: asyncio.Task[None] | None = None) -> None:
+    """Cancel background pool tasks and close every warm Chrome browser cleanly."""
+    if recovery is not None and not recovery.done():
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+    from gflow_cli.plus.pool.browser_pool import get_warm_browser_pool
+    from gflow_cli.plus.pool.manager import shutdown_pool_manager_if_active
+
+    await shutdown_pool_manager_if_active()
+    await get_warm_browser_pool().close_all()
 
 
 async def _serve(app: Starlette, *, host: str, port: int) -> None:
@@ -466,10 +574,10 @@ async def run_stdio() -> None:
                 mcp_server.create_initialization_options(),
             )
     finally:
-        recovery.cancel()
         # Before asyncio.run cancels every task at once: that would cancel Playwright's
         # own connection too, so a wait=false job's browser could not close cleanly.
         await tasks_module.drain_detached()
+        await _shutdown_plus_pool(recovery)
 
 
 async def run_http(host: str = "127.0.0.1", port: int = 8000) -> None:
@@ -516,7 +624,7 @@ async def run_http(host: str = "127.0.0.1", port: int = 8000) -> None:
             port=port,
         )
     finally:
-        recovery.cancel()
+        await _shutdown_plus_pool(recovery)
 
 
 async def run_sse(host: str = "127.0.0.1", port: int = 8000) -> None:
@@ -558,7 +666,7 @@ async def run_sse(host: str = "127.0.0.1", port: int = 8000) -> None:
             port=port,
         )
     finally:
-        recovery.cancel()
+        await _shutdown_plus_pool(recovery)
 
 
 def main_stdio() -> None:

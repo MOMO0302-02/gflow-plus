@@ -40,19 +40,29 @@ async def mcp_guide() -> str:
     generate-tool sections are replaced by an explanation instead of steering
     agents into unknown-tool protocol errors.
     """
-    from gflow_cli.mcp.server import no_spend_active
+    from gflow_cli.mcp.server import hide_sync_tools_active, no_spend_active
+    from gflow_cli.plus.mcp_plus import PLUS_SPEND_TOOLS
 
     if no_spend_active():
-        return """\
+        plus_list = ", ".join(f"`{name}`" for name in PLUS_SPEND_TOOLS)
+        return f"""\
 # gflow-cli MCP Agent Guide (no-spend mode)
 
-This server runs in NO-SPEND mode: the credit-spending tools
-(`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`) are NOT registered and any
+This server runs in NO-SPEND mode: the credit-spending tools ({plus_list},
+`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`) are NOT registered and any
 call to them fails as an unknown tool. Do not attempt generation or paid upscaling; tell the
-user to restart the server without --no-spend / GFLOW_MCP_NO_SPEND to enable
-it.
+user to restart the server without --no-spend / GFLOW_MCP_NO_SPEND to enable it.
 
 Available tools:
+
+### gflow_plus_health / gflow_plus_pool_status
+Inspect cached multi-account health, credits, cooldowns, and active jobs (0 credits).
+
+### gflow_plus_job_status / gflow_plus_list_batches / gflow_plus_progress / gflow_plus_list_media
+Inspect pool jobs, discover recent batches, read SQL progress/ETA, and search local catalog media.
+
+### gflow_plus_recover_media / gflow_download_media
+Recover an already-generated image or video at 0 credits using the warm browser pool.
 
 ### gflow_auth_status
 Credit-free, non-interactive Flow session probe.
@@ -71,53 +81,82 @@ List the models `model` accepts, with aliases, reference caps, durations and `re
 1. **Use tools, not shell commands.** Do NOT run `gflow ...` via the terminal.
 2. **Generation is disabled here by operator choice.** Do not work around it.
 """
-    return """\
+
+    sync_section = ""
+    if not hide_sync_tools_active():
+        sync_section = """
+### Legacy single-account blocking tools (`GFLOW_PLUS_HIDE_SYNC_TOOLS=0`)
+- `gflow_generate_image`: single-account blocking image generation (`reference_images`, `out_file`).
+- `gflow_generate_video`: single-account blocking video generation
+  (`initial_frame`, `reference_images`, `out_file`).
+- Prefer the non-blocking `gflow_plus_*` pool tools above to avoid 50s MCP client timeouts.
+"""
+    return f"""\
 # gflow-cli MCP Agent Guide
 
-You have access to the following tools for generating media via Google Flow:
+Use the non-blocking **`gflow_plus_*`** multi-account pool tools for all media generation,
+upscaling, and video extension — every submit returns in milliseconds with a `job_id` or
+`batch_id` and executes in per-profile background lanes (never hitting 50s MCP timeouts).
 
-## Available Tools
+## Primary Pool Tools (`gflow_plus_*`)
 
-### gflow_generate_image
-Generate images using Google Flow's image models.
-- **Models:** nano3 (Nano Banana 3, default, up to 14 refs, native 1k/2k resolution),
-  nano2 (Nano Banana 2.1, up to 10 refs; `nano2.1` also accepted), nano2-lite
-  (Nano Banana 2 Lite), nano-pro (Nano Banana Pro, retiring 2026-12-22), image4
-  (Imagen 4, no longer in Flow's menu)
-- **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4; on flow.google.com also 2:3, 3:2, 4:5, 5:4,
-  21:9, 1:4, 4:1, 1:8, 8:1 (nano3 or nano2 only)
-- **Resolution:** `1k` or `2k` (native output resolution, nano3 only; omit for default 1k)
-- **Thinking level:** `low`, `medium`, or `high` (omit to keep Flow's default)
-- **Count:** 1-4 images per call
+### gflow_plus_submit_image
+Submit an image generation job (t2i or i2i) into the multi-account pool.
+- **Models:** `nano3` (Nano Banana 3, default, up to 14 refs, native `1k`/`2k` resolution),
+  `nano2` (Nano Banana 2.1, up to 10 refs), `nano2-lite`, `nano-pro` (retiring 2026-12-22)
+- **Aspects:** `1:1`, `9:16`, `16:9`, `4:3`, `3:4`; on flow.google.com also `2:3`, `3:2`, `4:5`,
+  `5:4`, `21:9`, `1:4`, `4:1`, `1:8`, `8:1` (`nano3` or `nano2` only)
+- **Key params:** `ref_paths` (local image paths for i2i), `resolution` (`1k`/`2k`, `nano3` only),
+  `thinking_level` (`low`/`medium`/`high`), `out_file`, `fail_if_unhealthy`
 
-### gflow_generate_video
-Generate videos using Google's Veo model.
-- **Modes:** t2v (text-to-video), i2v (image-to-video), r2v (reference-to-video)
-- **Aspects:** 9:16 (portrait), 16:9 (landscape)
-- **Note:** i2v requires `initial_frame`; r2v requires `reference_images`
+### gflow_plus_submit_video
+Submit a video generation job (`t2v`, `i2v`, or `r2v`) into the multi-account pool.
+- **Modes:** `t2v` (text-to-video), `i2v` (requires `start_image`, optional `end_image`),
+  `r2v` (requires `reference_images`, `reference_videos`, or `reference_entities`)
+- **Aspects:** `9:16` (portrait), `16:9` (landscape)
+- **Key params:** `model` (default `omni-1.2-flash`), `duration`, `resolution` (`360p`/`720p`),
+  `strip_audio` (remux `reference_videos` without audio), `out_file`, `max_credits`
+
+### gflow_plus_submit_batch
+Submit a list, JSON `manifest_path`, or `job:<label>` dependency DAG of image/video/upscale/extend
+items. Pass `dry_run=true` to validate items, DAG edges, `skip_if_exists` count, and pool health
+without queueing.
+
+### gflow_plus_wait_jobs / gflow_plus_job_status / gflow_plus_cancel_job / gflow_plus_retry_job
+- `gflow_plus_wait_jobs`: bounded wait (<= 35s, default 25s, `include_jobs='active'` token-lean).
+- `gflow_plus_job_status`: non-blocking lookup by `job_id`, `job_ids`, `batch_id`, or recent list.
+- `gflow_plus_cancel_job`: atomically cancel a queued `job_id`, `job_ids`, or entire `batch_id`.
+- `gflow_plus_retry_job`: safely re-submit failed/cancelled jobs (`job_id`, `job_ids`, `batch_id`,
+  or `label` LIKE pattern); skips `may_have_spent` / already-superseded jobs by default.
+
+### gflow_plus_health / gflow_plus_pool_status / gflow_plus_profile_control
+- `gflow_plus_health`: instant cached check (`refresh=false` default; pass `refresh='stale'` or
+  `refresh=true` to probe Flow, `compact=true` for lean output).
+- `gflow_plus_profile_control`: `clear_cooldown`, `refresh`, `renew`, `prune`, `exclude`,
+  `include`, `set-active`, `set_proxy`, `clear_proxy`, `set_sticky_project`, `clear_sticky_project`,
+  `close_browser`.
+
+### gflow_plus_list_batches / gflow_plus_progress / gflow_plus_list_media / gflow_plus_recover_media
+- Discover batches, read indexed SQL progress (`since_hours`), search cross-account media, and
+  recover already-generated assets at 0 credits via the warm browser pool.
+{sync_section}
+## Shared Inspection Tools
 
 ### gflow_auth_status
-Credit-free, non-interactive Flow session probe — call it before a generate
-tool to fail fast on expired auth. Its `wire` field says whether credit reads
-work without a browser (`accepted`) or why not. Login itself is CLI-only.
+Credit-free, non-interactive Flow session probe — call it before generating to fail fast on expired
+auth. Login itself is CLI-only.
 
-### gflow_list_projects
-Browse the local project catalog.
-
-### gflow_list_tools
-List available gflow prompt tools (name, title, description, category).
-
-### gflow_list_models
-List the models `model` accepts, with aliases, reference caps, durations and `retires_on`
-(the date Flow retires a video model, or null). Prefer a model whose `retires_on` is null.
+### gflow_list_projects / gflow_list_tools / gflow_list_models
+Browse projects, list prompt tools, and inspect the model catalog (`compact=true` supported).
 
 ## Important Rules
 1. **Use tools, not shell commands.** Do NOT run `gflow image t2i ...` via the terminal.
-2. **One generation at a time.** The rate limiter allows bursts of 8 but throttles sustained use.
-3. **Check auth first.** If a tool returns an auth error, advise the user to
-   run `gflow auth login --browser chrome`.
-4. **Credits cost money.** Always confirm with the user before generating,
-   especially video (20 credits each).
+2. **Use `gflow_plus_*` async submit + `gflow_plus_wait_jobs`.** Never guess parameter names —
+   unknown parameters are rejected with suggestions.
+3. **Check auth / health first.** If a tool reports an auth error, advise the user to run
+   `gflow auth login --browser chrome`.
+4. **Credits cost money.** Always confirm with the user before generating, especially video
+   (20 credits each).
 """
 
 

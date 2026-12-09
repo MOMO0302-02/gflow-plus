@@ -400,6 +400,14 @@ class Settings(BaseSettings):
         default_factory=paths.default_output_dir,
         description="Where generated assets land (local storage).",
     )
+    allowed_output_dirs: str = Field(
+        default="",
+        description=(
+            "Optional semicolon- or comma-separated list of additional allowed root directories "
+            "for MCP output confinement (e.g. 'D:\\cnshopper;D:\\cnfigures'). "
+            "GFLOW_CLI_OUTPUT_DIR is always included. Override via GFLOW_CLI_ALLOWED_OUTPUT_DIRS."
+        ),
+    )
 
     # --- exit codes (#1202) ---------------------------------------------------
     exit_codes: str | None = Field(
@@ -816,6 +824,10 @@ class Settings(BaseSettings):
     def resolved_db_path(self) -> Path:
         return self.db_path or paths.database_path(self.home)
 
+    def resolved_allowed_output_dirs(self) -> tuple[Path, ...]:
+        """Allowed output roots for MCP path confinement (``output_dir`` always first)."""
+        return resolve_allowed_output_dirs_from_parts(self.output_dir, self.allowed_output_dirs)
+
     def profile_subdir(self, name: str) -> Path:
         return paths.profile_subdir(self.home, name)
 
@@ -824,6 +836,30 @@ class Settings(BaseSettings):
 
     def user_tools_dir(self) -> Path:
         return paths.user_tools_dir(self.home)
+
+
+def resolve_allowed_output_dirs_from_parts(
+    output_dir: Path | str, allowed_output_dirs: str | None = None
+) -> tuple[Path, ...]:
+    """Parse ``output_dir`` plus optional ``;``/``,``-separated extra allowed roots."""
+    roots: list[Path] = [Path(output_dir).resolve()]
+    if isinstance(allowed_output_dirs, str) and allowed_output_dirs.strip():
+        for raw in re.split(r"[;,]", allowed_output_dirs):
+            part = raw.strip()
+            if part:
+                resolved = Path(part).resolve()
+                if resolved not in roots:
+                    roots.append(resolved)
+    return tuple(roots)
+
+
+def resolve_allowed_output_dirs(settings: Any) -> tuple[Path, ...]:
+    """Resolve allowed output roots from a ``Settings`` object or a test stub."""
+    if isinstance(settings, Settings):
+        return settings.resolved_allowed_output_dirs()
+    return resolve_allowed_output_dirs_from_parts(
+        settings.output_dir, getattr(settings, "allowed_output_dirs", None)
+    )
 
 
 @lru_cache(maxsize=1)
