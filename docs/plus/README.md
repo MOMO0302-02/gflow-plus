@@ -26,21 +26,23 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 
 | 工具 | 用途 | 花积分 |
 |---|---|---|
-| `gflow_plus_health` | 各账号健康、余额、冷却、推荐车道；`refresh=false` 只读缓存 | 否 |
-| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数 + 各出口当前自适应并发上限与退避倍率，不联网 | 否 |
-| `gflow_plus_progress` | 只读 SQL 进度报告（不受 500 条上限限制）：按批次或标签 LIKE 模式查全量状态计数、Top 失败原因、单号 15/60 分钟吞吐与中位耗时、总 ETA、运行中任务与阶段 | 否 |
-| `gflow_plus_submit_image` | 提交一张图（有 `ref_paths` 为 i2i，否则 t2i），默认 `9:16`、`nano2` | 图片 0 积分 |
-| `gflow_plus_submit_video` | 提交一条视频（t2v / i2v / r2v，按输入自动判断），默认 `9:16`、`omni-1.2-flash`；`max_credits` 设上限 | 是 |
+| `gflow_plus_health` | 各账号健康、余额、冷却、推荐车道；默认 `refresh=false` 只读缓存（不驱逐热浏览器），可选 `"stale"` 只刷过期缓存或 `true` 强制刷新，支持 `compact=true` | 否 |
+| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数 + 各出口当前自适应并发上限与退避倍率，不联网；支持 `compact=true` 精简输出 | 否 |
+| `gflow_plus_progress` | 只读 SQL 进度报告（不受 500 条上限限制）：按 `batch_id`、`label` LIKE 模式或 `since_hours` 时间窗口查全量状态计数、Top 失败原因、单号 15/60 分钟吞吐与中位耗时、总 ETA、运行中任务与阶段 | 否 |
+| `gflow_plus_list_batches` | 按时间倒序列出最近批次及各状态汇总计数（单条索引 SQL `GROUP BY`，支持 `limit` / `status` 过滤） | 否 |
+| `gflow_plus_submit_image` | 提交一张图（有 `ref_paths` 为 i2i，否则 t2i），默认 `9:16`、`nano3`（支持 `resolution` `1k`/`2k`、`thinking_level`、14 张参考图、`fail_if_unhealthy`） | 图片 0 积分 |
+| `gflow_plus_submit_video` | 提交一条视频（t2v / i2v / r2v，按输入自动判断），默认 `9:16`、`omni-1.2-flash`；支持 `resolution`（Omni `360p`/`720p`）、`reference_videos`、`strip_audio`、`max_credits`、`fail_if_unhealthy` | 是 |
 | `gflow_plus_submit_upscale` | 非阻塞提交图片（2k/4k）或视频（1080p/720p/270p/4k）放大，自动路由到归属账号并复用热浏览器 | 视频 4k 是 |
 | `gflow_plus_submit_extend` | 非阻塞提交单段视频续拍，自动路由到归属账号，绝不跨账号重试 | 是 |
-| `gflow_plus_submit_batch` | 一次提交多条图片/视频/放大/续拍，支持 `job:<label>` 批内依赖串联和显式 `depends_on` | 视内容 |
-| `gflow_plus_wait_jobs` | 等任务完成，最多 35 秒一次；返回状态计数和每条的结果（`output_paths`、`media_id`、账号、`duration`）或错误。视频的 `duration` 读自生成的 MP4 文件本身，是实际秒数 | 否 |
-| `gflow_plus_job_status` | 单个任务、整批或最近任务的交付记录（批量/列表默认精简回包，`verbose=true` 返回完整尝试日志） | 否 |
-| `gflow_plus_cancel_job` | 取消还在排队的任务；已经在跑的停不下来 | 否 |
-| `gflow_plus_retry_job` | 重跑单个失败/已取消任务或整批失败项（`may_have_spent=true` 或 `indeterminate` 默认拒跑，需显式 `force_spent=true`） | 是 |
-| `gflow_plus_profile_control` | 清除冷却与 AIMD 退避、无头续期登录态、临时禁用/恢复账号、原子切换启用账号集合（`set-active` / `set_active`）、运行时绑定/解绑单账号代理（`set_proxy`/`clear_proxy`）、清除粘性项目（`clear_sticky_project`）、关闭空闲热浏览器 | 否 |
+| `gflow_plus_submit_batch` | 一次提交多条图片/视频/放大/续拍（支持 `items` 或 `manifest_path` 读盘、`dry_run=true` 预检、`fail_if_unhealthy`、`job:<label>` 批内依赖串联与显式 `depends_on`） | 视内容 |
+| `gflow_plus_wait_jobs` | 等任务完成，最多 35 秒一次；默认 `include_jobs="active"` 精简轮询回包（可选 `"failed"`/`"all"`/`"none"`），返回状态计数、每条结果（`output_paths`、`media_id`、账号、MP4 实测 `duration`）与异常池 `pool_warning` | 否 |
+| `gflow_plus_job_status` | 单个任务、多个 `job_ids`、整批或最近任务的交付记录（批量/列表默认精简回包，`verbose=true` 返回完整尝试日志） | 否 |
+| `gflow_plus_cancel_job` | 原子取消还在排队的单个 `job_id`、多个 `job_ids` 或整批 `batch_id`；已经在跑的停不下来 | 否 |
+| `gflow_plus_retry_job` | 重跑单个失败/已取消任务、多个 `job_ids`、按 `label` 过滤或整批失败项（已重试项自动记录 `superseded_by` 防重复双扣，`may_have_spent=true` 或 `indeterminate` 默认拒跑，支持 `skip_if_exists`） | 是 |
+| `gflow_plus_recover_media` | 0 积分恢复已生成但未落盘的图片或视频：走账号池热浏览器与车道锁（不撞 `ProfileLockedError`），传 `job_id` 时自动回查并更新 `plus_jobs` 为 `succeeded` | 否 |
+| `gflow_plus_profile_control` | 清除冷却与 AIMD 退避、单号刷新余额（`refresh`）、无头续期登录态（`renew`）、临时禁用/恢复账号、原子切换启用账号集合（`set-active` / `set_active`）、绑定/解绑单账号代理（`set_proxy`/`clear_proxy`）、设置/清除粘性项目（`set_sticky_project`、`clear_sticky_project` 支持 `"*"`）、清理未知旧账号（`prune`）、关闭空闲热浏览器 | 否 |
 | `gflow_plus_sync_accounts` | 升级或切换 `GFLOW_CLI_HOME` 后同步已登录账号：自动探测系统默认目录或指定备份目录导入缺失账号、延续默认账号、清理 `plus_state.db` 孤儿记录并刷新余额 | 否 |
-| `gflow_plus_list_media` | 跨所有账号检索本地 `gflow.db` 里的图片和视频（返回 `media_id`、归属账号、项目 ID 和本地路径） | 否 |
+| `gflow_plus_list_media` | 跨所有账号检索本地 `gflow.db` 里的图片和视频（SQL 层过滤，返回 `media_id`、归属账号、项目 ID 和本地路径） | 否 |
 | `gflow_plus_hide_taskbar` | 立即隐藏一次任务栏里的 gflow Chrome | 否 |
 
 推荐给 AI 的用法：`submit_batch` 一次交完 → 反复 `wait_jobs(batch_id=...)` 直到 `done` 为 `true`
@@ -49,20 +51,21 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 整批重试时，同次重试的上下游任务会自动重新关联。用返回的新 `job_id` 等待重试结果。
 
 **保存位置限制**：和官方生成工具一样（GHSA-hqfj-4jww-76f2），MCP 传入的 `out_file` / `out_dir`
-必须落在 gflow 的输出目录 `GFLOW_CLI_OUTPUT_DIR` 里面，可以写绝对路径，也可以写相对它的路径；
-越界的直接拒绝（批量里有一条越界，整批都不提交）。要直接存进项目目录，就把
-`GFLOW_CLI_OUTPUT_DIR` 设成项目根目录。命令行 `gflow plus run-batch` 不受此限制。
+必须落在 `GFLOW_CLI_OUTPUT_DIR` 或 `GFLOW_CLI_ALLOWED_OUTPUT_DIRS`（用 `;` 或 `,` 分隔的多根目录白名单）
+里面，可以写绝对路径，也可以写相对 `GFLOW_CLI_OUTPUT_DIR` 的路径；越界的直接拒绝（批量里有一条越界，
+整批都不提交）。命令行 `gflow plus run-batch` 不受此限制。
 
 ## 命令行
 
 ```bash
 gflow plus health [--no-refresh] [--renew] [--json]
 gflow plus pool status [--json]
-gflow plus pool progress [--batch ID | --label LIKE_PATTERN] [--json]
+gflow plus pool progress [--batch ID | --label LIKE_PATTERN] [--since-hours H] [--json]
+gflow plus pool batches [--status STATUS] [--limit N] [--json]
 gflow plus pool pick --kind video|image [--json]
 gflow plus pool jobs [--batch-id ID] [--status STATUS] [--limit N] [--json]
-gflow plus pool retry [--job-id ID] [--batch-id ID] [--force-spent] [--profile NAME] [--json]  # 会花积分
-gflow plus pool profile-control clear_cooldown|renew|exclude|include|set-active|close_browser|set_proxy|clear_proxy|clear_sticky_project [--profile NAME] [--profiles a,b,c] [--proxy URL] [--json]
+gflow plus pool retry [--job-id ID] [--batch-id ID] [--label LIKE_PATTERN] [--no-skip-if-exists] [--force-spent] [--profile NAME] [--json]  # 会花积分
+gflow plus pool profile-control clear_cooldown|refresh|renew|exclude|include|set-active|close_browser|set_proxy|clear_proxy|set_sticky_project|clear_sticky_project|prune [--profile NAME] [--profiles a,b,c] [--proxy URL] [--project-id ID] [--json]
 gflow plus media [--kind all|image|video] [--profile NAME] [--query TEXT] [--limit N] [--json]
 gflow plus upscale MEDIA_ID [--media-kind image|video] [--scale SCALE] [--json]  # 视频 4k 会花积分
 gflow plus extend MEDIA_ID PROMPT [--aspect 9:16|16:9] [--max-credits N] [--json]  # 会花积分
@@ -107,7 +110,8 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_NO_PROFILE_HOLD_S` | `1800` | 所有候选账号都被停用 / 未登录 / 登录冷却时，排队任务等待账号恢复的最长秒数，超时才报 `no-healthy-profile`（`0` 立即失败） |
 | `GFLOW_PLUS_DEFAULT_WAIT_TIMEOUT_S` | `25` | `wait_jobs` 默认等待秒数（上限 35） |
 | `GFLOW_PLUS_WARM_BROWSER_TTL_S` | `600` | 单账号空闲热浏览器保活秒数（`0` 关闭复用） |
-| `GFLOW_PLUS_HIDE_SYNC_TOOLS` | `0` | 设为 `1` 隐藏原版阻塞式生成/放大 MCP 工具，避免 AI 误调超时 |
+| `GFLOW_PLUS_HIDE_SYNC_TOOLS` | `1` | 默认隐藏原版 4 个阻塞式生成/放大 MCP 工具，避免 AI 误调超时；设 `0` 恢复显示 |
+| `GFLOW_CLI_ALLOWED_OUTPUT_DIRS` | 空 | 可选：额外的 MCP 允许输出根目录白名单（`;` 或 `,` 分隔，始终包含 `GFLOW_CLI_OUTPUT_DIR`） |
 | `GFLOW_PLUS_STATE_DB_PATH` | `<GFLOW_CLI_HOME>/plus_state.db` | Plus 自己的状态库，不动官方 `gflow.db` |
 | `GFLOW_PLUS_HIDE_TASKBAR` | `1` | `0` 关闭任务栏隐藏 |
 
