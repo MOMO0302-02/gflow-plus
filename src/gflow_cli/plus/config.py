@@ -259,6 +259,16 @@ class PlusSettings(BaseSettings):
             "1 disables pipelined rendering)."
         ),
     )
+    max_inflight_images_per_profile: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        description=(
+            "Maximum concurrent in-flight image renders pipelined on one profile via "
+            "dedicated tabs (submit clicks remain strictly serialized and egress-paced; "
+            "1 disables pipelined image rendering)."
+        ),
+    )
     state_db_path: Path | None = Field(
         default=None,
         description="Optional override path for the independent Plus SQLite state DB.",

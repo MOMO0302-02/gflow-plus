@@ -222,6 +222,7 @@ class _LaneScheduler:
         self._busy_profiles: set[str] = set()
         self._submitting_profiles: set[str] = set()
         self._inflight_videos: dict[str, int] = {}
+        self._inflight_images: dict[str, int] = {}
         self._egress_active: dict[str, int] = {}
         self._egress_active_profiles: dict[str, dict[str, int]] = {}
         self._egress_pacing_locks: dict[str, asyncio.Lock] = {}
@@ -262,10 +263,14 @@ class _LaneScheduler:
             profile in self._busy_profiles
             or profile in self._submitting_profiles
             or self._inflight_videos.get(profile, 0) > 0
+            or self._inflight_images.get(profile, 0) > 0
         )
 
     def inflight_videos(self, profile: str) -> int:
         return self._inflight_videos.get(profile, 0)
+
+    def inflight_images(self, profile: str) -> int:
+        return self._inflight_images.get(profile, 0)
 
     def mark_busy(self, profile: str, busy: bool) -> None:
         if busy:
@@ -375,15 +380,21 @@ class _LaneScheduler:
            ``current_cap`` when enabled, or static ``max_concurrent_per_egress``) and never
            mixes distinct accounts beyond that cap.
         2. A single account may pipeline up to ``max_inflight_videos_per_profile``
-           videos (submit clicks serialized; rendering tabs concurrent).
+           videos and ``max_inflight_images_per_profile`` images in independent dedicated
+           tabs (submit clicks strictly serialized; rendering tabs concurrent), while
+           exclusive jobs (``upscale``/``extend``) require zero in-flight tabs.
         """
         if profile in self._submitting_profiles or profile in self._busy_profiles:
             return False
-        inflight = self._inflight_videos.get(profile, 0)
+        inflight_v = self._inflight_videos.get(profile, 0)
+        inflight_i = self._inflight_images.get(profile, 0)
         if kind == "video":
-            if inflight >= self._settings.max_inflight_videos_per_profile:
+            if inflight_v >= self._settings.max_inflight_videos_per_profile:
                 return False
-        elif inflight > 0:
+        elif kind == "image":
+            if inflight_i >= self._settings.max_inflight_images_per_profile:
+                return False
+        elif inflight_v > 0 or inflight_i > 0:
             return False
 
         limit = cap if cap is not None else self._resolve_egress_cap(egress_key)
@@ -402,6 +413,8 @@ class _LaneScheduler:
         self._egress_active[egress] = self._egress_active.get(egress, 0) + 1
         if kind == "video":
             self._inflight_videos[profile] = self._inflight_videos.get(profile, 0) + 1
+        elif kind == "image":
+            self._inflight_images[profile] = self._inflight_images.get(profile, 0) + 1
         else:
             self._busy_profiles.add(profile)
         per_egress = self._egress_active_profiles.setdefault(egress, {})
@@ -409,7 +422,7 @@ class _LaneScheduler:
         return egress
 
     def release_submit_gate(self, profile: str, egress_key: str) -> None:
-        """Release the submit gate after Flow accepts a video submit (render stays in flight)."""
+        """Release the submit gate after Flow accepts a pipelined video or image submit."""
         if profile in self._submitting_profiles:
             self._submitting_profiles.discard(profile)
             cur = self._egress_active.get(egress_key, 0)
@@ -436,6 +449,12 @@ class _LaneScheduler:
                 self._inflight_videos.pop(profile, None)
             else:
                 self._inflight_videos[profile] = cur_v - 1
+        elif kind == "image":
+            cur_i = self._inflight_images.get(profile, 0)
+            if cur_i <= 1:
+                self._inflight_images.pop(profile, None)
+            else:
+                self._inflight_images[profile] = cur_i - 1
         else:
             self._busy_profiles.discard(profile)
         per_egress = self._egress_active_profiles.get(egress_key)
@@ -818,6 +837,7 @@ class AccountPoolScheduler(_LaneScheduler):
                     sticky_project_id=sticky_proj,
                     sticky_project_uses=sticky_uses,
                     inflight_videos=self.inflight_videos(meta.name),
+                    inflight_images=self.inflight_images(meta.name),
                 )
             )
         return out
@@ -975,6 +995,7 @@ class AccountPoolScheduler(_LaneScheduler):
             "adaptive_concurrency": self._settings.adaptive_concurrency,
             "speed_mode": self._settings.speed_mode,
             "max_inflight_videos_per_profile": self._settings.max_inflight_videos_per_profile,
+            "max_inflight_images_per_profile": self._settings.max_inflight_images_per_profile,
             "sticky_profile_per_egress": self._settings.sticky_profile_per_egress,
             "sticky_project": self._settings.sticky_project,
             "sticky_project_max_uses": self._settings.sticky_project_max_uses,

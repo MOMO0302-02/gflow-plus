@@ -117,7 +117,8 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_STICKY_PROJECT` | `1` | Reuse one Flow project per profile/batch for zero-reupload `job:<label>` chaining |
 | `GFLOW_PLUS_STICKY_PROJECT_TTL_S` | `3600` | Sticky project TTL in seconds (`0` = same batch only) |
 | `GFLOW_PLUS_STICKY_PROJECT_MAX_USES` | `20` | Rotate sticky project after N completed jobs (`0` disables) |
-| `GFLOW_PLUS_MAX_INFLIGHT_VIDEOS_PER_PROFILE` | `2` | Pipelined video renders per profile (`1` disables pipelining) |
+| `GFLOW_PLUS_MAX_INFLIGHT_VIDEOS_PER_PROFILE` | `2` | Pipelined video renders per profile in dedicated tabs (`1` disables video pipelining) |
+| `GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE` | `2` | Pipelined image renders per profile in dedicated tabs (`1`–`4`), decoupled from video slots so images can piggyback during video render waits while submit clicks stay serialized and egress-paced (`upscale`/`extend` remain exclusive; `1` disables image pipelining, setting both image & video to `1` restores strict single-tab serial mode) |
 | `GFLOW_PLUS_MAX_FAILOVER_ATTEMPTS` | `3` | Maximum distinct profile attempts for a `charged == "no"` failure |
 | `GFLOW_PLUS_RECOVERY_INTERVAL_S` | `60` | Periodic orphan-recovery interval in seconds (`0` = startup & on-demand only) |
 | `GFLOW_PLUS_PRESUBMIT_WATCHDOG_S` | `480` | Stall watchdog before submit (`0` disables; never resubmits post-submit jobs) |

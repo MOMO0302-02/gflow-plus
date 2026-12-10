@@ -14,7 +14,7 @@
 全部多账号增强位于 `src/gflow_cli/plus/`，专为高频 AI Agent 调用与大批量生产流水线打造（详阅 [Plus 中文手册](docs/plus/README.md) · [English Plus Guide](docs/plus/README.en.md)）：
 
 - **5 档自动变速箱（`G1`–`G5`，默认 `GFLOW_PLUS_SPEED_MODE=auto`）**：按出口 IP 持久化于 SQLite，跨 CLI 与 MCP 共享节奏——每档内图片与视频拥有独立提交/换号间隔（`G3` 标准巡航：图片 `3.5s/7.0s`、视频 `15s/15s`；`G5` 极速满血：图片 `2.0s/3.5s`、视频 `10s/12s`），顺风连胜自动升档；采用**不断流优先的两级 WAF 软/硬刹车**（5 分钟滑窗内第 1 次 WAF 仅冷却出事单号并降档、**全池 0 秒停顿继续流**，第 2 次短停 `45s`，第 3 次及以上停 `120s` 直落 `G1`），低档空闲满 5 分钟自动回暖至 `G3`。
-- **多账号异步任务池与 DAG 批处理**：`gflow_plus_submit_*` / `gflow_plus_submit_batch` 1 秒内返回 `job_id` / `batch_id`（避免 MCP 50 秒超时），支持 `manifest_path` 读盘、`dry_run` 预检、`job:<label>` 同项目关键帧 0 二次上传串联、`skip_if_exists` 断点续跑、温热 Chrome 复用、粘性 Flow 项目与单号视频 2 路流水线渲染。
+- **多账号异步任务池与 DAG 批处理**：`gflow_plus_submit_*` / `gflow_plus_submit_batch` 1 秒内返回 `job_id` / `batch_id`（避免 MCP 50 秒超时），支持 `manifest_path` 读盘、`dry_run` 预检、`job:<label>` 同项目关键帧 0 二次上传串联、`skip_if_exists` 断点续跑、温热 Chrome 复用、粘性 Flow 项目，以及单号多标签流水线（视频 2 路 + 图片 2 路独立槽位，视频渲染等待期可顺手并行出图，提交点击仍严格串行）。
 - **Nano Banana 3 默认生图 + 原生 1K/2K**：`nano3`（`BELUGA_THINKING_MED`）设为默认图片模型，支持原生 `1k`/`2k`、`thinking_level`、最多 **14 张参考图**与全部 **14 种画幅**（`16:9`、`9:16`、`1:1`、`4:3`、`3:4`、`2:3`、`3:2`、`4:5`、`5:4`、`21:9`、`1:4`、`4:1`、`1:8`、`8:1`）。
 - **队列自愈与 0 积分安全兜底**：启动与周期孤儿任务自动接管、提交前卡死看门狗、`superseded_by` 重试防双扣、**0 积分已生成媒体找回**（`gflow_plus_recover_media`）、`r2v` 参考视频自动去音轨（`strip_audio=True`）、未知 MCP 参数严格拦截并给出 `"did you mean?"` 提示、多根目录输出白名单（`GFLOW_CLI_ALLOWED_OUTPUT_DIRS`）。
 

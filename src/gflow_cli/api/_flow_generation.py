@@ -497,6 +497,7 @@ class GenerationSurface(WorkspaceSurface):
         recaptcha_action: str,
         on_checkpoint: GenerationCheckpointObserver | None = None,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> list[GeneratedImage]:
         """Call the transport once and return all images, minting first only for a
         transport that sends the token itself.
@@ -532,11 +533,16 @@ class GenerationSurface(WorkspaceSurface):
             req_with_token = _dc_replace(req, recaptcha_token=token)
         if on_checkpoint is not None:
             on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
-        # Kwarg passed only when set: keeps duck-typed fakes/transports that
-        # predate #546 working, while the Protocol documents the seam.
-        resolver_kw: dict[str, Any] = (
-            {} if name_resolver is None else {"name_resolver": name_resolver}
-        )
+        # Kwargs passed only when set: keeps duck-typed fakes/transports that
+        # predate #546 or multi-tab image pipelining working cleanly.
+        extra_kw: dict[str, Any] = {
+            key: callback
+            for key, callback in (
+                ("name_resolver", name_resolver),
+                ("on_submit_done", on_submit_done),
+            )
+            if callback is not None
+        }
         # Sent once on every transport. #1010: a page-owned call IS the billed click, and
         # an error after it does not mean nothing was made (one retry left 2 images).
         # #1275: an HTTP transport sends a single-use token, so a resend is refused or
@@ -545,7 +551,7 @@ class GenerationSurface(WorkspaceSurface):
             images = await self.transport.generate_images(
                 project_id=project_id,
                 request=req_with_token,
-                **resolver_kw,
+                **extra_kw,
             )
         except (NetworkError, TransportTimeoutError, *retryable_engine_errors()) as exc:
             if page_owned:
@@ -591,6 +597,7 @@ class GenerationSurface(WorkspaceSurface):
         recaptcha_action: str,
         on_checkpoint: GenerationCheckpointObserver | None = None,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> GeneratedImage:
         """Single-image shortcut — delegates to ``_drive_images_generation`` with count=1.
 
@@ -612,6 +619,7 @@ class GenerationSurface(WorkspaceSurface):
             recaptcha_action=recaptcha_action,
             on_checkpoint=on_checkpoint,
             name_resolver=name_resolver,
+            on_submit_done=on_submit_done,
         )
         if len(images) > 1:
             logger.warning(
@@ -637,6 +645,7 @@ class GenerationSurface(WorkspaceSurface):
         recaptcha_action: str = "imageGeneration",
         on_checkpoint: GenerationCheckpointObserver | None = None,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> GeneratedImage:
         """Single-shot Imagen/Narwhal image generation.
 
@@ -664,6 +673,7 @@ class GenerationSurface(WorkspaceSurface):
                 recaptcha_action=recaptcha_action,
                 on_checkpoint=on_checkpoint,
                 name_resolver=name_resolver,
+                on_submit_done=on_submit_done,
             )
         except Exception as e:
             await self._raise_with_incident(e, phase="image_generation")
@@ -677,6 +687,7 @@ class GenerationSurface(WorkspaceSurface):
         recaptcha_action: str = "imageGeneration",
         on_checkpoint: GenerationCheckpointObserver | None = None,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> list[GeneratedImage]:
         """Generate ``count`` images using Flow's native count selector (1–4).
 
@@ -711,6 +722,7 @@ class GenerationSurface(WorkspaceSurface):
                 recaptcha_action=recaptcha_action,
                 on_checkpoint=on_checkpoint,
                 name_resolver=name_resolver,
+                on_submit_done=on_submit_done,
             )
         except Exception as e:
             await self._raise_with_incident(e, phase="image_batch")

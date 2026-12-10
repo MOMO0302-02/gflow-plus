@@ -71,7 +71,7 @@ from gflow_cli.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Collection
 
     from playwright.async_api import Locator, Page
 
@@ -118,6 +118,7 @@ def _image_request_listener(
     *,
     guarded: bool,
     problem_of: Callable[[Any], str | None],
+    on_dispatched: Callable[[], None] | None = None,
 ) -> tuple[Callable[[Any], None], list[WireFormatError]]:
     """The image submit's request listener, and the problems it saw on a guarded run.
 
@@ -133,6 +134,8 @@ def _image_request_listener(
             return
         problem = problem_of(raw_request)
         if problem is None:
+            if not guarded and on_dispatched is not None:
+                on_dispatched()
             return
         sent = WireFormatError(detail=problem, route=f"batchexecute:{IMAGE_SUBMIT_RPC}")
         if guarded:
@@ -841,6 +844,8 @@ class SubmitObserveMixin(MentionMixin):
         *,
         reference_ids: tuple[str, ...] = (),
         entity_ids: tuple[str, ...] = (),
+        on_submit_done: Callable[[], None] | None = None,
+        exclude_media_ids: Collection[str] = (),
     ) -> list[GeneratedImage]:
         """Submit Image mode and decode the completed ``ogiZ0b`` reply.
 
@@ -857,7 +862,20 @@ class SubmitObserveMixin(MentionMixin):
         body_lost: asyncio.Future[None] = loop.create_future()
         grid = await _grid_images(page)
         # References and characters already exist; a late-listed upload is not output.
-        baseline = None if grid is None else {*grid, *reference_ids, *entity_ids}
+        baseline = (
+            None
+            if grid is None
+            else {*grid, *reference_ids, *entity_ids, *exclude_media_ids}
+        )
+
+        notified_submit = False
+
+        def _notify_submit_done() -> None:
+            nonlocal notified_submit
+            if notified_submit or on_submit_done is None:
+                return
+            notified_submit = True
+            on_submit_done()
 
         guarded = bool(reference_ids or entity_ids)
         on_request, unguarded_problem = _image_request_listener(
@@ -866,6 +884,7 @@ class SubmitObserveMixin(MentionMixin):
             problem_of=lambda raw: _image_body_problem(
                 request_body(raw), reference_ids, request.model, entity_ids
             ),
+            on_dispatched=_notify_submit_done,
         )
 
         async def on_response(response: Any) -> None:
@@ -913,6 +932,7 @@ class SubmitObserveMixin(MentionMixin):
                 body_characters=None if found is None else len(found[1]),
             )
             if problem is None:
+                _notify_submit_done()
                 return
             if not route_error.done():
                 route_error.set_result(_aborted_before_send(problem, IMAGE_SUBMIT_RPC))
@@ -936,7 +956,10 @@ class SubmitObserveMixin(MentionMixin):
             if unguarded_problem:  # it left the browser: Flow may have billed it
                 raise unguarded_problem[0]
             if body_lost.done():
-                return await _recover_images(page, request, baseline)
+                effective_baseline = (
+                    None if baseline is None else {*baseline, *exclude_media_ids}
+                )
+                return await _recover_images(page, request, effective_baseline)
             if result not in done:
                 raise _outcome_unknown(
                     f"migrated host: no {IMAGE_SUBMIT_RPC} image result within "

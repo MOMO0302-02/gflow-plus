@@ -36,6 +36,7 @@ class AccountHealth:
     sticky_project_id: str | None = None
     sticky_project_uses: int = 0
     inflight_videos: int = 0
+    inflight_images: int = 0
 
     def to_dict(self, *, now: float) -> dict[str, Any]:
         remaining = 0.0
@@ -61,6 +62,7 @@ class AccountHealth:
             "credits": self.credits,
             "busy": self.busy,
             "inflight_videos": self.inflight_videos,
+            "inflight_images": self.inflight_images,
             "disabled": self.disabled,
             "proxy": self.proxy,
             "egress_group": self.egress_group,

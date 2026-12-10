@@ -345,11 +345,17 @@ class FlowWorker:
                         )
 
                         async def _generate(request: GenerateImageRequest) -> list[GeneratedImage]:
+                            submit_kw: dict[str, Any] = (
+                                {"on_submit_done": self._on_submit_done}
+                                if self._on_submit_done is not None
+                                else {}
+                            )
                             if count == 1:
                                 img = await client.generate_image(
                                     project_id=project_flow_id,
                                     req=request,
                                     on_checkpoint=observe_checkpoint,
+                                    **submit_kw,
                                 )
                                 return [img]
                             return await client.generate_images_batch(
@@ -357,6 +363,7 @@ class FlowWorker:
                                 req=request,
                                 count=count,
                                 on_checkpoint=observe_checkpoint,
+                                **submit_kw,
                             )
 
                         # #772: a local ref goes into the project once; later tasks mention it.

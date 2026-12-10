@@ -128,7 +128,8 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_STICKY_PROJECT` | `1` | 未显式指定 `project_id` 时，同批次/同账号自动复用同一个 Flow 项目（免重复建项目与重复上传参考图，`job:<label>` 同项目关键帧 0 二次上传） |
 | `GFLOW_PLUS_STICKY_PROJECT_TTL_S` | `3600` | 账号级粘性项目的自动复用有效期秒数（`0` 仅同批复用） |
 | `GFLOW_PLUS_STICKY_PROJECT_MAX_USES` | `20` | 单个自动粘性项目完成 N 次任务后自动轮换新项目（避免项目堆积上百资产超出 Flow 首屏 Grid 触发反复重载；`0` 关闭按次轮换） |
-| `GFLOW_PLUS_MAX_INFLIGHT_VIDEOS_PER_PROFILE` | `2` | 单账号同时渲染的视频数。提交步骤串行，收到提交回执后释放提交位置。设为 `1` 可关闭流水线 |
+| `GFLOW_PLUS_MAX_INFLIGHT_VIDEOS_PER_PROFILE` | `2` | 单账号同时渲染的视频数（独立标签页）。提交步骤串行，收到提交回执后释放提交位置。设为 `1` 关闭视频流水线 |
+| `GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE` | `2` | 单账号同时渲染的图片数（范围 `1`–`4`，独立标签页，与视频槽位解耦——视频渲染期可顺手并行出图；提交点击仍严格串行且受出口节流保护，`upscale`/`extend` 保持独占）。设为 `1` 关闭图片多标签流水线；与视频均设 `1` 可彻底回退单标签串行 |
 | `GFLOW_PLUS_MAX_FAILOVER_ATTEMPTS` | `3` | 一个任务最多换几个账号 |
 | `GFLOW_PLUS_RECOVERY_INTERVAL_S` | `60` | MCP 服务器启动时立即接管孤儿任务，之后按此间隔周期检查（`0` 只保留启动和按需检查）；`run-batch`/`retry`/`upscale`/`extend` 启动时也会接管并等它们跑完 |
 | `GFLOW_PLUS_PRESUBMIT_WATCHDOG_S` | `480` | 提交前阶段（`claimed`，未到 `submit_attempted`）超过此秒数即停止任务、关闭该账号浏览器，记 `presubmit-stall`（charged=no）并按临时错误冷却换号；已提交的任务从不自动重提（`0` 关闭） |

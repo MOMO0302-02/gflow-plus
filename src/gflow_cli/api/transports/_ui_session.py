@@ -7,6 +7,7 @@ Mixed into `UiAutomationTransport` via `UiSessionMixin` (#1249 wave 2).
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -84,6 +85,10 @@ class UiSessionMixin:
         # converts the N-parallel fan-out from generate_images_batch into N
         # sequential Page interactions, eliminating all race conditions.
         self._generate_lock: asyncio.Lock = asyncio.Lock()
+        # Bounded ring of media IDs already returned by this transport so concurrent
+        # migrated image tabs sharing a sticky project cannot claim each other's
+        # images on body_lost grid recovery.
+        self._claimed_image_ids: deque[str] = deque(maxlen=200)
 
     def apply_setup(self, config: TransportSetup) -> None:
         """Accept output/storage wiring publicly (SupportsTransportSetup seam).

@@ -127,12 +127,18 @@ class ImageGenerationMixin(CharacterGenerationMixin):
         project_id: str | None,
         request: GenerateImageRequest,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> list[GeneratedImage]:
         """Submit ``request.prompt`` through Flow's editor and return the
         generated images as DTOs.
 
         If ``project_id`` is provided, navigates to that project. Otherwise
         creates a new one.
+
+        When ``on_submit_done`` is provided on migrated ``flow.google.com``, the
+        image runs in a dedicated ``ctx.new_page()`` tab, releasing the per-profile
+        submit lock as soon as Flow receives the valid ``ogiZ0b`` submit so another
+        image or video can enter DOM prep/submit while this tab awaits its reply.
 
         Raises ``RuntimeError`` if setup() has not been called, the
         ``batchGenerateImages`` response is non-200, or the response is
@@ -143,10 +149,87 @@ class ImageGenerationMixin(CharacterGenerationMixin):
             raise RuntimeError(
                 msg,
             )
+        if on_submit_done is not None:
+            return await self._generate_images_pipelined(
+                request,
+                project_id=project_id,
+                name_resolver=name_resolver,
+                on_submit_done=on_submit_done,
+            )
         async with self._generate_lock:
             return await self._generate_images_locked(
                 request, project_id=project_id, name_resolver=name_resolver
             )
+
+    async def _generate_images_pipelined(
+        self,
+        request: GenerateImageRequest,
+        *,
+        project_id: str | None,
+        name_resolver: Callable[[str], str | None] | None,
+        on_submit_done: Callable[[], None],
+    ) -> list[GeneratedImage]:
+        """Run one migrated image job in a dedicated tab, releasing ``_generate_lock``
+        immediately after the valid ``ogiZ0b`` request leaves the browser."""
+        from gflow_cli.api.transports.migrated_composer import run_images  # noqa: PLC0415
+        from gflow_cli.config import get_settings  # noqa: PLC0415
+
+        await self._generate_lock.acquire()
+        lock_held = True
+        notified = False
+        tab: Page | None = None
+
+        def _release_submit() -> None:
+            nonlocal lock_held, notified
+            if lock_held:
+                lock_held = False
+                self._generate_lock.release()
+            if not notified:
+                notified = True
+                on_submit_done()
+
+        try:
+            page: Page = self._page  # type: ignore[assignment]
+            await self.park_deferred_page()
+            flow_host = get_settings().flow_host
+            prefer = migrated_images_prefer(request, page_url=page.url, project_id=project_id)
+            route = migrated_route(page.url, flow_host, prefer_migrated=prefer)
+            if route == "blocked":
+                raise_if_migrated(page, at="image_flow_host_kill_switch")
+            ctx = getattr(page, "context", None)
+            new_page_fn = getattr(ctx, "new_page", None) if ctx is not None else None
+            if route == "migrated" and callable(new_page_fn):
+                self.last_image_route = route
+                uploaded, self._reference_upload_sink = self._reference_upload_sink, None
+                new_tab: Page = await ctx.new_page()  # type: ignore[union-attr]
+                tab = new_tab
+                result = await run_images(
+                    new_tab,
+                    request,
+                    project_id=project_id,
+                    out_dir=self._out_dir,
+                    name_resolver=name_resolver,
+                    uploaded=uploaded,
+                    on_submit_done=_release_submit,
+                    exclude_media_ids=self._claimed_image_ids,
+                )
+                self._claimed_image_ids.extend(img.media_name for img in result if img.media_name)
+                _release_submit()
+                return result
+            result = await self._generate_images_locked(
+                request, project_id=project_id, name_resolver=name_resolver
+            )
+            _release_submit()
+            return result
+        finally:
+            if lock_held:
+                lock_held = False
+                self._generate_lock.release()
+            if tab is not None:
+                try:
+                    await tab.close()
+                except Exception as exc:  # noqa: BLE001 - best-effort tab cleanup
+                    log.debug("migrated.image_pipeline_tab_close_failed", error=type(exc).__name__)
 
     async def upload_reference(self, *, project_id: str, path: Path) -> ImageRef | None:
         """Upload ``path`` into the project on flow.google.com and return its handle.
@@ -337,6 +420,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
             # Park off the project so the next borrower of this page does not
             # inherit a mounted composer (on the FAILURE path this is deferred to
             # the next run -- see park_deferred_page, #792).
+            self._claimed_image_ids.extend(img.media_name for img in result if img.media_name)
             await self._park_composer_page(page, event="migrated.image_page_park_failed")
             return result
 

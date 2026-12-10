@@ -35,7 +35,7 @@ import asyncio
 import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from playwright.async_api import (
@@ -346,6 +346,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Awaitable,
         Callable,
+        Collection,
     )
 
     from gflow_cli.api.image import (
@@ -772,6 +773,8 @@ async def run_images(
     out_dir: Path | None = None,
     name_resolver: Callable[[str], str | None] | None = None,
     uploaded: list[ImageRef] | None = None,
+    on_submit_done: Callable[[], None] | None = None,
+    exclude_media_ids: Collection[str] | None = None,
 ) -> list[GeneratedImage]:
     """Drive supported image requests through the migrated project composer.
 
@@ -850,11 +853,17 @@ async def run_images(
         )
     # The submit guard holds the body to EXACTLY these references: a lost character, or
     # any reference that is not on this list, aborts the run before Flow generates it.
+    observe_kw: dict[str, Any] = {}
+    if on_submit_done is not None:
+        observe_kw["on_submit_done"] = on_submit_done
+    if exclude_media_ids is not None:
+        observe_kw["exclude_media_ids"] = exclude_media_ids
     return await composer.submit_images_and_observe(
         page,
         request,
         reference_ids=reference_ids,
         entity_ids=tuple(e for e in entity_ids if e),
+        **observe_kw,
     )
 
 

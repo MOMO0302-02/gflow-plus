@@ -911,7 +911,10 @@ class PoolJobManager:
     ) -> ExecutionOutcome | None:
         lock = self._scheduler.lane_lock(profile)
         proxy = self._scheduler.resolve_profile_proxy(profile)
-        use_pipeline = job.kind == "video" and self._settings.max_inflight_videos_per_profile > 1
+        use_pipeline = job.kind in {"video", "image"} and (
+            self._settings.max_inflight_videos_per_profile > 1
+            or self._settings.max_inflight_images_per_profile > 1
+        )
         lock_held = False
         submit_released = False
 
