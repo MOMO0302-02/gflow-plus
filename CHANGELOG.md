@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-10
+
+### 中文更新说明
+
+#### 新增
+- **单账号多标签页出图流水线（默认 `GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE=2`，范围 `1`–`4`）**：
+  - 在迁移站 `flow.google.com` 上为每次流水线出图通过 `ctx.new_page()` 打开独立标签页；前置 DOM 配置与点击提交继续由每号 `_generate_lock`、`lane_lock` 与 5 档自动变速箱严格串行和节流，一旦合法 `ogiZ0b` 请求发出即通过 `on_submit_done` 释放提交门，让下一张图立即进入准备/提交阶段，渲染结束后在 `finally` 中必关标签页且不影响主标签页状态。
+  - `i2i`（带参考图/角色）仅在路由守卫校验放行后触发 `on_submit_done`，守卫拦截或提交前失败绝不误释放提交门；`UiAutomationTransport` 维护有界已认领媒体集合（`_claimed_image_ids`，`maxlen=200`）并在 `body_lost` 网格找回瞬间动态合并排除，避免同粘性项目下多标签页互认成品。
+- **视频渲染期顺手出图（图/视槽位解耦）**：
+  - 调度器将单账号在途图片（`_inflight_images`）与在途视频（`_inflight_videos`）槽位彻底解耦：同一账号渲染 1–2 条视频的等待期内可同时在独立标签页顺手并行出图（默认最多 2 张）；`upscale` / `extend` 仍保持严格独占（要求图/视在途数均为 `0`），`is_busy()` 同步保护在途图片标签页不被余额刷新误关。
+  - `gflow_plus_health` / `gflow_plus_pool_status` 新增 `max_inflight_images_per_profile` 与单账号 `inflight_images` 实时观测字段；将 `GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE=1` 可退回单号串行出图（与视频上限同时设 `1` 可一键恢复彻底单标签串行）。
+- **文档与仓库卫生**：
+  - 同步更新中英双语 [README.md](README.md)、[README.zh-CN.md](README.zh-CN.md)、[docs/plus/README.md](docs/plus/README.md) 与 [docs/plus/README.en.md](docs/plus/README.en.md)。
+  - 将 `README.zh-CN.md` 加入 `scripts/ci/check_repo_hygiene.py` 的 `ROOT_DOC_ALLOWLIST`，保持仓库卫生门禁 0 违规。
+
+### English Release Notes
+
+#### Added
+- **Per-account multi-tab image pipelining (`GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE=2`, range `1`–`4`)**:
+  - Migrated `flow.google.com` image runs open a dedicated `ctx.new_page()` tab when pipelining is enabled; DOM setup and submit clicks remain strictly serialized by `_generate_lock`, `lane_lock`, and the 5-gear egress controller, releasing the submit gate via `on_submit_done` as soon as a valid `ogiZ0b` request leaves the browser while closing the tab deterministically in `finally` without mutating the main page's deferred-park state.
+  - Guarded `i2i` (reference/character) submissions fire `on_submit_done` only after the route guard approves the request (never on guard aborts or pre-submit errors); `UiAutomationTransport` maintains a bounded claimed-ID ring (`_claimed_image_ids`, `maxlen=200`) dynamically merged into `body_lost` grid recovery so concurrent tabs sharing a sticky project never claim each other's images.
+- **Piggyback image generation during video render waits (decoupled image & video slots)**:
+  - Decoupled `_inflight_images` from `_inflight_videos` in `AccountPoolScheduler` so a profile rendering 1–2 videos can concurrently generate up to `max_inflight_images_per_profile` images in separate tabs; `upscale` and `extend` remain strictly exclusive (`inflight_videos == 0 and inflight_images == 0`), and `is_busy()` continues to protect active image tabs from `refresh_credits` eviction.
+  - Exposed `max_inflight_images_per_profile` and per-profile `inflight_images` telemetry in `gflow_plus_health` / `gflow_plus_pool_status`; setting `GFLOW_PLUS_MAX_INFLIGHT_IMAGES_PER_PROFILE=1` reverts image runs to serial mode (and setting both image & video caps to `1` disables multi-tabbing completely).
+- **Bilingual docs & repo hygiene**:
+  - Updated bilingual [README.md](README.md), [README.zh-CN.md](README.zh-CN.md), [docs/plus/README.md](docs/plus/README.md), and [docs/plus/README.en.md](docs/plus/README.en.md).
+  - Added `README.zh-CN.md` to `ROOT_DOC_ALLOWLIST` in `scripts/ci/check_repo_hygiene.py`.
+
 ## [1.10.0] - 2026-12-10
 
 ### 中文更新说明

@@ -5,11 +5,11 @@
 
 # gflow-plus (gflow-cli)：面向 Google Flow 的多账号 MCP 服务器与命令行工具（Veo 3.1 / Omni / Nano Banana 3）
 
-> **gflow-plus 是基于开源 [gflow-cli](https://github.com/ffroliva/gflow-cli) 独立维护并深度增强的生产级分支，用于自动化驱动 [Google Flow](https://labs.google/fx/tools/flow)。** 支持在 Claude Code、Claude Desktop、Cursor、Codex、VS Code、Antigravity 或终端中生成 **Veo 3.1 / Omni 视频**与 **Nano Banana 3（原生 1K/2K、最多 14 张参考图、14 种画幅）图片**，消耗你自己 Google 账号的 Flow 积分，并新增**多账号异步任务池、5 档自动挡速度控制（`G1`–`G5`）、自愈任务队列与 18 个非阻塞 `gflow_plus_*` MCP 工具**。可通过 GitHub 直接安装：`uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"`（MIT 协议，支持 macOS、Windows 和 Linux）。
+> **gflow-plus 是基于开源 [gflow-cli](https://github.com/ffroliva/gflow-cli) 独立维护并深度增强的生产级分支，用于自动化驱动 [Google Flow](https://labs.google/fx/tools/flow)。** 支持在 Claude Code、Claude Desktop、Cursor、Codex、VS Code、Antigravity 或终端中生成 **Veo 3.1 / Omni 视频**与 **Nano Banana 3（原生 1K/2K、最多 14 张参考图、14 种画幅）图片**，消耗你自己 Google 账号的 Flow 积分，并新增**多账号异步任务池、5 档自动挡速度控制（`G1`–`G5`）、自愈任务队列与 18 个非阻塞 `gflow_plus_*` MCP 工具**。可通过 GitHub 直接安装：`uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"`（MIT 协议，支持 macOS、Windows 和 Linux）。
 
 本项目为独立开源工具，与 Google 无官方关联。运行期间会通过真实 Chrome 窗口驱动你自己的已登录 Flow 会话，请遵守 Google 相关服务条款，详见 [DISCLAIMER](DISCLAIMER.md) 与 [ACCOUNT_SAFETY](docs/ACCOUNT_SAFETY.md)。
 
-## gflow-plus 核心增强（v1.10.0）
+## gflow-plus 核心增强（v1.11.0）
 
 全部多账号增强位于 `src/gflow_cli/plus/`，专为高频 AI Agent 调用与大批量生产流水线打造（详阅 [Plus 中文手册](docs/plus/README.md) · [English Plus Guide](docs/plus/README.en.md)）：
 
@@ -37,11 +37,11 @@
 
 ```bash
 # 1 · 从 GitHub Release 标签安装（推荐使用 uv；也可 pip install）
-uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
-uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0" playwright install chromium
+uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"
+uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0" playwright install chromium
 
 # 可选扩展：'gflow-plus[tts]'（旁白配音）、'gflow-plus[chain]'（视频拼接/字幕）
-# 例如：uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
+# 例如：uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"
 
 # 2 · 登录账号（一次性，打开真实 Chrome 窗口）
 # 如需代理（例如 Clash），先设 GFLOW_CLI_BROWSER_PROXY=http://127.0.0.1:7897
@@ -68,7 +68,7 @@ gflow plus run-batch manifest.json --progress-interval 15
 | **Claude Desktop** | `gflow mcp setup` |
 | **Cursor** | `gflow mcp setup --target cursor` |
 | **VS Code** | `gflow mcp setup --target vscode` |
-| **Codex / Antigravity / 任意 MCP 客户端** | 注册 stdio 命令 `gflow mcp run`（或 `uvx --from git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0 gflow mcp run`）；HTTP 模式运行 `gflow serve`（`/mcp`） |
+| **Codex / Antigravity / 任意 MCP 客户端** | 注册 stdio 命令 `gflow mcp run`（或 `uvx --from git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0 gflow mcp run`）；HTTP 模式运行 `gflow serve`（`/mcp`） |
 
 > 安全提示：如需只读/禁止消费积分，可注册 `gflow mcp run --no-spend`（不会注册任何花积分的生成工具）。MCP 写文件默认限制在 `GFLOW_CLI_OUTPUT_DIR` 内，需要多项目输出目录时可配置 `GFLOW_CLI_ALLOWED_OUTPUT_DIRS`（`;` 或 `,` 分隔）。
 

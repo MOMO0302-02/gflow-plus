@@ -7,7 +7,7 @@
 
 # gflow-plus (gflow-cli): Multi-Account MCP Server & CLI for Google Flow (Veo 3.1, Omni, Nano Banana 3)
 
-> **gflow-plus is an independently maintained, production-hardened fork of open-source [gflow-cli](https://github.com/ffroliva/gflow-cli) that automates [Google Flow](https://labs.google/fx/tools/flow).** It generates **Veo 3.1 / Omni** videos and **Nano Banana 3 (native 1K/2K, up to 14 refs, 14 aspect ratios)** images from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Antigravity, or your terminal — billed to your own Google account's Flow credits — and adds a **multi-account async job pool, 5-gear automatic speed controller (`G1`–`G5`), self-healing queue, and 18 non-blocking `gflow_plus_*` MCP tools**. Install from GitHub with `uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"` (MIT, macOS, Windows and Linux).
+> **gflow-plus is an independently maintained, production-hardened fork of open-source [gflow-cli](https://github.com/ffroliva/gflow-cli) that automates [Google Flow](https://labs.google/fx/tools/flow).** It generates **Veo 3.1 / Omni** videos and **Nano Banana 3 (native 1K/2K, up to 14 refs, 14 aspect ratios)** images from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Antigravity, or your terminal — billed to your own Google account's Flow credits — and adds a **multi-account async job pool, 5-gear automatic speed controller (`G1`–`G5`), self-healing queue, and 18 non-blocking `gflow_plus_*` MCP tools**. Install from GitHub with `uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"` (MIT, macOS, Windows and Linux).
 
 [![CI](https://github.com/ffroliva/gflow-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/ffroliva/gflow-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -23,7 +23,7 @@
 
 An independent project, not affiliated with Google. It drives your own signed-in Flow session in a real Chrome window, so Google's terms apply to your account: read the [DISCLAIMER](DISCLAIMER.md) and [ACCOUNT_SAFETY](docs/ACCOUNT_SAFETY.md).
 
-## gflow-plus highlights (v1.10.0)
+## gflow-plus highlights (v1.11.0)
 
 Built on top of upstream `gflow-cli` (`src/gflow_cli/plus/`), tailored for high-volume AI agent & batch production workflows ([English Plus Guide](docs/plus/README.en.md) · [中文 Plus 手册](docs/plus/README.md)):
 
@@ -64,7 +64,7 @@ Features on the way are tracked in [#1367](https://github.com/ffroliva/gflow-cli
 Install gflow-cli and sign in once, then register the MCP server with your client.
 
 ```bash
-uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
+uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"
 gflow auth login --browser chrome
 ```
 
@@ -75,7 +75,7 @@ gflow auth login --browser chrome
 | **Cursor** | `gflow mcp setup --target cursor` |
 | **VS Code** | `gflow mcp setup --target vscode` |
 | **Codex** | Skills: from a clone, `codex plugin marketplace add .` then `codex plugin add gflow@gflow-cli`; MCP: register `gflow mcp run` as a stdio server |
-| **Any MCP client** | command `uvx`, arguments `--from git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0 gflow mcp run`; or `gflow serve` for Streamable HTTP at `/mcp` |
+| **Any MCP client** | command `uvx`, arguments `--from git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0 gflow mcp run`; or `gflow serve` for Streamable HTTP at `/mcp` |
 
 The Claude Code plugin ships disabled, because enabling it starts a server that can spend your Veo credits. For a hard guarantee, register `gflow mcp run --no-spend`, which never registers the credit-spending tools. Full setup: [docs/MCP.md](docs/MCP.md).
 
@@ -84,11 +84,11 @@ The Claude Code plugin ships disabled, because enabling it starts a server that 
 Compatible with **macOS** (Apple Silicon & Intel), **Windows**, and **Linux** (x86_64 / Xvfb).
 
 ```bash
-# 1 · Install from a GitHub release tag (uv recommended; also: pip install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0")
-uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
-uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0" playwright install chromium     # one-time, ~150 MB
+# 1 · Install from a GitHub release tag (uv recommended; also: pip install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0")
+uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"
+uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0" playwright install chromium     # one-time, ~150 MB
 # optional extras: 'gflow-plus[tts]' for `audio narrate` (Edge), 'gflow-plus[chain]' for `video chain`/`assemble`/`captions`,
-#   e.g. uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
+#   e.g. uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.11.0"
 # later: upgrade by rerunning the install with the new tag and --force (keep your extras in the spec)
 
 # 2 · Authenticate (one-time, opens a real Chrome window)
