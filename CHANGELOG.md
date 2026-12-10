@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-10
+
+### 中文更新说明
+
+#### 新增
+- **单 IP 5 档自动变速箱（`G1`–`G5`，默认 `GFLOW_PLUS_SPEED_MODE=auto`）**：
+  - 新增纯状态机模块 `src/gflow_cli/plus/pool/gear.py`，将出口并发上限、图片/视频提交与换号间隔、随机抖动与视频周期呼吸停顿统一收编为 5 个可观测档位（`G1 crawl` 至 `G5 turbo`），通过 `plus_egress_state` 新增 4 列（`speed_gear`、`gear_clean_successes`、`waf_events_json`、`gear_reason`，支持自动 SQLite `ALTER TABLE` 迁移）在 CLI 与 MCP 间共享持久化。
+  - **图片与视频换号间隔彻底解耦**：每档内图片与视频各有独立提交/换号间隔（如 `G3` 标准巡航：图片 `3.5s / 7.0s`、视频 `15.0s / 15.0s`；`G5` 极速满血：图片 `2.0s / 3.5s`、视频 `10.0s / 12.0s`），且自动挡下不再叠加 `backoff_multiplier` 双重限速。
+  - **不断流优先的两级 WAF 软/硬刹车（5 分钟滑动窗口）**：第 1 次偶发 WAF 仅冷却出事单号（`600s`）并降档（`G5 → G3`，其余 `-1`），**同出口其余健康号 0 秒停顿继续流**；5 分钟内第 2 次 WAF 短停 `45s`（`<= G2`）；第 3 次及以上停 `120s` 直落 `G1`。
+  - **HTTP `429` 柔和降档与空闲自动回暖**：`429` 仅冷却出事单号（`180s`）并柔和降 1 档（`0s` 出口冻结、不计入 5 分钟 WAF 风暴窗口）；低档位无活跃冷却且空闲满 5 分钟自动回暖至 `G3`；在途任务完成绝不提前清空活跃冷却或在冷却期触发升档。
+  - **档位可观测与回退开关**：`gflow_plus_health` / `gflow_plus_pool_status` 新增 `speed_mode`、`gear`、`gear_label`、`image_gap_s`、`image_switch_gap_s`、`video_gap_s`、`video_switch_gap_s`、`next_upshift_in`、`recent_wafs_5m`、`gear_reason` 字段，`gflow plus pool status` 同步展示实时档位；设 `GFLOW_PLUS_SPEED_MODE=manual` 可一键回退旧版固定间隔与退避逻辑。
+- **中英双语项目文档与发版说明**：
+  - 全面更新 [README.md](README.md)（英文）并新增 [README.zh-CN.md](README.zh-CN.md)（简体中文）项目主页简介，同步升级至 `v1.10.0`。
+  - 更新 [docs/plus/README.md](docs/plus/README.md)（中文）并新增 [docs/plus/README.en.md](docs/plus/README.en.md)（英文）Plus 多账号与自动挡完整手册；从 `v1.10.0` 起发版日志与 Release Notes 均提供中英双语版本。
+
+### English Release Notes
+
+#### Added
+- **5-gear automatic speed controller (`G1`–`G5`) for shared-IP pools (`GFLOW_PLUS_SPEED_MODE=auto`)**:
+  - Added pure state-machine module `src/gflow_cli/plus/pool/gear.py` unifying per-egress concurrency, kind-separated submit/switch intervals, jitter, and periodic video breathers into five observable gears (`G1 crawl` through `G5 turbo`), persisted across CLI and MCP processes in `plus_egress_state` (`speed_gear`, `gear_clean_successes`, `waf_events_json`, `gear_reason` with automatic SQLite `ALTER TABLE` migration).
+  - Separated image and video cross-account switch gaps inside every gear (e.g. `G3 cruise`: `3.5s / 7.0s` for images vs. `15.0s / 15.0s` for videos; `G5 turbo`: `2.0s / 3.5s` for images vs. `10.0s / 12.0s` for videos) without stacking `backoff_multiplier` on top of gear delays.
+  - Added continuous-flow two-tier WAF braking over a sliding 5-minute WAF window: the 1st sporadic WAF cools down only the offending account (`600s`) and downshifts the egress (`G5 -> G3`, others `-1`) with **`0s` egress freeze** so sibling accounts keep flowing; the 2nd WAF within 5 minutes applies a `45s` pause (`<= G2`); 3+ WAFs apply a `120s` pause (`G1`).
+  - Added soft single-gear drop on HTTP `429` (`0s` egress freeze, excluded from the 5-minute WAF storm window), automatic idle warmup back to `G3` after 5 quiet minutes once cooldowns clear, and active-cooldown protection (in-flight completions never clear an active pause or upshift during cooldown).
+  - Exposed live gear telemetry (`speed_mode`, `gear`, `gear_label`, `image_gap_s`, `image_switch_gap_s`, `video_gap_s`, `video_switch_gap_s`, `next_upshift_in`, `recent_wafs_5m`, `gear_reason`) in `gflow_plus_health` / `gflow_plus_pool_status` and formatted output in `gflow plus pool status`.
+  - Added `GFLOW_PLUS_SPEED_MODE=manual` fallback preserving legacy `backoff_multiplier` / static-interval / `180s` first-WAF behavior, while continuing to honor explicit `=0` disabling knobs and `max_concurrent_per_egress` hard caps in `auto` mode.
+- **Bilingual (Chinese + English) project overview & release notes**:
+  - Updated [README.md](README.md) (English) and added [README.zh-CN.md](README.zh-CN.md) (Simplified Chinese) for `gflow-plus` `v1.10.0`.
+  - Updated [docs/plus/README.md](docs/plus/README.md) (Chinese) and added [docs/plus/README.en.md](docs/plus/README.en.md) (English) documenting all 18 `gflow_plus_*` tools and the 5-gear auto speed controller.
+
 ## [1.9.0] - 2026-12-09
 
 ### Added
