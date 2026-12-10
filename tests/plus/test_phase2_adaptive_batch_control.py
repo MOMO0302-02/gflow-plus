@@ -87,6 +87,7 @@ def test_adaptive_cap_starts_at_min_2_and_max_cap_and_persists_aimd(tmp_path: Pa
         noop,
         names=("acc_a", "acc_b", "acc_c", "acc_d"),
         adaptive_step_up_after=3,
+        speed_mode="manual",
     )
     report = scheduler.health_report()
     assert report["adaptive_concurrency"] is True
@@ -138,6 +139,7 @@ def test_adaptive_cap_starts_at_min_2_and_max_cap_and_persists_aimd(tmp_path: Pa
         noop,
         names=("acc_a", "acc_b", "acc_c", "acc_d"),
         adaptive_step_up_after=3,
+        speed_mode="manual",
     )
     assert reloaded.health_report()["egress_groups"][0]["current_cap"] == 4
 
@@ -190,6 +192,7 @@ async def test_can_schedule_enforces_adaptive_current_cap(tmp_path: Path) -> Non
         fake_exec,
         names=("acc_a", "acc_b", "acc_c", "acc_d"),
         adaptive_step_up_after=20,
+        speed_mode="manual",
     )
     # Default adaptive cap starts at 2 -> at most 2 concurrent out of 4 profiles
     batch = await manager.submit_batch([{"kind": "image", "prompt": f"p{i}"} for i in range(4)])

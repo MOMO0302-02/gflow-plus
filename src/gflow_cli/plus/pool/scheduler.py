@@ -27,6 +27,13 @@ from gflow_cli.errors import (
 from gflow_cli.image_batch import resolve_jitter_range
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
 from gflow_cli.plus.pool.browser_pool import WarmBrowserPool, get_warm_browser_pool
+from gflow_cli.plus.pool.gear import (
+    resolve_gear_state,
+    serialize_waf_events,
+    transition_on_rate_limit,
+    transition_on_success,
+    transition_on_waf,
+)
 from gflow_cli.plus.pool.models import AccountHealth, ExecutionOutcome, JobKind
 from gflow_cli.plus.pool.state_store import PlusStateStore
 from gflow_cli.services import credits as credits_service
@@ -154,12 +161,22 @@ def _compute_egress_cap(
     settings: PlusSettings,
     eg_st: dict[str, Any],
     eligible_count: int,
+    *,
+    now: float | None = None,
+    last_activity_override: float = 0.0,
 ) -> int | None:
     """Effective concurrency cap for one egress group (``None`` = static uncapped)."""
     static_limit = settings.max_concurrent_per_egress
     if not settings.adaptive_concurrency:
         return static_limit if static_limit > 0 else None
     max_cap = static_limit if static_limit > 0 else max(1, eligible_count)
+    if settings.speed_mode == "auto":
+        resolved = resolve_gear_state(
+            eg_st,
+            now=now if now is not None else time.time(),
+            last_activity_override=last_activity_override,
+        )
+        return min(resolved.spec.cap, max_cap)
     stored = eg_st.get("current_cap")
     if isinstance(stored, int) and stored >= 1:
         return min(stored, max_cap)
@@ -305,6 +322,15 @@ class _LaneScheduler:
             )
         return max(1, eligible_count)
 
+    def _auto_gear_enabled(self) -> bool:
+        return self._settings.speed_mode == "auto"
+
+    def _egress_in_memory_activity(self, egress_key: str) -> float:
+        return max(
+            self._egress_last_submit.get(egress_key, 0.0),
+            self._egress_last_finish.get(egress_key, 0.0),
+        )
+
     def _resolve_egress_cap(
         self,
         egress_key: str,
@@ -317,7 +343,13 @@ class _LaneScheduler:
             return limit if limit > 0 else None
         state = eg_st if eg_st is not None else self._store.get_egress_state(egress_key)
         max_cap = self._egress_max_cap(egress_key, eligible_count=eligible_count)
-        return _compute_egress_cap(self._settings, state, max_cap)
+        return _compute_egress_cap(
+            self._settings,
+            state,
+            max_cap,
+            now=self._clock(),
+            last_activity_override=self._egress_in_memory_activity(egress_key),
+        )
 
     def _is_egress_busy(self, egress_key: str, *, cap: int | None = None) -> bool:
         limit = cap if cap is not None else self._resolve_egress_cap(egress_key)
@@ -437,22 +469,20 @@ class _LaneScheduler:
     ) -> float:
         """Enforce adaptive, jittered, kind-aware spacing on ``egress_key``.
 
-        - Images use ``image_egress_min_interval_s``; videos/extends/upscales use
-          ``egress_min_interval_s`` (cross-account switches always use at least
-          ``egress_min_interval_s``).
-        - Multiplies base spacing by the egress AIMD ``backoff_multiplier`` (raised
-          after WAF/429 and decayed gradually after consecutive successes).
-        - Applies uniform human-like jitter ``[1.0, 1.0 + egress_jitter_ratio]``.
-        - Inserts a periodic breather pause every ``egress_breather_every`` videos.
+        - In ``auto`` speed mode, the active gear (G1-G5) supplies separate image/video
+          submit and cross-account switch gaps, jitter, and breather duration without
+          stacking ``backoff_multiplier`` on top.
+        - In ``manual`` speed mode, uses ``image_egress_min_interval_s`` /
+          ``egress_min_interval_s`` multiplied by AIMD ``backoff_multiplier``.
+        - Applies uniform human-like jitter ``[1.0, 1.0 + jitter_ratio]`` and inserts a
+          periodic breather pause every ``egress_breather_every`` videos.
         """
-        base_gap = (
-            self._settings.image_egress_min_interval_s
-            if kind == "image"
-            else self._settings.egress_min_interval_s
-        )
-        switch_gap = self._settings.egress_min_interval_s
-        if base_gap <= 0 and switch_gap <= 0:
-            return 0.0
+        if not self._auto_gear_enabled():
+            if (
+                self._settings.egress_min_interval_s <= 0
+                and (kind != "image" or self._settings.image_egress_min_interval_s <= 0)
+            ):
+                return 0.0
         lock = self._egress_pacing_locks.get(egress_key)
         if lock is None:
             lock = asyncio.Lock()
@@ -460,32 +490,26 @@ class _LaneScheduler:
         async with lock:
             now = self._clock()
             egress_st = self._store.get_egress_state(egress_key)
-            raw_mult = egress_st.get("backoff_multiplier")
-            backoff = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
             videos_since = int(egress_st.get("videos_since_breather") or 0)
-
             last_submit, last_finish, last_profile = self._egress_timing(egress_key, egress_st)
-            backoff = self._decay_idle_backoff(
-                egress_key, egress_st, now, backoff, last_submit, last_finish
-            )
 
-            jitter_ratio = self._settings.egress_jitter_ratio
-            jitter_factor = 1.0 + (
-                random.uniform(0.0, jitter_ratio) if jitter_ratio > 0 else 0.0  # noqa: S311
+            (
+                effective_gap,
+                effective_switch_gap,
+                backoff,
+                breather_triggered,
+                gear_num,
+            ) = self._resolve_pacing_gaps(
+                egress_key=egress_key,
+                egress_st=egress_st,
+                kind=kind,
+                now=now,
+                last_submit=last_submit,
+                last_finish=last_finish,
+                videos_since=videos_since,
             )
-
-            effective_gap = base_gap * backoff * jitter_factor
-            effective_switch_gap = max(base_gap, switch_gap) * backoff * jitter_factor
-
-            breather_triggered = (
-                kind in ("video", "extend")
-                and self._settings.egress_breather_every > 0
-                and self._settings.egress_breather_s > 0
-                and videos_since >= self._settings.egress_breather_every
-            )
-            if breather_triggered:
-                breather_gap = self._settings.egress_breather_s * backoff * jitter_factor
-                effective_gap = max(effective_gap, breather_gap)
+            if effective_gap <= 0 and effective_switch_gap <= 0:
+                return 0.0
 
             wait_s = 0.0
             if last_submit > 0 and effective_gap > 0:
@@ -517,6 +541,7 @@ class _LaneScheduler:
                     kind=kind,
                     wait_s=round(wait_s, 2),
                     backoff=backoff,
+                    gear=gear_num,
                     breather=breather_triggered,
                 )
                 await self._sleep(wait_s)
@@ -525,6 +550,78 @@ class _LaneScheduler:
             self._egress_last_submit[egress_key] = self._clock()
             self._egress_last_profile[egress_key] = profile
             return wait_s
+
+    def _resolve_pacing_gaps(
+        self,
+        *,
+        egress_key: str,
+        egress_st: dict[str, Any],
+        kind: JobKind,
+        now: float,
+        last_submit: float,
+        last_finish: float,
+        videos_since: int,
+    ) -> tuple[float, float, float, bool, int | None]:
+        breather_triggered = (
+            kind in ("video", "extend")
+            and self._settings.egress_breather_every > 0
+            and self._settings.egress_breather_s > 0
+            and videos_since >= self._settings.egress_breather_every
+        )
+        if self._auto_gear_enabled():
+            resolved = resolve_gear_state(
+                egress_st,
+                now=now,
+                last_activity_override=max(last_submit, last_finish),
+            )
+            if resolved.warmed_up:
+                self._store.upsert_egress_state(
+                    egress_key,
+                    speed_gear=resolved.spec.gear,
+                    gear_clean_successes=0,
+                    waf_events_json=serialize_waf_events(resolved.recent_wafs),
+                    gear_reason=resolved.reason,
+                )
+            spec = resolved.spec
+            if kind == "image":
+                disabled = self._settings.image_egress_min_interval_s <= 0
+                base_gap = 0.0 if disabled else spec.image_gap_s
+                switch_gap = 0.0 if disabled else spec.image_switch_gap_s
+            else:
+                disabled = self._settings.egress_min_interval_s <= 0
+                base_gap = 0.0 if disabled else spec.video_gap_s
+                switch_gap = 0.0 if disabled else spec.video_switch_gap_s
+            jitter_ratio = 0.0 if self._settings.egress_jitter_ratio <= 0 else spec.jitter_ratio
+            jitter_factor = 1.0 + (
+                random.uniform(0.0, jitter_ratio) if jitter_ratio > 0 else 0.0  # noqa: S311
+            )
+            effective_gap = base_gap * jitter_factor
+            effective_switch_gap = max(base_gap, switch_gap) * jitter_factor
+            if breather_triggered:
+                effective_gap = max(effective_gap, spec.breather_s * jitter_factor)
+            return effective_gap, effective_switch_gap, 1.0, breather_triggered, spec.gear
+
+        base_gap = (
+            self._settings.image_egress_min_interval_s
+            if kind == "image"
+            else self._settings.egress_min_interval_s
+        )
+        switch_gap = self._settings.egress_min_interval_s
+        raw_mult = egress_st.get("backoff_multiplier")
+        backoff = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
+        backoff = self._decay_idle_backoff(
+            egress_key, egress_st, now, backoff, last_submit, last_finish
+        )
+        jitter_ratio = self._settings.egress_jitter_ratio
+        jitter_factor = 1.0 + (
+            random.uniform(0.0, jitter_ratio) if jitter_ratio > 0 else 0.0  # noqa: S311
+        )
+        effective_gap = base_gap * backoff * jitter_factor
+        effective_switch_gap = max(base_gap, switch_gap) * backoff * jitter_factor
+        if breather_triggered:
+            breather_gap = self._settings.egress_breather_s * backoff * jitter_factor
+            effective_gap = max(effective_gap, breather_gap)
+        return effective_gap, effective_switch_gap, backoff, breather_triggered, None
 
     def _egress_timing(
         self, egress_key: str, state: dict[str, Any]
@@ -683,7 +780,11 @@ class AccountPoolScheduler(_LaneScheduler):
             eg_cd_until = eg_st.get("cooldown_until")
             eg_in_cooldown = isinstance(eg_cd_until, (int, float)) and float(eg_cd_until) > now
             eg_cap = _compute_egress_cap(
-                self._settings, eg_st, egress_eligible_counts.get(egress, 0)
+                self._settings,
+                eg_st,
+                egress_eligible_counts.get(egress, 0),
+                now=now,
+                last_activity_override=self._egress_in_memory_activity(egress),
             )
             sticky_proj, sticky_uses = self._active_sticky_project(st, now)
             out.append(
@@ -872,6 +973,7 @@ class AccountPoolScheduler(_LaneScheduler):
             "egress_groups": list(egress_summary.values()),
             "max_concurrent_per_egress": self._settings.max_concurrent_per_egress,
             "adaptive_concurrency": self._settings.adaptive_concurrency,
+            "speed_mode": self._settings.speed_mode,
             "max_inflight_videos_per_profile": self._settings.max_inflight_videos_per_profile,
             "sticky_profile_per_egress": self._settings.sticky_profile_per_egress,
             "sticky_project": self._settings.sticky_project,
@@ -914,6 +1016,7 @@ class AccountPoolScheduler(_LaneScheduler):
                 active_map = self._egress_active_profiles.get(acc.egress_group, {})
                 prof_list: list[str] = []
                 egress_profiles[acc.egress_group] = prof_list
+                gear_fields = self._gear_summary_fields(acc.egress_group, eg_st, now)
                 egress_summary[acc.egress_group] = {
                     "egress_group": acc.egress_group,
                     "profiles": prof_list,
@@ -927,9 +1030,45 @@ class AccountPoolScheduler(_LaneScheduler):
                     "backoff_multiplier": backoff,
                     "cooldown_remaining_s": rem,
                     "cooldown_reason": acc.egress_cooldown_reason if rem > 0 else None,
+                    **gear_fields,
                 }
             egress_profiles[acc.egress_group].append(acc.profile)
         return egress_summary
+
+    def _gear_summary_fields(
+        self, egress_key: str, eg_st: dict[str, Any], now: float
+    ) -> dict[str, Any]:
+        if not self._auto_gear_enabled():
+            return {
+                "speed_mode": self._settings.speed_mode,
+                "gear": None,
+                "gear_label": None,
+                "next_upshift_in": None,
+                "recent_wafs_5m": 0,
+                "gear_reason": None,
+            }
+        resolved = resolve_gear_state(
+            eg_st,
+            now=now,
+            last_activity_override=self._egress_in_memory_activity(egress_key),
+        )
+        spec = resolved.spec
+        img_off = self._settings.image_egress_min_interval_s <= 0
+        vid_off = self._settings.egress_min_interval_s <= 0
+        return {
+            "speed_mode": self._settings.speed_mode,
+            "gear": spec.gear,
+            "gear_name": spec.name,
+            "gear_label": spec.label,
+            "gear_cli_tag": spec.cli_tag,
+            "image_gap_s": 0.0 if img_off else spec.image_gap_s,
+            "image_switch_gap_s": 0.0 if img_off else spec.image_switch_gap_s,
+            "video_gap_s": 0.0 if vid_off else spec.video_gap_s,
+            "video_switch_gap_s": 0.0 if vid_off else spec.video_switch_gap_s,
+            "next_upshift_in": resolved.next_upshift_in,
+            "recent_wafs_5m": len(resolved.recent_wafs),
+            "gear_reason": resolved.reason,
+        }
 
     def clear_sticky_project(self, profile: str | None = None) -> int:
         """Clear cached sticky Flow project for one profile or all profiles."""
@@ -955,6 +1094,7 @@ class AccountPoolScheduler(_LaneScheduler):
             consecutive_successes=0,
             clear_current_cap=True,
             adaptive_clean_successes=0,
+            clear_gear=True,
         )
         self._notify_state_changed()
         return 1
@@ -1227,6 +1367,89 @@ class AccountPoolScheduler(_LaneScheduler):
             last_used_at=now,
             clear_sticky_project=clear_stale_proj,
         )
+        if self._auto_gear_enabled():
+            new_mult = self._record_auto_failure(
+                egress=egress,
+                eg_st=eg_st,
+                decision=decision,
+                now=now,
+                cur_mult=cur_mult,
+            )
+        else:
+            new_mult = self._record_manual_failure(
+                egress=egress,
+                eg_st=eg_st,
+                decision=decision,
+                now=now,
+                cur_mult=cur_mult,
+                cur_streak=cur_streak,
+            )
+        log.info(
+            "plus.pool.attempt_failed",
+            profile=profile,
+            egress_group=egress,
+            error_type=outcome.error_type,
+            charged=outcome.charged,
+            retry_other=decision.retry_other_profile,
+            cooldown_s=decision.cooldown_s,
+            backoff_multiplier=new_mult,
+        )
+        self._notify_state_changed(all_waiters=decision.cooldown_reason == "auth_required")
+        return decision
+
+    def _record_auto_failure(
+        self,
+        *,
+        egress: str,
+        eg_st: dict[str, Any],
+        decision: FailoverDecision,
+        now: float,
+        cur_mult: float,
+    ) -> float:
+        override = self._egress_in_memory_activity(egress)
+        if decision.cooldown_reason == "waf_unusual_activity":
+            trans = transition_on_waf(
+                eg_st,
+                now=now,
+                egress_waf_cooldown_cap_s=self._settings.egress_waf_cooldown_s,
+                last_activity_override=override,
+            )
+            cd_until = (now + trans.egress_cooldown_s) if trans.egress_cooldown_s > 0 else None
+            cd_reason = "egress_waf_unusual_activity" if trans.egress_cooldown_s > 0 else None
+            self._store.upsert_egress_state(
+                egress,
+                cooldown_until=cd_until,
+                cooldown_reason=cd_reason,
+                last_used_at=now,
+                speed_gear=trans.gear,
+                gear_clean_successes=trans.clean_successes,
+                waf_events_json=serialize_waf_events(trans.waf_events),
+                gear_reason=trans.reason,
+            )
+        elif decision.cooldown_reason == "rate_limited":
+            trans = transition_on_rate_limit(eg_st, now=now, last_activity_override=override)
+            self._store.upsert_egress_state(
+                egress,
+                last_used_at=now,
+                speed_gear=trans.gear,
+                gear_clean_successes=trans.clean_successes,
+                waf_events_json=serialize_waf_events(trans.waf_events),
+                gear_reason=trans.reason,
+            )
+        else:
+            self._store.upsert_egress_state(egress, last_used_at=now)
+        return cur_mult
+
+    def _record_manual_failure(
+        self,
+        *,
+        egress: str,
+        eg_st: dict[str, Any],
+        decision: FailoverDecision,
+        now: float,
+        cur_mult: float,
+        cur_streak: int,
+    ) -> float:
         if decision.cooldown_reason in ("waf_unusual_activity", "rate_limited"):
             new_mult = min(4.0, round(cur_mult * 1.8, 2))
             new_streak = 0
@@ -1267,18 +1490,7 @@ class AccountPoolScheduler(_LaneScheduler):
                 current_cap=new_cap,
                 adaptive_clean_successes=new_clean,
             )
-        log.info(
-            "plus.pool.attempt_failed",
-            profile=profile,
-            egress_group=egress,
-            error_type=outcome.error_type,
-            charged=outcome.charged,
-            retry_other=decision.retry_other_profile,
-            cooldown_s=decision.cooldown_s,
-            backoff_multiplier=new_mult,
-        )
-        self._notify_state_changed(all_waiters=decision.cooldown_reason == "auth_required")
-        return decision
+        return new_mult
 
     def _record_success(
         self,
@@ -1337,22 +1549,41 @@ class AccountPoolScheduler(_LaneScheduler):
             sticky_project_updated_at=now if sticky_pid else None,
             sticky_project_uses=sticky_uses,
         )
-        new_cap: int | None = None
-        new_clean: int | None = None
-        if self._settings.adaptive_concurrency and not outcome.skipped_existing:
-            new_cap, new_clean = self._next_adaptive_success_cap(egress, eg_st)
+        if self._auto_gear_enabled():
+            trans = transition_on_success(
+                eg_st,
+                now=now,
+                skipped_existing=outcome.skipped_existing,
+                last_activity_override=self._egress_in_memory_activity(egress),
+            )
+            self._store.upsert_egress_state(
+                egress,
+                last_used_at=now,
+                last_profile=profile,
+                videos_since_breather=new_vids,
+                speed_gear=trans.gear,
+                gear_clean_successes=trans.clean_successes,
+                waf_events_json=serialize_waf_events(trans.waf_events),
+                gear_reason=trans.reason,
+                clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
+            )
+        else:
+            new_cap: int | None = None
+            new_clean: int | None = None
+            if self._settings.adaptive_concurrency and not outcome.skipped_existing:
+                new_cap, new_clean = self._next_adaptive_success_cap(egress, eg_st)
 
-        self._store.upsert_egress_state(
-            egress,
-            last_used_at=now,
-            last_profile=profile,
-            backoff_multiplier=new_mult,
-            consecutive_successes=new_streak,
-            videos_since_breather=new_vids,
-            current_cap=new_cap,
-            adaptive_clean_successes=new_clean,
-            clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
-        )
+            self._store.upsert_egress_state(
+                egress,
+                last_used_at=now,
+                last_profile=profile,
+                backoff_multiplier=new_mult,
+                consecutive_successes=new_streak,
+                videos_since_breather=new_vids,
+                current_cap=new_cap,
+                adaptive_clean_successes=new_clean,
+                clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
+            )
         self._egress_last_profile[egress] = profile
 
     def _next_adaptive_success_cap(self, egress: str, eg_st: dict[str, Any]) -> tuple[int, int]:

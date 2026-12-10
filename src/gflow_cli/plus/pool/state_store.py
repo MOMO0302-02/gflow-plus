@@ -71,7 +71,11 @@ CREATE TABLE IF NOT EXISTS plus_egress_state (
     last_finish_ts REAL,
     last_finish_profile TEXT,
     current_cap INTEGER,
-    adaptive_clean_successes INTEGER NOT NULL DEFAULT 0
+    adaptive_clean_successes INTEGER NOT NULL DEFAULT 0,
+    speed_gear INTEGER,
+    gear_clean_successes INTEGER NOT NULL DEFAULT 0,
+    waf_events_json TEXT NOT NULL DEFAULT '[]',
+    gear_reason TEXT
 );
 """
 
@@ -81,6 +85,10 @@ _EGRESS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("last_finish_profile", "TEXT"),
     ("current_cap", "INTEGER"),
     ("adaptive_clean_successes", "INTEGER NOT NULL DEFAULT 0"),
+    ("speed_gear", "INTEGER"),
+    ("gear_clean_successes", "INTEGER NOT NULL DEFAULT 0"),
+    ("waf_events_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("gear_reason", "TEXT"),
 )
 
 
@@ -496,10 +504,14 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 "UPDATE plus_egress_state "
                 "SET cooldown_until = NULL, cooldown_reason = NULL, "
                 "backoff_multiplier = 1.0, consecutive_successes = 0, "
-                "current_cap = NULL, adaptive_clean_successes = 0 "
+                "current_cap = NULL, adaptive_clean_successes = 0, "
+                "speed_gear = NULL, gear_clean_successes = 0, "
+                "waf_events_json = '[]', gear_reason = NULL "
                 "WHERE cooldown_until IS NOT NULL OR cooldown_reason IS NOT NULL "
                 "OR backoff_multiplier != 1.0 OR current_cap IS NOT NULL "
-                "OR adaptive_clean_successes != 0"
+                "OR adaptive_clean_successes != 0 "
+                "OR speed_gear IS NOT NULL OR gear_clean_successes != 0 "
+                "OR waf_events_json != '[]' OR gear_reason IS NOT NULL"
             )
             return cur.rowcount
 
@@ -549,18 +561,29 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         adaptive_clean_successes: int | None = None,
         clear_current_cap: bool = False,
         clear_cooldown: bool = False,
+        speed_gear: int | None = None,
+        gear_clean_successes: int | None = None,
+        waf_events_json: str | None = None,
+        gear_reason: str | None = None,
+        clear_gear: bool = False,
     ) -> None:
         cap_val = None if clear_current_cap else current_cap
+        gear_val = None if clear_gear else speed_gear
+        gear_clean_val = 0 if clear_gear else gear_clean_successes
+        waf_json_val = "[]" if clear_gear else waf_events_json
+        gear_reason_val = None if clear_gear else gear_reason
         with self._connect() as con:
             con.execute(
                 """
                 INSERT INTO plus_egress_state (
                     egress_key, cooldown_until, cooldown_reason, last_used_at, last_profile,
                     backoff_multiplier, consecutive_successes, videos_since_breather,
-                    current_cap, adaptive_clean_successes
+                    current_cap, adaptive_clean_successes,
+                    speed_gear, gear_clean_successes, waf_events_json, gear_reason
                 ) VALUES (
                     ?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0),
-                    ?, COALESCE(?, 0)
+                    ?, COALESCE(?, 0),
+                    ?, COALESCE(?, 0), COALESCE(?, '[]'), ?
                 )
                 ON CONFLICT(egress_key) DO UPDATE SET
                     cooldown_until = CASE WHEN ? THEN NULL
@@ -574,7 +597,15 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     videos_since_breather = COALESCE(?, videos_since_breather),
                     current_cap = CASE WHEN ? THEN NULL
                         ELSE COALESCE(?, current_cap) END,
-                    adaptive_clean_successes = COALESCE(?, adaptive_clean_successes)
+                    adaptive_clean_successes = COALESCE(?, adaptive_clean_successes),
+                    speed_gear = CASE WHEN ? THEN NULL
+                        ELSE COALESCE(?, speed_gear) END,
+                    gear_clean_successes = CASE WHEN ? THEN 0
+                        ELSE COALESCE(?, gear_clean_successes) END,
+                    waf_events_json = CASE WHEN ? THEN '[]'
+                        ELSE COALESCE(?, waf_events_json) END,
+                    gear_reason = CASE WHEN ? THEN NULL
+                        ELSE COALESCE(?, gear_reason) END
                 """,
                 (
                     egress_key,
@@ -587,6 +618,10 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     videos_since_breather,
                     cap_val,
                     adaptive_clean_successes,
+                    gear_val,
+                    gear_clean_val,
+                    waf_json_val,
+                    gear_reason_val,
                     clear_cooldown,
                     clear_cooldown,
                     backoff_multiplier,
@@ -595,6 +630,14 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                     clear_current_cap,
                     cap_val,
                     adaptive_clean_successes,
+                    clear_gear,
+                    gear_val,
+                    clear_gear,
+                    gear_clean_val,
+                    clear_gear,
+                    waf_json_val,
+                    clear_gear,
+                    gear_reason_val,
                 ),
             )
 

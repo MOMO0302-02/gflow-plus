@@ -17,6 +17,7 @@ from gflow_cli.plus import mcp_plus, mcp_plus_ops
 from gflow_cli.plus.config import PlusSettings, parse_profile_proxies
 from gflow_cli.plus.pool.browser_pool import WarmBrowserPool
 from gflow_cli.plus.pool.executor import validate_payload
+from gflow_cli.plus.pool.gear import SpeedMode
 from gflow_cli.plus.pool.manager import PoolJobManager
 from gflow_cli.plus.pool.models import ExecutionOutcome
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
@@ -47,6 +48,7 @@ def _build_pool(
     max_concurrent_per_egress: int | None = None,
     egress_min_interval_s: float = 0.0,
     egress_waf_cooldown_s: float = 180.0,
+    speed_mode: SpeedMode = "auto",
     now_ref: list[float] | None = None,
     sleeps: list[float] | None = None,
 ) -> tuple[PoolJobManager, AccountPoolScheduler]:
@@ -70,6 +72,7 @@ def _build_pool(
         egress_jitter_ratio=0.0,
         egress_breather_every=0,
         egress_waf_cooldown_s=egress_waf_cooldown_s,
+        speed_mode=speed_mode,
         waf_cooldown_s=600.0,
         max_failover_attempts=3,
         **(
@@ -126,7 +129,8 @@ async def test_default_pool_runs_shared_egress_jobs_in_parallel(tmp_path: Path) 
     assert result["counts"]["succeeded"] == 3
     report = scheduler.health_report()
     assert report["max_concurrent_per_egress"] == 0
-    assert report["egress_groups"][0]["current_cap"] == 2
+    assert report["egress_groups"][0]["gear"] == 3
+    assert report["egress_groups"][0]["current_cap"] == 3
 
 
 @pytest.mark.asyncio
@@ -148,7 +152,7 @@ async def test_waiting_submit_requeues_when_flow_cools_down_shared_egress(
         await release_pacing.wait()
         return 0.0
 
-    manager, scheduler = _build_pool(tmp_path, execute, now_ref=now)
+    manager, scheduler = _build_pool(tmp_path, execute, now_ref=now, speed_mode="manual")
     monkeypatch.setattr(scheduler, "wait_egress_pacing", pacing)
     job = await manager.submit_job(kind="image", task_type="t2i", payload={"prompt": "frame"})
     await asyncio.wait_for(waiting.wait(), timeout=2)
@@ -297,6 +301,7 @@ async def test_waf_on_shared_egress_protects_sibling_and_fails_over_to_second_ip
         ),
         egress_waf_cooldown_s=180.0,
         egress_min_interval_s=0.0,
+        speed_mode="manual",
     )
     job = await manager.submit_job(
         kind="image",

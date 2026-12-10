@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -148,6 +149,15 @@ class PlusSettings(BaseSettings):
             "When true, dynamically adjust per-egress concurrency with AIMD: start at "
             "min(2, max_cap), step down on WAF/unusual-activity/reCAPTCHA, and step up "
             "after adaptive_step_up_after consecutive clean successes (false = static cap)."
+        ),
+    )
+    speed_mode: Literal["auto", "manual"] = Field(
+        default="auto",
+        description=(
+            "Egress pacing & concurrency controller: 'auto' (default) runs the 5-gear "
+            "automatic transmission (G1-G5) with separate image/video switch gaps and "
+            "continuous-flow two-tier WAF braking; 'manual' restores legacy static intervals "
+            "and backoff_multiplier pacing."
         ),
     )
     adaptive_step_up_after: int = Field(

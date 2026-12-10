@@ -130,14 +130,30 @@ def pool_status(as_json: bool) -> None:
     )
     for eg in cast("list[dict[str, Any]]", payload.get("egress_groups", [])):
         cap_str = str(eg["current_cap"]) if eg.get("current_cap") is not None else "uncapped"
-        mult = eg.get("backoff_multiplier", 1.0)
         rem = eg.get("cooldown_remaining_s", 0)
         cd = f" | cooldown={rem}s" if rem else ""
-        console.print(
-            f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
-            f"cap={cap_str} | backoff={mult}x | "
-            f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
-        )
+        if eg.get("gear") is not None:
+            tag = eg.get("gear_cli_tag") or f"G{eg['gear']}"
+            img_gap = eg.get("image_gap_s", 0.0)
+            img_sw = eg.get("image_switch_gap_s", 0.0)
+            vid_gap = eg.get("video_gap_s", 0.0)
+            vid_sw = eg.get("video_switch_gap_s", 0.0)
+            up = eg.get("next_upshift_in")
+            up_str = f"upshift_in={up}" if up is not None else "top_gear"
+            waf5m = eg.get("recent_wafs_5m", 0)
+            console.print(
+                f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
+                f"gear={tag} cap={cap_str} | img={img_gap}s/{img_sw}s "
+                f"vid={vid_gap}s/{vid_sw}s | {up_str} | waf5m={waf5m} | "
+                f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
+            )
+        else:
+            mult = eg.get("backoff_multiplier", 1.0)
+            console.print(
+                f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
+                f"cap={cap_str} | backoff={mult}x | "
+                f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
+            )
 
 
 def _render_progress_tables(report: dict[str, Any]) -> None:

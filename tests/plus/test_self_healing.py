@@ -313,6 +313,7 @@ def _pacing_scheduler(
             egress_min_interval_s=10.0,
             egress_jitter_ratio=0.0,
             egress_breather_every=0,
+            speed_mode="manual",
         ),
         profile_lister=lambda: _profiles("acc_a", "acc_b"),
         clock=lambda: now[0],

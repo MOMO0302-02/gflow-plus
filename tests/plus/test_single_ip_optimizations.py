@@ -88,6 +88,7 @@ def _build_single_ip_pool(
         "max_inflight_videos_per_profile": 2,
         "waf_cooldown_s": 600.0,
         "egress_waf_cooldown_s": 180.0,
+        "speed_mode": "manual",
     }
     if settings_overrides:
         defaults.update(settings_overrides)

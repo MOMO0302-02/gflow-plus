@@ -356,7 +356,7 @@ async def test_mcp_and_cli_progress_and_pool_status_display_cap_and_backoff(
     bad = await mcp_plus_ops.gflow_plus_progress(batch_id="b1", label="x%")
     assert bad["status"] == "error"
 
-    settings = PlusSettings(state_db_path=db_path, stagger_seconds=0.0)
+    settings = PlusSettings(state_db_path=db_path, stagger_seconds=0.0, speed_mode="manual")
     profiles = [
         ProfileMeta(
             name=name,
