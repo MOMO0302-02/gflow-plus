@@ -1,8 +1,13 @@
 <!-- mcp-name: io.github.ffroliva/gflow-cli -->
 
-# gflow-cli: MCP server and CLI for Google Flow (Veo 3.1, Omni, Nano Banana)
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="docs/plus/README.en.md">Plus Guide (EN)</a> | <a href="docs/plus/README.md">Plus 中文手册</a>
+</p>
 
-> **gflow-cli is an open-source MCP server and command-line tool that automates [Google Flow](https://labs.google/fx/tools/flow).** It generates Veo 3.1 and Omni video and Nano Banana and Imagen images from Claude Code, Claude Desktop, Cursor, Codex, VS Code or your terminal, billed to your own Google account's Flow credits. Install it from GitHub with `uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0"` (MIT, macOS, Windows and Linux).
+# gflow-plus (gflow-cli): Multi-Account MCP Server & CLI for Google Flow (Veo 3.1, Omni, Nano Banana 3)
+
+> **gflow-plus is an independently maintained, production-hardened fork of open-source [gflow-cli](https://github.com/ffroliva/gflow-cli) that automates [Google Flow](https://labs.google/fx/tools/flow).** It generates **Veo 3.1 / Omni** videos and **Nano Banana 3 (native 1K/2K, up to 14 refs, 14 aspect ratios)** images from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Antigravity, or your terminal — billed to your own Google account's Flow credits — and adds a **multi-account async job pool, 5-gear automatic speed controller (`G1`–`G5`), self-healing queue, and 18 non-blocking `gflow_plus_*` MCP tools**. Install from GitHub with `uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"` (MIT, macOS, Windows and Linux).
 
 [![CI](https://github.com/ffroliva/gflow-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/ffroliva/gflow-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -18,24 +23,34 @@
 
 An independent project, not affiliated with Google. It drives your own signed-in Flow session in a real Chrome window, so Google's terms apply to your account: read the [DISCLAIMER](DISCLAIMER.md) and [ACCOUNT_SAFETY](docs/ACCOUNT_SAFETY.md).
 
+## gflow-plus highlights (v1.10.0)
+
+Built on top of upstream `gflow-cli` (`src/gflow_cli/plus/`), tailored for high-volume AI agent & batch production workflows ([English Plus Guide](docs/plus/README.en.md) · [中文 Plus 手册](docs/plus/README.md)):
+
+- **5-gear automatic speed controller (`G1`–`G5`, `GFLOW_PLUS_SPEED_MODE=auto`)**: unified per-egress gear table persisted in SQLite across CLI & MCP — separates image and video submit/switch gaps (`G3`: `3.5s/7s` image vs. `15s/15s` video; `G5`: `2s/3.5s` image vs. `10s/12s` video), auto-upshifts on clean streaks, uses continuous-flow two-tier WAF braking (`1st WAF = 0s` egress freeze + downshift so sibling accounts keep flowing; `2nd = 45s`; `3rd+ = 120s` in a 5-min window), and auto-warms back to `G3` after 5 quiet minutes.
+- **Multi-account async pool & DAG batches**: non-blocking `gflow_plus_submit_*` / `gflow_plus_submit_batch` (supports `manifest_path`, `dry_run`, `job:<label>` dependency chaining, `skip_if_exists`), per-profile warm Chrome reuse, sticky Flow projects, and up to 2 pipelined in-flight videos per account.
+- **Nano Banana 3 default + native 1K/2K**: `nano3` (`BELUGA_THINKING_MED`) is the default image model with native `1k`/`2k`, `thinking_level`, up to **14 reference images**, and all **14 aspect ratios** (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `2:3`, `3:2`, `4:5`, `5:4`, `21:9`, `1:4`, `4:1`, `1:8`, `8:1`).
+- **Self-healing & zero-double-charge safety**: startup + periodic orphan recovery, pre-submit stall watchdog, `superseded_by` retry guard, **0-credit media recovery** (`gflow_plus_recover_media`), `r2v` reference video audio stripping (`strip_audio=True`), strict unknown MCP parameter rejection with `"did you mean?"` hints, and multi-root `GFLOW_CLI_ALLOWED_OUTPUT_DIRS`.
+
 ## gflow-cli at a glance
 
 | | |
 |---|---|
-| **What it is** | One Python package that is both a CLI (`gflow`) and an MCP server (`gflow mcp run`, `gflow serve`) for Google Flow |
-| **Agent surface** | **27 MCP tools** plus resources and prompts, over stdio and Streamable HTTP |
-| **Terminal surface** | 70+ commands with typed exit codes, most with `--json` output; `gflow --help --json` prints the whole tree for agents |
-| **Video models** | Veo 3.1 Lite, Fast and Quality; Omni Flash and Omni 1.2 Flash (up to 15 s, up to 7 reference images) |
-| **Image models** | Nano Banana 3 (default), Nano Banana 2.1, Nano Banana Pro (retiring 2026-12-22), Nano Banana 2 Lite, Imagen 4 |
-| **Works with** | Claude Code (plugin), Claude Desktop, Cursor, VS Code, Codex, any MCP client, shell scripts and CI |
+| **What it is** | One Python package (`gflow-plus`) providing both a CLI (`gflow`, `gflow plus`) and an MCP server (`gflow mcp run`, `gflow serve`) for Google Flow |
+| **Agent surface** | **27 MCP tools** plus 18 non-blocking `gflow_plus_*` async pool tools ([Plus Guide](docs/plus/README.en.md)), resources and prompts, over stdio and Streamable HTTP |
+| **Terminal surface** | 70+ commands plus `gflow plus` pool commands with typed exit codes and `--json` output; `gflow --help --json` prints the whole tree for agents |
+| **Video models** | Veo 3.1 Lite, Fast and Quality; Omni Flash and Omni 1.2 Flash (up to 15 s, up to 7 reference images, `360p`/`720p`, `r2v` `strip_audio`) |
+| **Image models** | Nano Banana 3 (default, native `1k`/`2k`, 14 refs, 14 aspects), Nano Banana 2.1, Nano Banana Pro (retiring 2026-12-22), Nano Banana 2 Lite, Imagen 4 |
+| **Multi-account & speed** | SQLite-backed multi-account pool, optional per-profile proxies, 5-gear auto speed (`G1`–`G5`) with continuous-flow WAF braking, live telemetry via `gflow_plus_health` / `gflow_plus_progress` |
+| **Works with** | Claude Code (plugin), Claude Desktop, Cursor, VS Code, Codex, Antigravity, any MCP client, shell scripts and CI |
 | **Cost** | Free and MIT-licensed. Video bills your own Flow credits; images spend no credits (they count against a daily image quota) |
-| **Maturity** | 130+ releases since May 2026; every release since v0.54.0 is live-verified against real Google Flow before it ships |
+| **Maturity** | Built on 130+ upstream releases + live-verified `gflow-plus` v1.x releases against real Google Flow |
 
 ## What can gflow-cli do?
 
 - **Generate video**: text-to-video, image-to-video with a start and an end frame, and reference-to-video, on Veo 3.1 and Omni (`gflow video t2v | i2v | r2v`, or `gflow video generate` to pick the mode for you).
 - **Make long videos**: `gflow video extend --segments N` continues a clip past Flow's 8 s limit with a continuous join, `gflow video chain` links shots frame to frame, and `gflow scene create` stitches clips server-side for free.
-- **Generate images**: text-to-image and image-to-image, 1–4 per call, five aspect ratios (`gflow image t2i | i2i`).
+- **Generate images**: text-to-image and image-to-image, 1–4 per call, native `1k`/`2k` on Nano Banana 3, up to 14 reference images and 14 aspect ratios (`gflow image t2i | i2i` or async `gflow_plus_submit_image`).
 - **Keep characters consistent**: `gflow character create` makes a reusable Flow Character (face, body, voice), and prompts can mention it as `@Name`.
 - **Upscale**: video to 1080p (or a GIF), images to 2K, or 4K on an Ultra plan.
 - **Run batches and pipelines**: JSON batch runs where a row can build on an earlier row (`gflow run`), multi-scene films from a manifest (`gflow movie run`), and persistent Agent-Mode briefs (`gflow instructions`).
@@ -49,7 +64,7 @@ Features on the way are tracked in [#1367](https://github.com/ffroliva/gflow-cli
 Install gflow-cli and sign in once, then register the MCP server with your client.
 
 ```bash
-uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0"
+uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
 gflow auth login --browser chrome
 ```
 
@@ -60,7 +75,7 @@ gflow auth login --browser chrome
 | **Cursor** | `gflow mcp setup --target cursor` |
 | **VS Code** | `gflow mcp setup --target vscode` |
 | **Codex** | Skills: from a clone, `codex plugin marketplace add .` then `codex plugin add gflow@gflow-cli`; MCP: register `gflow mcp run` as a stdio server |
-| **Any MCP client** | command `uvx`, arguments `--from git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0 gflow mcp run`; or `gflow serve` for Streamable HTTP at `/mcp` |
+| **Any MCP client** | command `uvx`, arguments `--from git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0 gflow mcp run`; or `gflow serve` for Streamable HTTP at `/mcp` |
 
 The Claude Code plugin ships disabled, because enabling it starts a server that can spend your Veo credits. For a hard guarantee, register `gflow mcp run --no-spend`, which never registers the credit-spending tools. Full setup: [docs/MCP.md](docs/MCP.md).
 
@@ -69,11 +84,11 @@ The Claude Code plugin ships disabled, because enabling it starts a server that 
 Compatible with **macOS** (Apple Silicon & Intel), **Windows**, and **Linux** (x86_64 / Xvfb).
 
 ```bash
-# 1 · Install from a GitHub release tag (uv recommended; also: pip install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0")
-uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0"
-uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0" playwright install chromium     # one-time, ~150 MB
+# 1 · Install from a GitHub release tag (uv recommended; also: pip install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0")
+uv tool install "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
+uv tool run --from "gflow-plus @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0" playwright install chromium     # one-time, ~150 MB
 # optional extras: 'gflow-plus[tts]' for `audio narrate` (Edge), 'gflow-plus[chain]' for `video chain`/`assemble`/`captions`,
-#   e.g. uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.0.0"
+#   e.g. uv tool install "gflow-plus[chain] @ git+https://github.com/MOMO0302-02/gflow-plus@v1.10.0"
 # later: upgrade by rerunning the install with the new tag and --force (keep your extras in the spec)
 
 # 2 · Authenticate (one-time, opens a real Chrome window)
@@ -161,7 +176,7 @@ Compared from each project's own README on 2026-11-19 (the kodelyx/flow-agent co
 | Characters | Yes | Yes, with edit | Yes, with edit | — | Yes | Yes |
 | Upscale | Video 1080p, image 2K/4K | 1080p, 2K | — | — | 2K, 4K | 4K |
 | OpenAI-compatible API | No | — | — | **Yes** | — | — |
-| Pool credits across Google accounts | No (one profile per call; switch with `gflow auth use`) | — | — | **Yes** | — | — |
+| Pool credits across Google accounts | **Yes** (`gflow plus` multi-account pool with 5-gear auto speed & optional per-profile proxies) | — | — | **Yes** | — | — |
 | Spend lockout for agents (`--no-spend`) | **Yes** | — | — | — | — | — |
 | `charged` field on every error | **Yes** | — | — | — | — | — |
 | Per-call credit cap | Yes (`--max-credits`, read from Flow's own quote) | Yes (`max_credits`) | — | — | — | — |
@@ -216,7 +231,7 @@ Reproduce the recording with [`scripts/record_demo.ps1`](scripts/record_demo.ps1
 
 | Topic | Read |
 |---|---|
-| 🎯 **Getting started** | [User Guide](docs/USER_GUIDE.md) · [Usage](docs/USAGE.md) · [Configuration](docs/CONFIGURATION.md) |
+| 🎯 **Getting started** | [User Guide](docs/USER_GUIDE.md) · [Usage](docs/USAGE.md) · [Configuration](docs/CONFIGURATION.md) · [Plus Guide (EN)](docs/plus/README.en.md) · [Plus 中文手册](docs/plus/README.md) |
 | **Storage & catalog** | [External Storage](docs/EXTERNAL_STORAGE.md) · [Data Layer](docs/DATA_LAYER.md) |
 | 🎭 **Characters** | [Characters](docs/CHARACTER.md), reusable subjects (`gflow character`) |
 | 🤖 **Agentic & automation** | [Instructions](docs/INSTRUCTIONS.md) (`gflow instructions`, persistent brief cards) · [Movie](docs/MOVIE.md) (`gflow movie`, multi-scene manifests) · [Tools](docs/TOOLS.md) (`--tool`, prompt rewriting) · [MCP server](docs/MCP.md) (`gflow mcp run` / `gflow serve`) |

@@ -1,3 +1,8 @@
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a> ·
+  <a href="../../README.zh-CN.md">项目主页 (中文)</a> | <a href="../../README.md">Home (EN)</a>
+</p>
+
 # gflow-cli Plus（二次开发分支说明）
 
 Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部在 `src/gflow_cli/plus/`，
@@ -9,7 +14,7 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 | 问题 | Plus 的做法 |
 |---|---|
 | MCP 调用超过 50 秒被客户端掐断 | 提交工具 1 秒内返回 `job_id` / `batch_id`，生成在后台跑；`gflow_plus_wait_jobs` 每次最多等 35 秒 |
-| 多个账号要手动分活 | 同一出口下的空闲账号可以重叠执行任务，提交按共享间隔错开。调度优先复用上次可用账号，忙时可使用其他空闲账号 |
+| 多个账号要手动分活 | 同一出口默认启用 **5 档自动变速箱（`G1`–`G5`）**：空闲账号按档位并发、图/视提交与换号间隔分离、顺风自动升档、偶发 WAF 软刹车不停摆；调度优先复用粘性账号，忙时并行溢流到其他空闲号 |
 | 同账号并发撞锁、窗口抢焦点 | 同一账号内用锁协调提交。浏览器冷启动错开 2.5 秒，复用已打开的浏览器时跳过启动等待 |
 | 任务栏不停闪自动化 Chrome 的图标 | Windows 上把屏幕外的 gflow Chrome 窗口从任务栏隐藏（页面照常渲染，不是无头模式） |
 | 返工时重复生成、重复扣费 | `out_file` 已存在且非空就跳过（Flow 把 `.png` 改存成 `.jpg` 时也认） |
@@ -19,15 +24,34 @@ Plus 是本 fork 在官方 gflow-cli 之上加的多账号能力，代码全部�
 
 - 只有**确定没扣费**（`charged == "no"`）的失败才会换账号重试：限流、余额不足、账号被占用、提交前的界面或网络问题。
 - 进入提交阶段后的失败（`charged` 为 `maybe` / `yes`）一律停手，不换号重跑，结果里 `may_have_spent: true`。
-- Flow 提示“检测到异常活动”（`PUBLIC_ERROR_UNUSUAL_ACTIVITY`）时，按配置冷却该账号及其出口。已分配但还在等本地提交间隔的任务会重新检查冷却，必要时回到队列。永久排除由 `profile-control exclude` 手动设置。
+- Flow 提示“检测到异常活动”（`PUBLIC_ERROR_UNUSUAL_ACTIVITY`）或 reCAPTCHA 拒绝时：出事单号默认冷却 10 分钟（`600s`）；在默认自动挡（`GFLOW_PLUS_SPEED_MODE=auto`）下按 **5 分钟滑动窗口两级刹车**——第 1 次仅降档不停摆（`0s` 出口冻结，其余健康号继续流），第 2 次全出口短停 `45s`，第 3 次及以上停 `120s` 直落 `G1`。已分配但还在等本地提交间隔的任务会重新检查冷却，必要时回到队列。永久排除由 `profile-control exclude` 手动设置。
+
+## 5 档自动变速箱（`G1`–`G5`，默认开启）
+
+默认 `GFLOW_PLUS_SPEED_MODE=auto` 在每个出口 IP 维护一套跨进程持久化于 SQLite 的统一档位表（`plus_egress_state`），图片与视频同档异速，且**不再叠加 `backoff_multiplier` 双重限速**：
+
+| 档位 | 名称 | 同 IP 并发 | 图片提交 / 换号 | 视频提交 / 换号 | 随机抖动 | 视频呼吸停顿（每 7 条） | 升档所需干净成功数 |
+| :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **G5** | `turbo`（极速满血） | `4` | `2.0s` / `3.5s` | `10.0s` / `12.0s` | `15%` | `15s` | —（顶档） |
+| **G4** | `fast`（高速主力） | `4` | `2.5s` / `5.0s` | `12.0s` / `14.0s` | `20%` | `20s` | `10` → G5 |
+| **G3** | `cruise`（默认起跑） | `3` | `3.5s` / `7.0s` | `15.0s` / `15.0s` | `25%` | `25s` | `6` → G4 |
+| **G2** | `cautious`（稳健缓行） | `2` | `6.0s` / `10.0s` | `20.0s` / `22.0s` | `35%` | `35s` | `4` → G3 |
+| **G1** | `crawl`（爬行保命） | `1` | `10.0s` / `15.0s` | `30.0s` / `35.0s` | `40%` | `45s` | `3` → G2 |
+
+- **不断流换挡规则**：
+  - 5 分钟内第 1 次 WAF：出事号冷却 `600s`，同 IP 其余号 `0s` 停顿继续跑，出口档位降温（`G5 → G3`，其余 `-1`）。
+  - 5 分钟内第 2 次 WAF：全出口短停 `45s` 并降至 `<= G2`；第 3 次及以上：停 `120s` 直落 `G1`。
+  - HTTP `429`：出事号冷却 `180s`，出口 `0s` 停顿、柔和降 1 档，不计入 5 分钟 WAF 风暴计数。
+  - 空闲回暖：低档（`G1`/`G2`）且无活跃冷却时，空闲满 5 分钟自动回暖到 `G3`；在途成功绝不提前清空活跃冷却或在冷却期升档。
+  - 设 `GFLOW_PLUS_SPEED_MODE=manual` 可随时切回旧版手动间隔 + `backoff_multiplier` 逻辑。
 - 刷新余额时跳过正在出图的账号，读余额期间占住该账号车道，避免和任务抢浏览器。
 
 ## MCP 工具
 
 | 工具 | 用途 | 花积分 |
 |---|---|---|
-| `gflow_plus_health` | 各账号健康、余额、冷却、推荐车道；默认 `refresh=false` 只读缓存（不驱逐热浏览器），可选 `"stale"` 只刷过期缓存或 `true` 强制刷新，支持 `compact=true` | 否 |
-| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数 + 各出口当前自适应并发上限与退避倍率，不联网；支持 `compact=true` 精简输出 | 否 |
+| `gflow_plus_health` | 各账号健康、余额、冷却、推荐车道与各出口当前自动挡位（`gear`、图/视间隔、距升档次数、5 分钟 WAF 次数）；默认 `refresh=false` 只读缓存（不驱逐热浏览器），可选 `"stale"` 只刷过期缓存或 `true` 强制刷新，支持 `compact=true` | 否 |
+| `gflow_plus_pool_status` | 缓存状态 + 活跃任务数 + 各出口当前自动挡位 / 并发上限与冷却状态，不联网；支持 `compact=true` 精简输出 | 否 |
 | `gflow_plus_progress` | 只读 SQL 进度报告（不受 500 条上限限制）：按 `batch_id`、`label` LIKE 模式或 `since_hours` 时间窗口查全量状态计数、Top 失败原因、单号 15/60 分钟吞吐与中位耗时、总 ETA、运行中任务与阶段 | 否 |
 | `gflow_plus_list_batches` | 按时间倒序列出最近批次及各状态汇总计数（单条索引 SQL `GROUP BY`，支持 `limit` / `status` 过滤） | 否 |
 | `gflow_plus_submit_image` | 提交一张图（有 `ref_paths` 为 i2i，否则 t2i），默认 `9:16`、`nano3`（支持 `resolution` `1k`/`2k`、`thinking_level`、14 张参考图、`fail_if_unhealthy`） | 图片 0 积分 |
@@ -91,14 +115,15 @@ gflow plus hide-taskbar [--json]
 | `GFLOW_PLUS_WAF_COOLDOWN_S` | `600` | "检测到异常活动"后的单账号冷却 |
 | `GFLOW_PLUS_PROFILE_PROXIES` | 空（默认单 IP 共用） | 可选：按账号绑定独立代理（逗号分隔 `profile=scheme://host:port`，不含密码）；也可用 `profile-control set_proxy` 运行时持久化绑定；不配时默认共用本机单 IP |
 | `GFLOW_PLUS_MAX_CONCURRENT_PER_EGRESS` | `0` | 同一出口任务的本地并发上限。`0` 表示以上线可用账号数为上限，提交间隔仍生效 |
-| `GFLOW_PLUS_ADAPTIVE_CONCURRENCY` | `1` | 按出口组动态 AIMD 调整并发上限：初始 `min(2, max_cap)`，遇 WAF/异常活动/reCAPTCHA 减 1（最低 1），连续干净成功后逐步加 1；设 `0` 恢复静态行为 |
-| `GFLOW_PLUS_ADAPTIVE_STEP_UP_AFTER` | `8` | 同一出口组无 WAF 连续成功多少次后将自适应并发上限 `current_cap` 加 1 |
-| `GFLOW_PLUS_EGRESS_MIN_INTERVAL_S` | `15` | 同一出口组连续视频提交或跨账号切换的基础最小间隔秒数 |
-| `GFLOW_PLUS_IMAGE_EGRESS_MIN_INTERVAL_S` | `4` | 同一出口组连续图片提交的基础最小间隔秒数（0 积分图片更轻量） |
-| `GFLOW_PLUS_EGRESS_JITTER_RATIO` | `0.4` | 出口间隔的拟人随机抖动比例（`0.4` 即在基础间隔的 `1.0x~1.4x` 间随机，遇 WAF/429 自动触发 AIMD 退避倍率并逐步恢复） |
-| `GFLOW_PLUS_EGRESS_BREATHER_EVERY` | `7` | 同一出口组每连续完成 N 条视频插入一次较长呼吸停顿（`0` 关闭） |
-| `GFLOW_PLUS_EGRESS_BREATHER_S` | `35` | 周期呼吸停顿的基础秒数（同样叠加随机抖动与退避倍率） |
-| `GFLOW_PLUS_EGRESS_WAF_COOLDOWN_S` | `180` | 某账号触发 WAF 后对其所属出口组施加的软冷却秒数（保护同 IP 其他号不顶上送死，不影响其他独立代理组） |
+| `GFLOW_PLUS_SPEED_MODE` | `auto` | 速度控制器模式：`auto`（默认）启用 5 档自动变速箱（`G1`–`G5`，图/视换号间隔分离 + 不断流两级 WAF 刹车）；`manual` 回退旧版固定间隔与 `backoff_multiplier` 逻辑 |
+| `GFLOW_PLUS_ADAPTIVE_CONCURRENCY` | `1` | 动态并发开关：`auto` 模式下按当前档位限制并发，`manual` 模式下走旧版 AIMD；设 `0` 恢复静态上限 |
+| `GFLOW_PLUS_ADAPTIVE_STEP_UP_AFTER` | `8` | 仅 `manual` 模式：同一出口组无 WAF 连续成功多少次后将自适应并发上限 `current_cap` 加 1 |
+| `GFLOW_PLUS_EGRESS_MIN_INTERVAL_S` | `15` | `manual` 模式下的视频提交与跨号切换最小间隔；`auto` 模式下设 `0` 可显式关闭视频节流 |
+| `GFLOW_PLUS_IMAGE_EGRESS_MIN_INTERVAL_S` | `4` | `manual` 模式下的图片提交最小间隔；`auto` 模式下设 `0` 可显式关闭图片节流 |
+| `GFLOW_PLUS_EGRESS_JITTER_RATIO` | `0.4` | `manual` 模式下的随机抖动比例；`auto` 模式下设 `0` 可关闭随机抖动 |
+| `GFLOW_PLUS_EGRESS_BREATHER_EVERY` | `7` | 同一出口组每连续完成 N 条视频插入一次呼吸停顿（`0` 关闭） |
+| `GFLOW_PLUS_EGRESS_BREATHER_S` | `35` | `manual` 模式下呼吸停顿基础秒数（`auto` 模式下由档位表 `15s`–`45s` 控制，设 `0` 关闭） |
+| `GFLOW_PLUS_EGRESS_WAF_COOLDOWN_S` | `180` | `manual` 模式下触发 WAF 后的出口冷却秒数；`auto` 模式下作为中/硬刹车冷却的上限（设 `0` 彻底禁用出口冷却） |
 | `GFLOW_PLUS_STICKY_PROFILE_PER_EGRESS` | `1` | 同一出口优先选择上次使用且有空闲位置的账号 |
 | `GFLOW_PLUS_STICKY_PROJECT` | `1` | 未显式指定 `project_id` 时，同批次/同账号自动复用同一个 Flow 项目（免重复建项目与重复上传参考图，`job:<label>` 同项目关键帧 0 二次上传） |
 | `GFLOW_PLUS_STICKY_PROJECT_TTL_S` | `3600` | 账号级粘性项目的自动复用有效期秒数（`0` 仅同批复用） |
