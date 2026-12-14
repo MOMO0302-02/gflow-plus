@@ -39,6 +39,7 @@ from gflow_cli.api.transports._mc_common import (
     _first_uuid,
     _picker_pane,
     _project_snapshot,
+    _submit_refusal,
     _unique_display_name,
     _unreadable_rpc_error,
     url_rpcid,
@@ -344,6 +345,10 @@ class UploadFrameMixin(SettingsPaneMixin):
                     log.info("migrated.upload_readback_unverified", error_type=type(exc).__name__)
                 raise service_error
             media_id = _first_uuid(text)
+            if media_id is None:
+                refusal = _submit_refusal(text, (UPLOAD_RPC,))
+                if refusal is not None:
+                    raise refusal
             if media_id is None and any(
                 e.rpcid == UPLOAD_RPC and e.code == 3 for e in rpc_errors(text)
             ):

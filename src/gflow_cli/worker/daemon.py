@@ -335,11 +335,14 @@ class FlowWorker:
                         # Resolve @-mentions and expand --tool specs (shared helper).
                         from gflow_cli.services.mentions import resolve_and_apply
 
+                        explicit_image_project_id = (
+                            None if task.payload.get("_sticky_project_injected") else project_id
+                        )
                         req = await resolve_and_apply(
                             client,
                             req,
                             path="image",
-                            project_id=project_id,
+                            project_id=explicit_image_project_id,
                             tool_specs=tuple(task.payload.get("tool_specs", ())),
                             quiet=True,
                         )
@@ -498,7 +501,9 @@ class FlowWorker:
                     ) as client:
                         # #864: as `gflow video t2v --project-name` does. Without a
                         # name, client.generate_video creates the project itself.
-                        explicit_project_id = project_id
+                        explicit_project_id = (
+                            None if task.payload.get("_sticky_project_injected") else project_id
+                        )
                         project_name = task.payload.get("project_name")
                         if project_id is None and project_name:
                             created = await client.create_project(title=project_name)

@@ -681,22 +681,26 @@ async def gflow_plus_wait_jobs(
         float, Field(description="Seconds to wait, at most 35; call again while done is false.")
     ] = 25.0,
     include_jobs: Annotated[
-        IncludeJobsMode,
+        IncludeJobsMode | bool,
         Field(
             description=(
                 "Which brief job summaries to include: 'active' (default, token-lean), "
-                "'failed', 'all' (up to 500), or 'none' (counts only)."
+                "'failed', 'all' (up to 500), or 'none' (counts only); booleans true/false "
+                "coerce to 'all'/'none'."
             )
         ),
     ] = "active",
 ) -> dict[str, Any]:
     """Bounded-wait helper for background pool jobs."""
     manager = _pool()
+    resolved_include: IncludeJobsMode = (
+        ("all" if include_jobs else "none") if isinstance(include_jobs, bool) else include_jobs
+    )
     result = await manager.wait_jobs(
         job_ids=job_ids or (),
         batch_id=batch_id,
         timeout_s=timeout_seconds,
-        include_jobs=include_jobs,
+        include_jobs=resolved_include,
     )
     if result.get("status") == "error":
         return result

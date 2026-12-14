@@ -50,7 +50,7 @@ _AUTH_ERROR_TOKENS = (
     "account-chooser",
 )
 _RATE_LIMIT_TOKENS = ("rate-limit", "ratelimit")
-_CREDIT_ERROR_TOKENS = ("insufficient-credits", "credit-cap", "insufficientcredits")
+_CREDIT_ERROR_TOKENS = ("insufficient-credits", "insufficientcredits")
 _LOCK_ERROR_TOKENS = ("profile-locked", "profilelocked")
 # A reCAPTCHA refusal is Flow scoring the session as a bot: cool down like a WAF refusal.
 _WAF_TOKENS = ("waf-rejection", "unusual_activity", "unusual-activity", "recaptcha")
@@ -114,6 +114,10 @@ def classify_failover(
             cooldown_reason="waf_unusual_activity",
         )
     if outcome.status != "failed" or outcome.charged != "no":
+        return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
+    # A caller-supplied max_credits cap is a request constraint, not a failing account:
+    # retrying on other profiles or cooling healthy accounts would never pass the cap.
+    if "credit-cap-exceeded" in token or "creditcapexceeded" in token:
         return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
     if any(k in token for k in _LOCK_ERROR_TOKENS):

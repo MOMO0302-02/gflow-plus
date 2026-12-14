@@ -157,12 +157,13 @@ class ResolvedMentions:
     de_tagged_prompt: str
 
 
-# A mention is an ``@`` that is NOT escaped (``@@`` → literal ``@``) and NOT
-# preceded by a word char (so ``user@example`` is not a mention). Its candidate
-# span runs until the next ``.!?,;:`` / newline / ``@``. finditer scans left to
-# right and consumes ``@@`` escapes as whole units, so the second ``@`` of a pair
-# never starts a mention. Group 1 is present only on the mention branch.
-_MENTION_RE = re.compile(r"@@|(?<!\w)@([^.!?,;:\n@]*)")
+# A mention is an ``@`` that is NOT escaped (``@@`` → literal ``@``), NOT preceded by
+# a word char (so ``user@example`` is not a mention), and NOT followed by whitespace
+# (so literal brand marks like ``'@ tonivent'`` are never treated as mentions). Its
+# candidate span runs until the next ``.!?,;:`` / newline / ``@``. finditer scans left to
+# right and consumes ``@@`` escapes as whole units, so the second ``@`` of a pair never
+# starts a mention. Group 1 is present only on the mention branch.
+_MENTION_RE = re.compile(r"@@|(?<!\w)@([^\s.!?,;:\n@][^.!?,;:\n@]*)")
 
 
 def parse_mentions(text: str) -> list[MentionToken]:

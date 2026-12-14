@@ -368,6 +368,8 @@ CONTENT_SAFETY_REASONS: frozenset[str] = frozenset(
         "PUBLIC_ERROR_UNSAFE_IDENTITY",
         "PUBLIC_ERROR_MINOR",
         "PUBLIC_ERROR_SPEECH_EDIT",
+        "PUBLIC_ERROR_SEXUAL",
+        "PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED",
     }
 )
 """Flow's content-safety reason tokens (HTTP 400 ``details[].reason`` and migrated RPC/video).

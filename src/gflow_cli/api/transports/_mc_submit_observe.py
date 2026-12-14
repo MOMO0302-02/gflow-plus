@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
@@ -19,8 +20,11 @@ from playwright.async_api import Error as PlaywrightError
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.transports._mc_common import (
     ABORTED_BEFORE_SEND,
+    ASYNC_IMAGE_GRID_GRACE_S,
+    ASYNC_IMAGE_GRID_POLL_S,
     BATCHEXECUTE_GLOB,
     COMPOSER,
+    IMAGE_RECOVERY_SETTLE_S,
     IMAGE_REPLY_BUDGET_S,
     IMAGE_SUBMIT_RPC,
     LISTING_READ_BUDGET_S,
@@ -34,12 +38,14 @@ from gflow_cli.api.transports._mc_common import (
     SUBMIT_ENABLE_POLL_S,
     SUBMIT_REPLY_BUDGET_S,
     SUBMIT_RPCS,
+    UPLOAD_RPC,
     VISIBLE_OVERLAY,
     _ClipByPrompt,
     _grid_images,
     _guard_image_submit,
     _image_body_problem,
     _image_body_references,
+    _images_from_grid_tiles,
     _ligature,
     _outcome_unknown,
     _raise_if_out_of_credits,
@@ -79,6 +85,8 @@ if TYPE_CHECKING:
     from gflow_cli.api.video import VideoStartedCallback
 
 log = structlog.get_logger(__name__)
+
+VIDEO_POLL_SILENCE_CHECK_S = 180.0
 
 
 async def _aborted_by_check(
@@ -678,8 +686,25 @@ class SubmitObserveMixin(MentionMixin):
                 page.remove_listener("request", on_request)
                 await _remove_submit_route(page, guard)
                 on_submit_done()
+            resolved_pid = project_id or first.project_id
+            on_silence = (
+                (
+                    lambda: self._recover_terminal_from_listing(
+                        page,
+                        project_id=resolved_pid,
+                        workflow_id=first.workflow_id,
+                        media_id=first.media_id,
+                    )
+                )
+                if resolved_pid
+                else None
+            )
             final = await self._await_terminal(
-                terminal, done_no_url, deadline=deadline, workflow_id=first.workflow_id
+                terminal,
+                done_no_url,
+                deadline=deadline,
+                workflow_id=first.workflow_id,
+                on_silence=on_silence,
             )
             log.info(
                 "migrated.result",
@@ -887,32 +912,111 @@ class SubmitObserveMixin(MentionMixin):
             on_dispatched=_notify_submit_done,
         )
 
+        ogiz0b_seen = False
+        async_activity = asyncio.Event()
+
         async def on_response(response: Any) -> None:
+            nonlocal ogiz0b_seen
             url = str(getattr(response, "url", ""))
-            if url_rpcid(url) != IMAGE_SUBMIT_RPC or result.done() or body_lost.done():
+            if result.done() or body_lost.done():
+                return
+            rid_hint = url_rpcid(url)
+            if rid_hint == IMAGE_SUBMIT_RPC:
+                ogiz0b_seen = True
+                status = int(getattr(response, "status", 0) or 0)
+                if status != 200:
+                    result.set_exception(
+                        WireFormatError(
+                            detail=f"migrated image submit answered HTTP {status}",
+                            status=status,
+                            route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
+                        )
+                    )
+                    return
+                try:
+                    text = await response.text()
+                except Exception:  # noqa: BLE001 - a raw Playwright error here was retried (#1010)
+                    # #1075: the image was made; read it off the grid instead of the reply.
+                    body_lost.set_result(None)
+                    return
+                try:
+                    images = ogiz0b_reply_images(text, request)
+                except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
+                    result.set_exception(exc)
+                    return
+                result.set_result(images)
+                return
+
+            if "batchexecute" not in url:
                 return
             status = int(getattr(response, "status", 0) or 0)
             if status != 200:
-                result.set_exception(
-                    WireFormatError(
-                        detail=f"migrated image submit answered HTTP {status}",
-                        status=status,
-                        route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
-                    )
-                )
+                return
+            if rid_hint in STATUS_RPCS:
+                async_activity.set()
+            if rid_hint in (LISTING_RPC, UPLOAD_RPC):
                 return
             try:
                 text = await response.text()
-            except Exception:  # noqa: BLE001 - a raw Playwright error here was retried (#1010)
-                # #1075: the image was made; read it off the grid instead of the reply.
-                body_lost.set_result(None)
+            except Exception:  # noqa: BLE001 - ignore transient non-ogiZ0b read errors
                 return
-            try:
-                images = ogiz0b_reply_images(text, request)
-            except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
-                result.set_exception(exc)
+            parsed = parse_frames(text)
+            if any(rid in STATUS_RPCS for rid, _ in parsed):
+                async_activity.set()
+            err_rpcs = (
+                err.rpcid
+                for err in rpc_errors(text)
+                if err.rpcid not in (LISTING_RPC, UPLOAD_RPC)
+            )
+            candidate_rpcs = tuple(
+                dict.fromkeys(
+                    [
+                        *(rid for rid, _ in parsed if rid not in (LISTING_RPC, UPLOAD_RPC)),
+                        *err_rpcs,
+                    ]
+                )
+            )
+            if candidate_rpcs:
+                refusal = _submit_refusal(text, candidate_rpcs)
+                if refusal is not None and not result.done():
+                    result.set_exception(refusal)
+
+        async def _watch_async_grid() -> None:
+            if baseline is None:
                 return
-            result.set_result(images)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(async_activity.wait(), timeout=ASYNC_IMAGE_GRID_GRACE_S)
+            while not (result.done() or route_error.done() or body_lost.done() or ogiz0b_seen):
+                effective = {*baseline, *exclude_media_ids}
+                grid_now = await _grid_images(page)
+                fresh = (
+                    {u: src for u, src in grid_now.items() if u not in effective}
+                    if grid_now is not None
+                    else {}
+                )
+                if len(fresh) == request.count and all(fresh.values()):
+                    await asyncio.sleep(IMAGE_RECOVERY_SETTLE_S)
+                    if result.done() or ogiz0b_seen:
+                        return
+                    effective = {*baseline, *exclude_media_ids}
+                    grid_settled = await _grid_images(page)
+                    fresh = (
+                        {u: src for u, src in grid_settled.items() if u not in effective}
+                        if grid_settled is not None
+                        else {}
+                    )
+                    if (
+                        len(fresh) == request.count
+                        and all(fresh.values())
+                        and not result.done()
+                        and not ogiz0b_seen
+                    ):
+                        images = await _images_from_grid_tiles(page, request, fresh)
+                        log.info("migrated.image_observed_from_grid", count=len(images))
+                        if not result.done():
+                            result.set_result(images)
+                        return
+                await asyncio.sleep(ASYNC_IMAGE_GRID_POLL_S)
 
         def is_image_submit(url: str) -> bool:
             return url_rpcid(url) == IMAGE_SUBMIT_RPC
@@ -939,6 +1043,7 @@ class SubmitObserveMixin(MentionMixin):
 
         page.on("request", on_request)
         page.on("response", on_response)
+        grid_task: asyncio.Task[None] | None = None
         try:
             if guarded:
                 await page.route(is_image_submit, guard)
@@ -946,6 +1051,8 @@ class SubmitObserveMixin(MentionMixin):
                 page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
             )
             await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
+            if baseline is not None:
+                grid_task = asyncio.create_task(_watch_async_grid())
             done, _ = await asyncio.wait(
                 {result, route_error, body_lost},
                 timeout=IMAGE_REPLY_BUDGET_S,
@@ -967,6 +1074,11 @@ class SubmitObserveMixin(MentionMixin):
                 )
             return result.result()
         finally:
+            if grid_task is not None:
+                if not grid_task.done():
+                    grid_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await grid_task
             # Consume the future's exception even on the paths that never read it
             # (a route error raised first, a timeout): otherwise asyncio logs
             # "exception was never retrieved" at GC, in a process that has already
@@ -981,6 +1093,40 @@ class SubmitObserveMixin(MentionMixin):
                 except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
                     log.debug("migrated.image_submit_unroute_failed", error=type(exc).__name__)
 
+    async def _recover_terminal_from_listing(
+        self,
+        page: Page,
+        *,
+        project_id: str,
+        workflow_id: str,
+        media_id: str,
+    ) -> GenerationRecord | None:
+        """Read ``Zzl0ze`` in a companion tab to rescue a stalled background poll."""
+        payload = await self._read_listing(
+            page, project_id, budget_s=min(LISTING_READ_BUDGET_S, 20.0)
+        )
+        if payload is None:
+            return None
+        for key in ({"workflow_id": workflow_id}, {"media_id": media_id}):
+            try:
+                rec = generation_record(LISTING_RPC, payload, **key)
+            except WireFormatError:
+                continue
+            if rec.is_done or rec.is_failed:
+                # #948: Zzl0ze carries an unsigned lh3 URL that 302s; clear it so
+                # composer.download() resolves a fresh signed as29s URL via read_clip.
+                if rec.is_done and rec.video_url and "Signature=" not in rec.video_url:
+                    rec = replace(rec, video_url=None)
+                log.info(
+                    "migrated.terminal_recovered_from_listing",
+                    project_id=project_id,
+                    workflow_id=workflow_id,
+                    media_id=rec.media_id,
+                    status=rec.status,
+                )
+                return rec
+        return None
+
     @staticmethod
     async def _await_terminal(
         terminal: asyncio.Future[GenerationRecord],
@@ -988,16 +1134,35 @@ class SubmitObserveMixin(MentionMixin):
         *,
         deadline: float,
         workflow_id: str,
+        on_silence: Callable[[], Awaitable[GenerationRecord | None]] | None = None,
+        silence_s: float = VIDEO_POLL_SILENCE_CHECK_S,
     ) -> GenerationRecord:
-        """Wait for a terminal record; a done-without-URL record buys a short grace
-        for the one that carries the URL, then stands on its own."""
+        """Wait for a terminal record; consults ``on_silence`` on background poll stalls
+        or timeout, and gives a done-without-URL record a short grace window."""
         remaining = max(deadline - time.monotonic(), 0.01)
-        done, _ = await asyncio.wait(
-            {terminal, done_no_url}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-        )
+        done: set[asyncio.Future[GenerationRecord]] = set()
+        if on_silence is not None and silence_s > 0 and remaining > silence_s:
+            done, _ = await asyncio.wait(
+                {terminal, done_no_url}, timeout=silence_s, return_when=asyncio.FIRST_COMPLETED
+            )
+            if terminal.done():
+                return terminal.result()
+            if not done:
+                recovered = await on_silence()
+                if recovered is not None:
+                    return recovered
+                remaining = max(deadline - time.monotonic(), 0.01)
+        if not done:
+            done, _ = await asyncio.wait(
+                {terminal, done_no_url}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
         if terminal.done():
             return terminal.result()
         if not done:
+            if on_silence is not None:
+                recovered = await on_silence()
+                if recovered is not None:
+                    return recovered
             raise _outcome_unknown(
                 f"migrated host: generation {workflow_id} was not terminal within the poll timeout"
             )

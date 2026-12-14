@@ -7,6 +7,7 @@ A part of `MigratedComposer`, moved byte-identical from
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from gflow_cli.api.transports.migrated_composer import ClipSaver, MigratedComposer
 
 log = structlog.get_logger(__name__)
+
+_CLIP_READ_ATTEMPTS = 2
+_CLIP_READ_RETRY_DELAY_S = 1.0
 
 
 class MediaMixin:
@@ -114,22 +118,33 @@ class MediaMixin:
             return await MigratedComposer.fetch_mp4(page, record)
         from gflow_cli.api.transports import migrated_recover  # noqa: PLC0415 - cycle
 
-        try:
-            _, body = await migrated_recover.read_clip(
-                page, project_id=record.project_id, media_id=record.media_id
-            )
-        except (GFlowError, PlaywrightError, TimeoutError) as exc:
-            raise MediaDownloadError(
-                media_id=record.media_id,
-                detail=(
-                    "migrated host: the clip finished but could not be read from its own "
-                    f"route ({type(exc).__name__})"
-                ),
-                route="flow-content.google",
-                remediation_hint=recoverable_clip_hint(record.media_id),
-                retryable=False,
-            ) from exc
-        return body
+        for attempt in range(1, _CLIP_READ_ATTEMPTS + 1):
+            try:
+                _, body = await migrated_recover.read_clip(
+                    page, project_id=record.project_id, media_id=record.media_id
+                )
+                return body
+            except (GFlowError, PlaywrightError, TimeoutError) as exc:
+                if attempt < _CLIP_READ_ATTEMPTS:
+                    log.warning(
+                        "migrated.clip_read_retry",
+                        media_id=record.media_id,
+                        attempt=attempt,
+                        error=type(exc).__name__,
+                    )
+                    await asyncio.sleep(_CLIP_READ_RETRY_DELAY_S)
+                    continue
+                raise MediaDownloadError(
+                    media_id=record.media_id,
+                    detail=(
+                        "migrated host: the clip finished but could not be read from its own "
+                        f"route ({type(exc).__name__})"
+                    ),
+                    route="flow-content.google",
+                    remediation_hint=recoverable_clip_hint(record.media_id),
+                    retryable=False,
+                ) from exc
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def download(
         self,

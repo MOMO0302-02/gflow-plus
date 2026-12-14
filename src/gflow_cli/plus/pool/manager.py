@@ -891,6 +891,7 @@ class PoolJobManager:
             ) or self._scheduler.get_sticky_project(profile)
             if sticky_pid:
                 exec_payload["project_id"] = sticky_pid
+                exec_payload["_sticky_project_injected"] = True
         return exec_payload
 
     async def _wait_to_start(self, job: PoolJob, profile: str, egress: str) -> bool:

@@ -457,6 +457,9 @@ IMAGE_RECOVERY_S = 60.0
 #: Once the grid shows enough new tiles, how long it must hold still before they are
 #: taken as this run's: another run's tile can land first (#1075 review).
 IMAGE_RECOVERY_SETTLE_S = 3.0
+#: Grace period for an async image submit RPC before polling the project grid directly.
+ASYNC_IMAGE_GRID_GRACE_S = 4.0
+ASYNC_IMAGE_GRID_POLL_S = 2.0
 
 #: Product names read back verbatim from the live migrated menu (v0.62.1's refusal
 #: diagnostic, corroborated by the 2026-09-05 spike). These are the tiers a *not yet
@@ -855,6 +858,30 @@ async def _new_grid_images(page: Page, baseline: set[str]) -> dict[str, str]:
     return {u: src for u, src in ((await _grid_images(page)) or {}).items() if u not in baseline}
 
 
+async def _images_from_grid_tiles(
+    page: Page, request: GenerateImageRequest, fresh: dict[str, str]
+) -> list[GeneratedImage]:
+    """Convert matched grid tiles ``{uuid: src}`` into ``GeneratedImage`` DTOs."""
+    from gflow_cli.api.transports import agent_only_composer as agent  # noqa: PLC0415 - cycle
+
+    images: list[GeneratedImage] = []
+    for uuid, src in fresh.items():
+        url = agent._full_size_src(src)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+        images.append(
+            GeneratedImage(
+                media_name=uuid,
+                workflow_id="",
+                seed=0,
+                prompt=request.prompt,
+                model_name_type=None,  # #789: nothing here observed the model either
+                aspect_ratio=request.aspect.value,
+                fife_url=url,
+                dimensions=await agent._natural_size(page, url),  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            )
+        )
+    return images
+
+
 async def _recover_images(
     page: Page, request: GenerateImageRequest, baseline: set[str] | None
 ) -> list[GeneratedImage]:
@@ -863,8 +890,6 @@ async def _recover_images(
     Exactly ``request.count`` new tiles, unchanged across a settle read, is the only
     answer: more cannot be told apart from another run's, and without a readable
     before-picture every old tile would look new, so both stay "outcome unknown"."""
-    from gflow_cli.api.transports import agent_only_composer as agent  # noqa: PLC0415 - cycle
-
     lost = f"migrated host: the {IMAGE_SUBMIT_RPC} submit reply arrived but its body was unreadable"
     if baseline is None:
         raise _outcome_unknown(f"{lost}, and the grid of {safe_page_url(page.url)} was unreadable")
@@ -882,22 +907,7 @@ async def _recover_images(
             f"image(s) where {request.count} were requested"
         )
     log.info("migrated.image_recovered_from_grid", count=len(fresh))
-    images: list[GeneratedImage] = []
-    for uuid, src in fresh.items():
-        url = agent._full_size_src(src)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-        images.append(
-            GeneratedImage(
-                media_name=uuid,
-                workflow_id="",
-                seed=0,
-                prompt=request.prompt,
-                model_name_type=None,  # #789: nothing here observed the model either
-                aspect_ratio=request.aspect.value,
-                fife_url=url,
-                dimensions=await agent._natural_size(page, url),  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-            )
-        )
-    return images
+    return await _images_from_grid_tiles(page, request, fresh)
 
 
 def _match_content_safety_reason(reasons: tuple[str, ...]) -> str | None:
