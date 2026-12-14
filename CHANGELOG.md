@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-14
+
+### 中文更新说明
+
+#### 修复
+- **异步出图网格观测与非 `ogiZ0b` 拒绝快速失败**：
+  - 兼容 Google Flow 新版异步生图管线（提交仅返回状态/无即时 `ogiZ0b`，随后在项目网格生成 `flow-image-tile`）：`submit_images_and_observe` 新增非 `ogiZ0b` `batchexecute` 状态/风控识别（命中即抛 `WafRejectionError` / `ContentPolicyError` 快速失败）以及后台 `flow-image-tile` 轮询观测与 `IMAGE_RECOVERY_SETTLE_S` 稳定等待；异步网格路径刻意不提前释放 `on_submit_done`，防止同粘性项目下并发标签页抢占网格 diff。
+- **积分上限错误（`CreditCapExceededError`）停止无效跨号重试**：
+  - 从 `_CREDIT_ERROR_TOKENS` 移除 `"credit-cap"` 并显式返回不可重试（`retry_other_profile=False`、`cooldown_s=0.0`），避免单一内容积分上限触发其他健康高积分账号误挂 180 秒冷却。
+- **字面量 `@` 正则收紧与粘性项目 `@` 提及隔离**：
+  - `_MENTION_RE` 排除 `@` 后紧跟空白或标点的写法（如 `'@ tonivent'`），保留 `@Zoro` / `@Captain Zoro` / `@@@Zoro` 角色提及；任务池自动注入粘性项目时标记 `_sticky_project_injected`，使图像/视频执行不再把默认项目当作角色提及数据源而误报 `MentionIndexUnavailableError`。
+- **已扣费成片下载自动重试与视频静默/超时 `Zzl0ze` 列表捞回**：
+  - `MigratedComposer.clip_bytes` 在 `MediaDownloadError` 时自动重试一次 `migrated_recover.read_clip`（间隔 `1.0s`），减少已扣费成片因瞬时下载失败而报错。
+  - `_await_terminal` 新增 `VIDEO_POLL_SILENCE_CHECK_S = 180.0` 静默探测与最终超时后通过 `_recover_terminal_from_listing` 查询 `Zzl0ze` 项目列表捞回终态结果，并在仅含未签名 `lh3` 临时链接时自动置空 `video_url`，由 `clip_bytes` 拉取签名后的 `as29s` 成片。
+- **上传风控精确分类、安全拒绝原因补齐与 MCP 布尔参数兼容**：
+  - `maseQ` 上传未返回 `media_id` 前先调用 `_submit_refusal` 检查是否属于 WAF/内容安全拒绝并按对应错误分类；在 `CONTENT_SAFETY_REASONS` 补齐 `PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED` 与 `PUBLIC_ERROR_SEXUAL`；`gflow_plus_wait_jobs` 的 `include_jobs` 兼容传入布尔值（`True -> "all"`、`False -> "none"`）。
+
+### English Release Notes
+
+#### Fixed
+- **Async image grid observation & non-`ogiZ0b` refusal fail-fast**:
+  - Added compatibility for Flow's async image generation pipeline (where submit answers without immediate `ogiZ0b` and renders into `flow-image-tile` grid items): `submit_images_and_observe` now classifies non-`ogiZ0b` `batchexecute` refusal/WAF envelopes immediately and watches grid tiles with `IMAGE_RECOVERY_SETTLE_S` settle checks and `exclude_media_ids` isolation; async-grid runs intentionally defer `on_submit_done` so concurrent tabs sharing a sticky project do not race on grid diffs.
+- **`CreditCapExceededError` non-retryable guard**:
+  - Removed `"credit-cap"` from `_CREDIT_ERROR_TOKENS` and explicitly return `FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)` so per-request credit-cap rejections stop cleanly without falsely cooling down healthy sibling accounts.
+- **Tightened literal `@` regex & sticky-project mention isolation**:
+  - Tightened `_MENTION_RE` so `@` followed by whitespace or punctuation (e.g. `'@ tonivent'`) stays literal while `@Zoro`, `@Captain Zoro`, and `@@@Zoro` still parse; pool-injected sticky projects set `_sticky_project_injected=True` so image and video execution paths do not pass the auto-injected project into `resolve_and_apply(...)`.
+- **Automatic billed clip download retry & `Zzl0ze` video silence/timeout listing rescue**:
+  - `MigratedComposer.clip_bytes` now retries `migrated_recover.read_clip` once (`1.0s` delay) on `MediaDownloadError`.
+  - `_await_terminal` triggers `_recover_terminal_from_listing` at `VIDEO_POLL_SILENCE_CHECK_S` (`180.0s`) and on final timeout to rescue completed/failed records from `Zzl0ze`, clearing unsigned `lh3` URLs (`"Signature="` missing) so `clip_bytes` fetches a fresh signed `as29s` download link.
+- **`maseQ` WAF classification, safety reasons, and `include_jobs` bool coercion**:
+  - Check `_submit_refusal` on `maseQ` empty-media responses before falling back to generic 200 error handling; added `PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED` and `PUBLIC_ERROR_SEXUAL` to `CONTENT_SAFETY_REASONS`; coerced `bool` `include_jobs` values (`True -> "all"`, `False -> "none"`) in `gflow_plus_wait_jobs`.
+
 ## [1.11.0] - 2026-12-10
 
 ### 中文更新说明
