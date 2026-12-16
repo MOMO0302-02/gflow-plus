@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-16
+
+### 中文更新说明
+
+#### 修复与适配
+- **适配 Google Flow 2026-12-15 新版首页（`Quick Flows` -> `Projects`）与工作区登录探针**：
+  - `NEW_PROJECT_BUTTON` 同时兼容新版 `flow-projects-grid` 与旧版 `flow-projects-page`；新增 `PROJECTS_TAB`（`grid_view` 图标标签）、`PROJECTS_HOME_READY` 与 `select_projects_tab()`，在新建项目前先等待工作区并自动从 `Quick Flows` 切换至 `Projects` 标签。
+  - `_verify_migrated_workspace` 改用 `PROJECTS_HOME_READY` 检测已登录状态，避免默认落在 `Quick Flows` 时误报未登录。
+- **适配 Google Flow 2026-12-15 新版 Agent-Centric 直出命令编辑器（图/视双模型）**：
+  - 新增 `_mc_direct_command.py`，识别 `flow-prompt-box.is-agent-centric` 布局（`.settings-trigger-button` 默认 `hidden` 且无 `agent-mode-chip`），通过在输入框输入 `/` 并按 Material 图标字形选择 `/image`（`image`）、`/video`（`videocam`）或 `/animate`（`motion_blur`）解锁设置面板，并跳过已下线的顶层 `mode` / `submode` 单选行。
+  - `TOOLBAR_ADD` 排除新版左侧导航栏 `flow-agent-centric-nav-rail`，本地参考图与首尾帧上传自动降级走 `flow-add-menu-popover-content` 侧边上传入口并在完成后关闭浮层；同步纳入 `bOKtO` / `Z9cAtf` / `iFxMud` 与 WebChannel `/flowCreationAgent/streamCreationAgentChat/` 请求观测，到达后立即唤醒异步出图网格观测。
+- **修复 Veo 3.1 Lite 4s 首尾帧插帧模型键误拦**：
+  - 将 `_I2V_FIRST_LAST_TOKEN` 收紧更新为 `(?:^|_)i2v(?:_[a-z0-9]+)*_fl(?:_|$)`，兼容 `veo_3_1_i2v_s_lite_4s_fl` 与 `veo_3_1_i2v_s_lite_4s_fl_low_priority` 插帧模型键，同时继续拦截缺失 `_fl` 标记的普通 `i2v` 请求。
+- **修复跨号故障切换泄露 `project_id` 导致 404**：
+  - `PoolJobManager._prepare_execution_payload` 在跨号重试切换时显式传入 `strip_project_id=True`，剥离原账号私有 `project_id` 并允许自动改用目标账号自己的粘性项目。
+
+### English Release Notes
+
+#### Fixed
+- **Adapted project creation & auth workspace check to Flow's 2026-12-15 redesigned home (`Quick Flows` -> `Projects`)**:
+  - Updated `NEW_PROJECT_BUTTON` to match both `flow-projects-grid` and `flow-projects-page`, added `PROJECTS_TAB` (`grid_view` ligature), `PROJECTS_HOME_READY`, and `select_projects_tab()` so `create_project` switches off `Quick Flows` before waiting for the create control.
+  - Updated `_verify_migrated_workspace` to verify `PROJECTS_HOME_READY` instead of requiring the grid button before tab selection.
+- **Adapted image & video pipelines to Flow's 2026-12-15 agent-centric direct-command composer**:
+  - Added `_mc_direct_command.py` to detect `flow-prompt-box.is-agent-centric` (where `.settings-trigger-button` starts `hidden=""` with no `agent-mode-chip`), select `/image` (`image`), `/video` (`videocam`), or `/animate` (`motion_blur`) via `/` command menu, and skip retired top-level `mode`/`submode` radios in `_mc_settings_pane.py`.
+  - Excluded `flow-agent-centric-nav-rail` from `TOOLBAR_ADD`, routed direct-command local frame/reference uploads through `flow-add-menu-popover-content` (`POPOVER_UPLOAD_BUTTON`) with `Escape` dismissal, and wired `bOKtO` (`DIRECT_COMMAND_SUBMIT_RPC`), `Z9cAtf`, `iFxMud`, and WebChannel `/flowCreationAgent/streamCreationAgentChat/` into `SubmitWatch`, `_submit_body_problem`, and async image grid wakeups.
+- **Accepted Veo 3.1 Lite 4s start+end interpolation model keys (`*_fl`)**:
+  - Updated `_I2V_FIRST_LAST_TOKEN` to `(?:^|_)i2v(?:_[a-z0-9]+)*_fl(?:_|$)` so `veo_3_1_i2v_s_lite_4s_fl` and `veo_3_1_i2v_s_lite_4s_fl_low_priority` validate alongside Omni 1.2 `*_i2v_fl_*` while plain `i2v` keys remain rejected.
+- **Prevented cross-profile failover 404s by stripping source `project_id`**:
+  - Passed `strip_project_id=True` in `PoolJobManager._prepare_execution_payload` when failing over away from `preferred_profile`, isolating private source projects and allowing target profiles to use their own sticky projects.
+
 ## [1.12.0] - 2026-12-14
 
 ### 中文更新说明
