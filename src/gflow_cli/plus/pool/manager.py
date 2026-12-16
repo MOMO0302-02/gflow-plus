@@ -878,6 +878,7 @@ class PoolJobManager:
                 exec_payload,
                 kind=job.kind,
                 target_profile=profile,
+                strip_project_id=True,
             )
 
         if (

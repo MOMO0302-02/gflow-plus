@@ -480,7 +480,7 @@ async def _verify_migrated_workspace(ctx: BrowserContext, source: str) -> FlowSe
     """
     from urllib.parse import urlsplit
 
-    from gflow_cli.api.transports.migrated_composer import NEW_PROJECT_BUTTON
+    from gflow_cli.api.transports.migrated_composer import PROJECTS_HOME_READY
 
     page = await ctx.new_page()
     try:
@@ -489,11 +489,11 @@ async def _verify_migrated_workspace(ctx: BrowserContext, source: str) -> FlowSe
         )
         if resp is None or resp.status != 200:
             return None
-        await page.locator(NEW_PROJECT_BUTTON).first.wait_for(state="visible", timeout=30_000)
+        await page.locator(PROJECTS_HOME_READY).first.wait_for(state="visible", timeout=30_000)
         landed = urlsplit(page.url)
         if (landed.scheme, landed.netloc, landed.path) != ("https", "flow.google.com", "/"):
             return None
-        if not await page.locator(NEW_PROJECT_BUTTON).first.is_visible():
+        if not await page.locator(PROJECTS_HOME_READY).first.is_visible():
             return None
         account = page.locator('a[href*="SignOutOptions"]').first
         label = await account.get_attribute("aria-label") if await account.count() else ""

@@ -27,13 +27,10 @@ from gflow_cli.api.transports._mc_common import (
     FRAME_SEARCH_RETRY_PAUSE_S,
     FRAME_THUMB_VISIBLE_S,
     FRAME_UPLOAD_S,
-    MENU_ITEM,
     PICKER,
     PICKER_CONFIRM,
     PICKER_OPTION,
     PICKER_SEARCH,
-    TOOLBAR_ADD,
-    UPLOAD_MENU_ITEM,
     UPLOAD_RPC,
     UUID_RE,
     _first_uuid,
@@ -43,6 +40,10 @@ from gflow_cli.api.transports._mc_common import (
     _unique_display_name,
     _unreadable_rpc_error,
     url_rpcid,
+)
+from gflow_cli.api.transports._mc_direct_command import (
+    dismiss_upload_popover,
+    open_upload_chooser,
 )
 from gflow_cli.api.transports._mc_settings_pane import SettingsPaneMixin
 from gflow_cli.api.transports.batchexecute import rpc_errors
@@ -213,40 +214,9 @@ class UploadFrameMixin(SettingsPaneMixin):
 
         page.on("response", on_response)
         page.on("request", on_request)
+        opened_popover = False
         try:
-            add = page.locator(TOOLBAR_ADD).first
-            if not await add.count():
-                raise UiSelectorDriftError(
-                    detail=(
-                        "migrated host: the toolbar add button (mat-icon 'add' outside "
-                        "flow-prompt-box) is missing (host=migrated)"
-                    ),
-                )
-            await add.click(timeout=5000)
-            item = page.locator(UPLOAD_MENU_ITEM).first
-            try:
-                await item.wait_for(state="visible", timeout=int(FRAME_PICKER_OPEN_S * 1000))
-            except Exception as e:
-                raise UiSelectorDriftError(
-                    detail=(
-                        "migrated host: the toolbar menu rendered no upload entry "
-                        f"({MENU_ITEM} with the 'upload' ligature) within "
-                        f"{FRAME_PICKER_OPEN_S:.0f}s (host=migrated)"
-                    ),
-                ) from e
-            try:
-                async with page.expect_file_chooser(
-                    timeout=int(FRAME_PICKER_OPEN_S * 1000)
-                ) as fc_info:
-                    await item.click(timeout=4000)
-                chooser = await fc_info.value
-            except Exception as e:
-                raise UiSelectorDriftError(
-                    detail=(
-                        "migrated host: the upload entry opened no file chooser within "
-                        f"{FRAME_PICKER_OPEN_S:.0f}s (host=migrated)"
-                    ),
-                ) from e
+            chooser, opened_popover = await open_upload_chooser(page)
             # Flow holds an account's FIRST upload behind a one-time "rights to use this
             # image" confirmation. It renders only once the chooser has handed the file
             # over — so `_dismiss_dialog`, back in `ensure_editor`, never sees it — and
@@ -340,6 +310,7 @@ class UploadFrameMixin(SettingsPaneMixin):
                         and matches[0].lower() != project_id.lower()
                     ):
                         log.info("migrated.upload_recovered", media_id=matches[0])
+                        await dismiss_upload_popover(page, active=opened_popover)
                         return matches[0], display_name
                 except Exception as exc:  # noqa: BLE001 - retain the original uncertain reply
                     log.info("migrated.upload_readback_unverified", error_type=type(exc).__name__)
@@ -386,6 +357,7 @@ class UploadFrameMixin(SettingsPaneMixin):
                     route=route,
                 )
             log.info("migrated.frame_uploaded", media_id=media_id, status=status)
+            await dismiss_upload_popover(page, active=opened_popover)
             return media_id, display_name
         finally:
             page.remove_listener("response", on_response)

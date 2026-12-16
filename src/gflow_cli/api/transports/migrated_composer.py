@@ -134,6 +134,12 @@ from gflow_cli.api.transports._mc_common import (
     DIALOG as DIALOG,
 )
 from gflow_cli.api.transports._mc_common import (
+    DIRECT_COMMAND_CHANNEL_FRAGMENT as DIRECT_COMMAND_CHANNEL_FRAGMENT,
+)
+from gflow_cli.api.transports._mc_common import (
+    DIRECT_COMMAND_SUBMIT_RPC as DIRECT_COMMAND_SUBMIT_RPC,
+)
+from gflow_cli.api.transports._mc_common import (
     EMPTY_CHIP as EMPTY_CHIP,
 )
 from gflow_cli.api.transports._mc_common import (
@@ -153,6 +159,12 @@ from gflow_cli.api.transports._mc_common import (
 )
 from gflow_cli.api.transports._mc_common import (
     IMAGE_MODEL_MENU_MATCHERS as IMAGE_MODEL_MENU_MATCHERS,
+)
+from gflow_cli.api.transports._mc_common import (
+    IMAGE_STATUS_RPC as IMAGE_STATUS_RPC,
+)
+from gflow_cli.api.transports._mc_common import (
+    IMAGE_STATUS_SUBMIT_RPC as IMAGE_STATUS_SUBMIT_RPC,
 )
 from gflow_cli.api.transports._mc_common import (
     IMAGE_SUBMIT_RPC as IMAGE_SUBMIT_RPC,
@@ -207,6 +219,12 @@ from gflow_cli.api.transports._mc_common import (
 )
 from gflow_cli.api.transports._mc_common import (
     PROJECT_TITLE_INPUT as PROJECT_TITLE_INPUT,
+)
+from gflow_cli.api.transports._mc_common import (
+    PROJECTS_HOME_READY as PROJECTS_HOME_READY,
+)
+from gflow_cli.api.transports._mc_common import (
+    PROJECTS_TAB as PROJECTS_TAB,
 )
 from gflow_cli.api.transports._mc_common import (
     RADIO as RADIO,
@@ -315,6 +333,9 @@ from gflow_cli.api.transports._mc_common import (
 )
 from gflow_cli.api.transports._mc_common import (
     rpc_reply as rpc_reply,
+)
+from gflow_cli.api.transports._mc_common import (
+    select_projects_tab as select_projects_tab,
 )
 from gflow_cli.api.transports._mc_common import (
     url_rpcid as url_rpcid,
@@ -908,13 +929,23 @@ async def create_project(
     Leaves ``page`` on the new project, which is where every caller goes next."""
     await page.goto(MIGRATED_ROOT_URL, wait_until="domcontentloaded", timeout=45_000)
     await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    anchor_s = min(timeout_s, ANCHOR_TIMEOUT_S)
+    await _wait_anchor(
+        page,
+        PROJECTS_HOME_READY,
+        named="new-project button",
+        requested=MIGRATED_ROOT_URL,
+        at="migrated.create_project",
+        timeout_s=anchor_s,
+    )
+    await select_projects_tab(page, timeout_s=anchor_s)
     button = await _wait_anchor(
         page,
         NEW_PROJECT_BUTTON,
         named="new-project button",
         requested=MIGRATED_ROOT_URL,
         at="migrated.create_project",
-        timeout_s=min(timeout_s, ANCHOR_TIMEOUT_S),
+        timeout_s=anchor_s,
     )
     before = str(page.url)
     deadline = time.monotonic() + timeout_s

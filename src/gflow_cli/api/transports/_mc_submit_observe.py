@@ -24,8 +24,10 @@ from gflow_cli.api.transports._mc_common import (
     ASYNC_IMAGE_GRID_POLL_S,
     BATCHEXECUTE_GLOB,
     COMPOSER,
+    DIRECT_COMMAND_SUBMIT_RPC,
     IMAGE_RECOVERY_SETTLE_S,
     IMAGE_REPLY_BUDGET_S,
+    IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
     LISTING_READ_BUDGET_S,
     LISTING_RPC,
@@ -952,7 +954,7 @@ class SubmitObserveMixin(MentionMixin):
             status = int(getattr(response, "status", 0) or 0)
             if status != 200:
                 return
-            if rid_hint in STATUS_RPCS:
+            if rid_hint in (*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC):
                 async_activity.set()
             if rid_hint in (LISTING_RPC, UPLOAD_RPC):
                 return
@@ -961,7 +963,10 @@ class SubmitObserveMixin(MentionMixin):
             except Exception:  # noqa: BLE001 - ignore transient non-ogiZ0b read errors
                 return
             parsed = parse_frames(text)
-            if any(rid in STATUS_RPCS for rid, _ in parsed):
+            if any(
+                rid in (*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC)
+                for rid, _ in parsed
+            ):
                 async_activity.set()
             err_rpcs = (
                 err.rpcid

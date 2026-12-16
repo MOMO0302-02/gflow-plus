@@ -51,7 +51,8 @@ from gflow_cli.errors import (
 #: The toolbar `+` — the only add affordance OUTSIDE the prompt box (the box has its own
 #: `add` icons for chips). XPath, because CSS cannot say "no such ancestor".
 TOOLBAR_ADD_XPATH = (
-    "xpath=//button[.//mat-icon[normalize-space()='add']][not(ancestor::flow-prompt-box)]"
+    "xpath=//button[.//mat-icon[normalize-space()='add']]"
+    "[not(ancestor::flow-prompt-box)][not(ancestor::flow-agent-centric-nav-rail)]"
 )
 
 

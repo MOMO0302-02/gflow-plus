@@ -48,8 +48,18 @@ class _Loc:
     def first(self) -> _Loc:
         return self
 
+    def _is_present(self) -> bool:
+        if self.page.present.get(self.sel, False):
+            return True
+        if self.sel == mc.PROJECTS_HOME_READY:
+            return bool(
+                self.page.present.get(mc.NEW_PROJECT_BUTTON, False)
+                or self.page.present.get(mc.PROJECTS_TAB, False)
+            )
+        return False
+
     async def wait_for(self, **_: Any) -> None:
-        if not self.page.present.get(self.sel, False):
+        if not self._is_present():
             raise mc.PlaywrightTimeoutError(f"waiting for {self.sel}")
 
     async def click(self, **_: Any) -> None:
@@ -82,8 +92,11 @@ class _Loc:
     async def is_visible(self) -> bool:
         return False
 
+    async def get_attribute(self, name: str) -> str | None:
+        return self.page.attrs.get((self.sel, name))
+
     async def count(self) -> int:
-        return 1 if self.page.present.get(self.sel, False) else 0
+        return 1 if self._is_present() else 0
 
 
 class FakePage:
@@ -94,6 +107,7 @@ class FakePage:
         self.filled: str | None = None
         self.current_title = ""
         self.present: dict[str, bool] = {mc.NEW_PROJECT_BUTTON: True, mc.PROJECT_TITLE_INPUT: True}
+        self.attrs: dict[tuple[str, str], str] = {}
         self.on_click: dict[str, tuple[str, str] | None] = {}
         self.on_enter: tuple[str, str] | None = None
         self.navigate_on_create: str | None = None
@@ -745,7 +759,7 @@ async def test_create_anchor_wait_stays_at_the_selector_ceiling(
 
     monkeypatch.setattr(mc, "_wait_anchor", spy)
     await mc.create_project(_page_creating(title="t"), "t")  # type: ignore[arg-type]
-    assert seen == [mc.ANCHOR_TIMEOUT_S] and mc.ANCHOR_TIMEOUT_S == 30.0
+    assert seen == [mc.ANCHOR_TIMEOUT_S, mc.ANCHOR_TIMEOUT_S] and mc.ANCHOR_TIMEOUT_S == 30.0
 
 
 class TestIsAt:

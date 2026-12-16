@@ -206,6 +206,19 @@ def mint_evaluate_kwargs(engine: BrowserEngine | str | None = None) -> dict[str,
     return {}
 
 
+def engine_timeout_errors() -> tuple[type[BaseException], ...]:
+    """Timeout exception classes across installed browser engines."""
+    from playwright.async_api import TimeoutError as PwTimeout
+
+    errs: list[type[BaseException]] = [PwTimeout]
+    try:
+        mod = importlib.import_module("patchright.async_api")
+    except ImportError:
+        return tuple(errs)
+    errs.append(cast("type[BaseException]", mod.TimeoutError))
+    return tuple(errs)
+
+
 def retryable_engine_errors() -> tuple[type[BaseException], ...]:
     """Transport-level error classes to retry, unioned across installed engines.
 

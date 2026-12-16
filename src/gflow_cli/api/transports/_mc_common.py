@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -18,6 +19,7 @@ from uuid import uuid4
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api._engine import engine_timeout_errors
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.image import Aspect as ImageAspect
 from gflow_cli.api.image import Model as ImageModel
@@ -210,8 +212,20 @@ COOKIE_BAR_ACCEPT = "button.glue-cookie-notification-bar__accept"
 #: t2v submits on ``YhhmEf``, i2v on ``eb1hJf``, Ingredients (r2v) on ``MZZa6b``,
 #: start+end interpolation on ``nprQif``, and reference-video (solo or mixed with images)
 #: on ``jIps6`` (measured 2026-12-02).
+#: Direct-command submits on the 2026-12-15 agent-centric composer (#2109) send the
+#: prompt over Flow's streaming WebChannel endpoint and fetch the newly created record on
+#: ``bOKtO`` before polling status on ``iFxMud``.
+DIRECT_COMMAND_SUBMIT_RPC = "bOKtO"
+DIRECT_COMMAND_CHANNEL_FRAGMENT = "/flowCreationAgent/streamCreationAgentChat/"
 VIDEO_REF_SUBMIT_RPC = "jIps6"
-SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif", VIDEO_REF_SUBMIT_RPC)
+SUBMIT_RPCS = (
+    "YhhmEf",
+    "eb1hJf",
+    "MZZa6b",
+    "nprQif",
+    VIDEO_REF_SUBMIT_RPC,
+    DIRECT_COMMAND_SUBMIT_RPC,
+)
 #: The start+end (interpolation) submit. Same composer, different contract: the model
 #: key is ``veo_3_1_interpolation_lite``, the body carries BOTH frame ids, and the rpc
 #: name travels in the ``f.req`` body — the URL carries no ``rpcids`` query param
@@ -219,7 +233,10 @@ SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif", VIDEO_REF_SUBMIT_RPC)
 #: so status/terminal/download are shared with the other submit rpcs.
 INTERPOLATION_SUBMIT_RPC = "nprQif"
 IMAGE_SUBMIT_RPC = "ogiZ0b"
-STATUS_RPCS = ("jwpduf", "as29s")
+#: Async image submit and status RPCs observed on newer Flow cohorts (#1954, #2109).
+IMAGE_STATUS_SUBMIT_RPC = "Z9cAtf"
+IMAGE_STATUS_RPC = "iFxMud"
+STATUS_RPCS = ("jwpduf", "as29s", IMAGE_STATUS_RPC)
 UPLOAD_RPC = "maseQ"
 #: The model key Flow puts in the submit body. Two observed shapes: mode-infixed
 #: (``abra_t2v_8s``, ``veo_3_1_i2v_lite``, ``veo_3_1_r2v_lite_low_priority``) and
@@ -228,17 +245,22 @@ UPLOAD_RPC = "maseQ"
 #: key on an r2v submit*, and that key carries no infix to match on. A mode-only
 #: alternation reported "no model key" for exactly that body.
 MODEL_KEY = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*_(?:t2v|i2v|r2v)_[a-z0-9_]+|veo_[a-z0-9_]+")
-#: Omni 1.2's start+end family, ``*_i2v_fl_<n>s[_<res>]`` (#1178), as whole segments.
-_I2V_FIRST_LAST_TOKEN = re.compile(r"(?:^|_)i2v_fl(?:_|$)")
+#: Start+end first/last families: Omni 1.2 (``*_i2v_fl_<n>s[_<res>]``, #1178) and
+#: Veo 3.1 Lite 4s (``veo_3_1_i2v_s_lite_4s_fl[_low_priority]``), as whole segments.
+_I2V_FIRST_LAST_TOKEN = re.compile(r"(?:^|_)i2v(?:_[a-z0-9]+)*_fl(?:_|$)")
 #: A duration segment inside a model key, e.g. the ``_4s_`` of
 #: ``veo_3_1_t2v_lite_4s_low_priority``. The base tier carries none.
 _DURATION_IN_KEY = re.compile(r"_\d+s_")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 # --- i2v: the toolbar upload path and the Frames picker ---------------------------
-#: The toolbar `+` — the only add affordance OUTSIDE the prompt box (the box has its
-#: own `add` icons). XPath because CSS cannot express "no such ancestor".
-TOOLBAR_ADD = "xpath=//button[.//mat-icon[normalize-space()='add']][not(ancestor::flow-prompt-box)]"
+#: The toolbar `+` — the only add affordance OUTSIDE the prompt box and the 2026-12-15
+#: agent-centric nav rail (both carry their own `add` icons, #2109). XPath because CSS cannot
+#: express "no such ancestor".
+TOOLBAR_ADD = (
+    "xpath=//button[.//mat-icon[normalize-space()='add']]"
+    "[not(ancestor::flow-prompt-box)][not(ancestor::flow-agent-centric-nav-rail)]"
+)
 UPLOAD_MENU_ITEM = f"{OVERLAY} {MENU_ITEM}:has(mat-icon:text-is('upload'))"
 EMPTY_CHIP = "flow-prompt-box button.empty-chip"
 BOUND_CHIP = "flow-prompt-box button.chip-container:has(img)"
@@ -1409,6 +1431,10 @@ def _submit_body_problem(
 ) -> str | None:
     """Why this video submit body is not the run asked for, or ``None``. No side effects:
     the route guard and the request observer both call it on the same request."""
+    if rpcid == DIRECT_COMMAND_SUBMIT_RPC:
+        # bOKtO fetches the record created by the direct-command WebChannel submit and
+        # carries only record ids, not the prompt or reference payload (#2109).
+        return None
     if rpcid == INTERPOLATION_SUBMIT_RPC:
         return _interpolation_body_problem(body, rpcid, expect_media_id, expect_end_media_id)
     if expect_video_ref_ids:
@@ -1513,8 +1539,17 @@ async def _select_resolution(page: Page, pane: Any, resolution: str) -> None:
 # and both replies state the outcome, so success is read from the wire, not the URL.
 
 MIGRATED_ROOT_URL = "https://flow.google.com/"
-#: The projects page's floating `add` button — the page's only creation control.
-NEW_PROJECT_BUTTON = "flow-projects-page button:has(mat-icon:text-is('add'))"
+#: The projects grid's `add` button on Flow's redesigned home (`flow-projects-grid`),
+#: plus the older `flow-projects-page` container for cohorts not yet migrated (#2092).
+NEW_PROJECT_BUTTON = (
+    "flow-projects-grid button:has(mat-icon:text-is('add')), "
+    "flow-projects-page button:has(mat-icon:text-is('add'))"
+)
+#: The redesigned home's Projects tab (`button[role=tab]` with the `grid_view` ligature).
+PROJECTS_TAB = "flow-home-page button[role='tab']:has(mat-icon:text-is('grid_view'))"
+#: Either control proves the signed-in workspace has rendered: the button once the grid is
+#: showing, or the Projects tab pill before it is selected.
+PROJECTS_HOME_READY = f"{NEW_PROJECT_BUTTON}, {PROJECTS_TAB}"
 #: The project header's editable title.
 PROJECT_TITLE_INPUT = "flow-editable-text input"
 #: `["projects/*", [null, [title]], …]` -> `[project_id, [title]]`
@@ -1545,6 +1580,20 @@ def _write_outcome_unknown(
     return RpcResponseUnavailableError(
         detail=error.detail, route=f"batchexecute:{rpcid}", remediation_hint=hint
     )
+
+
+async def select_projects_tab(page: Page, *, timeout_s: float) -> None:
+    """Show the projects grid on flow.google.com's redesigned home (#2092).
+
+    The redesigned home opens on Quick Flows and remembers the last tab shown. While the
+    other tab is active, the projects grid (and its New project button) is not rendered.
+    """
+    if await page.locator(NEW_PROJECT_BUTTON).count():
+        return
+    tab = page.locator(PROJECTS_TAB).first
+    if await tab.get_attribute("aria-selected") != "true":
+        with contextlib.suppress(*engine_timeout_errors()):
+            await tab.click(timeout=int(timeout_s * 1000))
 
 
 async def _wait_anchor(
@@ -1707,11 +1756,16 @@ class SubmitWatch:
         self._seen = False
 
     def _on_request(self, request: Any) -> None:
+        if self._seen:
+            return
         url = str(getattr(request, "url", ""))
         if (
             "batchexecute" in url
             and (url_rpcid(url) or body_rpcid(request_body(request))) in self._rpcs
         ):
+            self._seen = True
+            return
+        if DIRECT_COMMAND_SUBMIT_RPC in self._rpcs and DIRECT_COMMAND_CHANNEL_FRAGMENT in url:
             self._seen = True
 
     def seen(self) -> bool:
