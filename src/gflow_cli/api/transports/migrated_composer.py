@@ -340,6 +340,7 @@ from gflow_cli.api.transports._mc_common import (
 from gflow_cli.api.transports._mc_common import (
     url_rpcid as url_rpcid,
 )
+from gflow_cli.api.transports._mc_page_guards import mark_home_walkthrough_seen
 from gflow_cli.api.transports._mc_submit_observe import SubmitObserveMixin
 from gflow_cli.api.transports.batchexecute import GenerationRecord
 from gflow_cli.api.video import (
@@ -927,6 +928,7 @@ async def create_project(
     Once Create is clicked, a failure never reads as retryable: a lost or late reply is
     recovered from Flow's navigation to the new project, or is "outcome unknown" (#1037).
     Leaves ``page`` on the new project, which is where every caller goes next."""
+    await mark_home_walkthrough_seen(page)
     await page.goto(MIGRATED_ROOT_URL, wait_until="domcontentloaded", timeout=45_000)
     await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     anchor_s = min(timeout_s, ANCHOR_TIMEOUT_S)
@@ -938,6 +940,7 @@ async def create_project(
         at="migrated.create_project",
         timeout_s=anchor_s,
     )
+    await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     await select_projects_tab(page, timeout_s=anchor_s)
     button = await _wait_anchor(
         page,

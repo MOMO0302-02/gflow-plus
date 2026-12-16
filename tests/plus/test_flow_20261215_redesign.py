@@ -16,6 +16,7 @@ from gflow_cli.api.image import GenerateImageRequest
 from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.transports import _mc_common as mc_common
 from gflow_cli.api.transports import _mc_direct_command as mc_direct
+from gflow_cli.api.transports import _mc_page_guards as mc_guards
 from gflow_cli.api.transports import _mc_submit_observe as mc_obs
 from gflow_cli.api.transports import _mc_upload_frame as mc_upload
 from gflow_cli.api.transports import migrated_composer as mc
@@ -504,3 +505,199 @@ def test_prepare_execution_payload_strips_preferred_project_id_on_failover(tmp_p
     failover_payload = manager._prepare_execution_payload(job, "acc_b")  # noqa: SLF001
     assert failover_payload["project_id"] == _UUID_PROJ_B
     assert failover_payload.get("_sticky_project_injected") is True
+
+async def _launch_headless_chromium(pw: Any) -> Any:
+    """Launch bundled headless Chromium, or installed Chrome when the cache is absent."""
+    from playwright.async_api import Error as PlaywrightError
+
+    try:
+        return await pw.chromium.launch(headless=True)
+    except PlaywrightError:
+        return await pw.chromium.launch(channel="chrome", headless=True)
+
+
+@pytest.mark.asyncio
+async def test_guard_promo_registers_all_overlay_handlers_once_and_skips_mock_pages() -> None:
+    """guard_promo registers the four overlay handlers once per page and ignores fake pages."""
+    # Mock page without add_locator_handler returns silently.
+    await mc_guards.guard_promo(SimpleNamespace(url="https://flow.google.com/"))  # type: ignore[arg-type]
+
+    registered: list[str] = []
+
+    class _FakePage:
+        def locator(self, sel: str) -> SimpleNamespace:
+            return SimpleNamespace(first=sel)
+
+        async def add_locator_handler(self, loc: Any, _handler: Any, **_kw: Any) -> None:
+            registered.append(str(loc))
+
+    page = _FakePage()
+    await mc_guards.guard_promo(page)  # type: ignore[arg-type]
+    await mc_guards.guard_promo(page)  # type: ignore[arg-type]
+    assert registered == [
+        mc_guards.PROMO_DIALOG_CLOSE,
+        mc_guards.CHANGELOG_DISMISS,
+        mc_guards.HOME_WALKTHROUGH_SKIP,
+        mc_guards.CHANGELOG_LINK_DISMISS,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mark_home_walkthrough_seen_installs_init_script_once_per_page() -> None:
+    """mark_home_walkthrough_seen installs one init script per page scoped to flow.google.com."""
+    scripts: list[str] = []
+
+    class _FakePage:
+        async def add_init_script(self, script: str) -> None:
+            scripts.append(script)
+
+    page = _FakePage()
+    await mc_guards.mark_home_walkthrough_seen(page)  # type: ignore[arg-type]
+    await mc_guards.mark_home_walkthrough_seen(page)  # type: ignore[arg-type]
+    assert len(scripts) == 1
+    assert "location.hostname === 'flow.google.com'" in scripts[0]
+    assert mc_guards.HOME_WALKTHROUGH_SEEN_KEY in scripts[0]
+
+
+@pytest.mark.asyncio
+async def test_dismiss_dialog_clears_late_changelog_modal_and_unlocks_direct_command_real_dom() -> (
+    None
+):
+    """Real Chromium: changelog modal without close icon or Escape clears, then '/' unlocks."""
+    from playwright.async_api import async_playwright
+
+    html = """<!doctype html>
+<html>
+  <head>
+    <style>
+      body { margin: 0; font-family: sans-serif; }
+      #backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 50; }
+      mat-dialog-container#changelog-dialog {
+        position: fixed; top: 48px; left: 48px; width: 420px; height: 220px;
+        background: #fff; z-index: 51; padding: 16px;
+      }
+      flow-prompt-box { display: block; margin: 24px; }
+      [contenteditable='true'] { border: 1px solid #888; min-height: 40px; padding: 8px; }
+      .settings-trigger-button[hidden] { display: none; }
+      .cdk-overlay-pane { position: fixed; top: 120px; left: 24px; z-index: 40; }
+    </style>
+  </head>
+  <body>
+    <flow-prompt-box class="is-agent-centric">
+      <flow-creative-agent-prompt-box>
+        <button class="agent-settings-button" type="button">
+          <mat-icon>settings_2</mat-icon>
+        </button>
+      </flow-creative-agent-prompt-box>
+      <div id="chip-host"></div>
+      <div contenteditable="true" id="composer"></div>
+      <button class="settings-trigger-button" hidden="" type="button">Settings</button>
+    </flow-prompt-box>
+
+    <div id="backdrop"></div>
+    <mat-dialog-container id="changelog-dialog" role="dialog">
+      <h2>A more powerful Flow</h2>
+      <a href="/changelogs">All changelogs</a>
+      <button id="view-all" type="button">All changelogs</button>
+      <button id="get-started" type="button" cdkfocusinitial="">Get started</button>
+    </mat-dialog-container>
+
+    <script>
+      window.__wrongButton = false;
+      document.getElementById('view-all').addEventListener('click', () => {
+        window.__wrongButton = true;
+      });
+      document.getElementById('get-started').addEventListener('click', () => {
+        document.getElementById('changelog-dialog')?.remove();
+        document.getElementById('backdrop')?.remove();
+      });
+      const composer = document.getElementById('composer');
+      composer.addEventListener('input', () => {
+        if (!composer.textContent.includes('/')) return;
+        if (document.querySelector('flow-direct-command-menu')) return;
+        const pane = document.createElement('div');
+        pane.className = 'cdk-overlay-pane';
+        pane.innerHTML = `
+          <flow-direct-command-menu>
+            <button class="direct-command-option" role="option" type="button">
+              <mat-icon>image</mat-icon> Image
+            </button>
+            <button class="direct-command-option" role="option" type="button" id="opt-video">
+              <mat-icon>videocam</mat-icon> Video
+            </button>
+          </flow-direct-command-menu>`;
+        document.body.appendChild(pane);
+        document.getElementById('opt-video').addEventListener('click', () => {
+          pane.remove();
+          document.getElementById('chip-host').innerHTML =
+            '<flow-direct-command-chip><mat-icon>videocam</mat-icon></flow-direct-command-chip>';
+          document.querySelector('.settings-trigger-button').removeAttribute('hidden');
+        });
+      });
+    </script>
+  </body>
+</html>"""
+
+    async with async_playwright() as pw:
+        browser = await _launch_headless_chromium(pw)
+        try:
+            page = await (await browser.new_context()).new_page()
+
+            async def _route(route: Any) -> None:
+                await route.fulfill(status=200, content_type="text/html", body=html)
+
+            await page.route("https://flow.google.com/**", _route)
+            verdict = await mc.MigratedComposer().ensure_editor(page, _UUID_PROJ_A, timeout_s=10.0)
+            assert verdict == "classic"
+            assert await page.evaluate("() => window.__wrongButton") is False
+            assert await page.locator("#changelog-dialog").count() == 0
+            assert await page.locator(mc_direct.DIRECT_COMMAND_CHIP).count() == 1
+            assert await page.locator(mc_common.READY_ANCHOR).first.is_visible() is True
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_dismiss_late_overlays_handles_promo_and_home_walkthrough_real_dom() -> None:
+    """Real Chromium: dismiss_late_overlays closes promo button and skips home tour safely."""
+    from playwright.async_api import async_playwright
+
+    html = """<!doctype html>
+<html>
+  <body>
+    <flow-g1-promo-dialog>
+      <button class="close-button" type="button">Close</button>
+    </flow-g1-promo-dialog>
+    <flow-home-walkthrough-card>
+      <div class="walkthrough-actions">
+        <button class="flow-button-secondary" id="tour-next" type="button">Next</button>
+        <button class="flow-button-transparent" id="tour-skip" type="button">Skip</button>
+      </div>
+    </flow-home-walkthrough-card>
+    <script>
+      window.__nextClicked = false;
+      document.querySelector('flow-g1-promo-dialog .close-button').addEventListener('click', () => {
+        document.querySelector('flow-g1-promo-dialog').remove();
+      });
+      document.getElementById('tour-next').addEventListener('click', () => {
+        window.__nextClicked = true;
+      });
+      document.getElementById('tour-skip').addEventListener('click', () => {
+        document.querySelector('flow-home-walkthrough-card').remove();
+      });
+    </script>
+  </body>
+</html>"""
+
+    async with async_playwright() as pw:
+        browser = await _launch_headless_chromium(pw)
+        try:
+            page = await (await browser.new_context()).new_page()
+            await page.set_content(html)
+            assert await mc_guards.dismiss_late_overlays(page) is True
+            assert await page.locator("flow-g1-promo-dialog").count() == 0
+            assert await page.locator("flow-home-walkthrough-card").count() == 0
+            assert await page.evaluate("() => window.__nextClicked") is False
+        finally:
+            await browser.close()
+

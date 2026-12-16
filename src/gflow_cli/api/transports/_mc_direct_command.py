@@ -47,6 +47,10 @@ from gflow_cli.api.transports._mc_common import (
     UPLOAD_MENU_ITEM,
     _ligature,
 )
+from gflow_cli.api.transports._mc_page_guards import (
+    dismiss_late_overlays,
+    guard_promo,
+)
 from gflow_cli.api.video import Mode
 from gflow_cli.errors import UiSelectorDriftError
 
@@ -180,35 +184,41 @@ async def ensure_direct_command(page: Page, command: DirectCommandLigature) -> b
     """
     if not await is_direct_command_surface(page):
         return False
+    await guard_promo(page)
+    await dismiss_late_overlays(page)
     trigger = page.locator(READY_ANCHOR).first
     if await active_direct_command(page) == command and await _safe_visible(trigger):
         return True
     await _clear_direct_command_chip(page)
     composer = page.locator(COMPOSER).first
-    try:
-        await composer.click(timeout=DIRECT_COMMAND_WAIT_MS)
-        await page.keyboard.type("/", delay=80)
-        option = (
-            page.locator(DIRECT_COMMAND_MENU)
-            .locator(DIRECT_COMMAND_OPTION)
-            .filter(has=_ligature(page, command))
-            .first
-        )
-        await option.wait_for(state="visible", timeout=DIRECT_COMMAND_WAIT_MS)
-        await option.click(timeout=DIRECT_COMMAND_WAIT_MS)
-        await page.locator(DIRECT_COMMAND_CHIP).first.wait_for(
-            state="visible", timeout=DIRECT_COMMAND_WAIT_MS
-        )
-        await trigger.wait_for(state="visible", timeout=DIRECT_COMMAND_WAIT_MS)
-    except (TimeoutError, *engine_timeout_errors()) as exc:
-        with contextlib.suppress(TimeoutError, *engine_timeout_errors()):
-            await page.keyboard.press("Escape")
-        raise UiSelectorDriftError(
-            detail=(
-                f"migrated host: direct command '{command}' ({DIRECT_COMMAND_MENU}) did not "
-                f"unlock {READY_ANCHOR} on {safe_page_url(page.url)} (host=migrated)"
-            ),
-        ) from exc
+    for attempt in range(2):
+        try:
+            await composer.click(timeout=DIRECT_COMMAND_WAIT_MS)
+            await page.keyboard.type("/", delay=80)
+            option = (
+                page.locator(DIRECT_COMMAND_MENU)
+                .locator(DIRECT_COMMAND_OPTION)
+                .filter(has=_ligature(page, command))
+                .first
+            )
+            await option.wait_for(state="visible", timeout=DIRECT_COMMAND_WAIT_MS)
+            await option.click(timeout=DIRECT_COMMAND_WAIT_MS)
+            await page.locator(DIRECT_COMMAND_CHIP).first.wait_for(
+                state="visible", timeout=DIRECT_COMMAND_WAIT_MS
+            )
+            await trigger.wait_for(state="visible", timeout=DIRECT_COMMAND_WAIT_MS)
+            break
+        except (TimeoutError, *engine_timeout_errors()) as exc:
+            with contextlib.suppress(TimeoutError, *engine_timeout_errors()):
+                await page.keyboard.press("Escape")
+            if attempt == 0 and await dismiss_late_overlays(page):
+                continue
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: direct command '{command}' ({DIRECT_COMMAND_MENU}) did not "
+                    f"unlock {READY_ANCHOR} on {safe_page_url(page.url)} (host=migrated)"
+                ),
+            ) from exc
     bound = await active_direct_command(page)
     if bound != command:
         raise UiSelectorDriftError(

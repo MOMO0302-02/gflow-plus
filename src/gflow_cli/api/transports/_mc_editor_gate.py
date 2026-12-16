@@ -42,6 +42,10 @@ from gflow_cli.api.transports._mc_direct_command import (
     ensure_direct_command,
     is_direct_command_surface,
 )
+from gflow_cli.api.transports._mc_page_guards import (
+    dismiss_late_overlays,
+    guard_promo,
+)
 from gflow_cli.errors import UiSelectorDriftError
 from gflow_cli.redaction import redact_sensitive_text
 
@@ -219,6 +223,8 @@ class EditorGateMixin(AgentModeMixin):
         # nothing gflow drives is on the page. A trigger that has LEFT the DOM is
         # the opposite finding, a renamed selector, and stays drift.
         if await is_direct_command_surface(page):
+            await self._dismiss_dialog(page)
+            await self._dismiss_cookie_bar(page)
             await ensure_direct_command(page, "videocam")
             log.info("migrated.editor_ready", url=safe_page_url(page.url), issue_ref="#2109")
             return "classic"
@@ -240,19 +246,25 @@ class EditorGateMixin(AgentModeMixin):
     @staticmethod
     async def _dismiss_dialog(page: Page) -> None:
         """One attempt at the modal the host shows over a fresh editor (the "Get
-        started" changelog on a first visit, #593's twin): its ``close`` icon button,
-        else Escape. Best-effort — a dialog that stays is reported by whichever
-        click it blocks next, with the overlay named there."""
+        started" changelog on a first visit, #593's twin): install page-life
+        overlay guards, click its ``close`` icon button if present, else dismiss
+        late promo/changelog/walkthrough overlays, else Escape."""
+        await guard_promo(page)
+        if not callable(getattr(page, "locator", None)):
+            return
         dialog = page.locator(DIALOG).first
         try:
             if not await dialog.is_visible():
                 return
             close = page.locator(DIALOG_CLOSE).first
-            via = "close" if await close.count() else "escape"
-            if via == "close":
+            if await close.count():
                 await close.click(timeout=3000)
+                via = "close"
+            elif await dismiss_late_overlays(page):
+                via = "overlay"
             else:
                 await page.keyboard.press("Escape")
+                via = "escape"
             log.info("migrated.dialog_dismissed", via=via)
         except Exception as e:  # noqa: BLE001 - best-effort, never the failure itself
             log.warning("migrated.dialog_not_dismissed", error=str(e)[:200])
@@ -367,6 +379,8 @@ class EditorGateMixin(AgentModeMixin):
         post-mortem now names ``div.glue-cookie-notification-bar`` as the occluder. One
         attributed failure beats two competing ones, and it costs no code.
         """
+        if not callable(getattr(page, "locator", None)):
+            return
         bar = page.locator(COOKIE_BAR).first
         try:
             if not await bar.is_visible():
