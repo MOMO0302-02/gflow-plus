@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-16
+
+### 中文更新说明
+
+#### 修复与适配
+- **自动关闭延迟挂载的新版无 `X` 公告、促销与首页引导弹窗**：
+  - 新增 `_mc_page_guards.py`，使用纯结构化属性/类名选择器覆盖四类延迟遮罩（无 `close` 图标的 `#changelog-dialog button[cdkfocusinitial]`、`[role='dialog']:has(a[href*='changelog']) button`、积分促销弹窗 `flow-g1-promo-dialog button.close-button` 与 2026-12-16 新版首页 3 步引导 `flow-home-walkthrough-card .walkthrough-actions button.flow-button-transparent`），通过 `guard_promo()` 注册页级 Playwright `add_locator_handler` 持久守卫，并提供 `dismiss_late_overlays()` 主动清理。
+  - `_mc_editor_gate._dismiss_dialog` 在保留 `DIALOG_CLOSE` 优先的前提下串联 `dismiss_late_overlays()`，且 `_absent_chip_verdict` 在进入 Agent-Centric `/` 直出命令解锁前再次清弹窗与 Cookie 栏；`ensure_direct_command()` 在点击前清遮罩，且首次 `/` 未解锁时若成功清掉遮罩会自动重试一次。
+  - `create_project()` 导航首页前通过 `mark_home_walkthrough_seen()` 写入 `flow-home-walkthrough-seen=true`，并在切换 `Projects` 标签前再次清弹窗。
+
+### English Release Notes
+
+#### Fixed
+- **Auto-dismiss late-mounting changelog, promo, and home walkthrough overlays**:
+  - Added `_mc_page_guards.py` with locale-invariant structural selectors for Flow's late overlays (`#changelog-dialog button[cdkfocusinitial]`, `[role='dialog']:has(a[href*='changelog']) button`, `flow-g1-promo-dialog button.close-button`, and `flow-home-walkthrough-card .walkthrough-actions button.flow-button-transparent`), installing deduplicated page-life Playwright locator handlers via `guard_promo()` alongside imperative `dismiss_late_overlays()`.
+  - Updated `_mc_editor_gate._dismiss_dialog` to try `dismiss_late_overlays()` after `DIALOG_CLOSE` before falling back to `Escape`, cleared dialogs and the cookie bar in `_absent_chip_verdict` before `ensure_direct_command()`, and added a single overlay-triggered retry inside `ensure_direct_command()`.
+  - Updated `create_project()` to call `mark_home_walkthrough_seen()` (`flow-home-walkthrough-seen=true` on `flow.google.com`) before navigating and re-run `_dismiss_dialog()` before selecting the `Projects` tab.
+
 ## [1.13.0] - 2026-12-16
 
 ### 中文更新说明
