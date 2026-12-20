@@ -60,8 +60,10 @@ from gflow_cli.api.image import (
     ImageResolution,
     Model,
     ThinkingLevel,
+    describe_result_warning,
     recorded_in_project,
     reference_cap_for,
+    saved_images_warnings,
 )
 from gflow_cli.api.image_upscale import TargetResolution, UpsampleImageRequest
 from gflow_cli.api.transports import transport_choices
@@ -373,9 +375,7 @@ async def _resolve_project(
     return project, True
 
 
-# ---------------------------------------------------------------------------
 # Click group
-# ---------------------------------------------------------------------------
 
 
 @click.group()
@@ -386,9 +386,7 @@ def image() -> None:
     """
 
 
-# ---------------------------------------------------------------------------
 # upload subcommand
-# ---------------------------------------------------------------------------
 
 
 @spends_credits(False)
@@ -495,32 +493,31 @@ async def _run_upload(
         recorder.close()
 
 
-# ---------------------------------------------------------------------------
 # upscale subcommand
-# ---------------------------------------------------------------------------
 
 
 @spends_credits(False)
 @image.command(
     "upscale",
-    short_help="Upscale a platform-generated image to 2K or 4K.",
+    short_help="Upscale a platform-generated image to 2K, 4K or 8K.",
     help=(
-        "Upscale a Flow-generated image to 2K or 4K and save it locally.\n\n"
+        "Upscale a Flow-generated image to 2K, 4K or 8K and save it locally.\n\n"
         "\b\n"
         "Examples:\n"
         "  gflow image upscale <mediaId> --scale 2k\n"
         "  gflow image upscale <mediaId> --scale 4k --out ~/Downloads\n\n"
         "MEDIA_ID is the UUID of a platform-generated image — find one with "
         "`gflow data list images`. Only images Flow generated can be upscaled "
-        "(uploaded images are not supported). 4K requires a Flow Ultra "
-        "subscription; on other plans use --scale 2k."
+        "(uploaded images are not supported). 4K and 8K require a Flow Ultra "
+        "subscription (Flow offers 8K for Nano Banana 3 images); on other plans "
+        "use --scale 2k."
     ),
 )
 @click.argument("media_id")
 @click.option(
     "--scale",
     required=True,
-    help="Target resolution: 2k or 4k (4k is Ultra-only). 1k is the original.",
+    help="Target resolution: 2k, 4k or 8k (4k/8k are Ultra-only). 1k is the original.",
 )
 @click.option(
     "--out",
@@ -681,9 +678,7 @@ async def _run_upscale(
         console.print(f"[bold green]Saved:[/bold green] {safe_path_text(target)}")
 
 
-# ---------------------------------------------------------------------------
 # t2i subcommand
-# ---------------------------------------------------------------------------
 
 
 def _validate_jitter_spec(
@@ -1348,6 +1343,7 @@ async def _run_t2i(
                 undownloaded=undownloaded,
             )
 
+            result_warnings = saved_images_warnings(req, images, saved_paths)
             if output_format == OutputFormat.ID.value:
                 for img in images:
                     click.echo(img.media_name)
@@ -1359,10 +1355,11 @@ async def _run_t2i(
                         model=req.model.value,
                         images=images,
                         saved_paths=saved_paths,
+                        warnings=result_warnings,
                     ),
                 )
             else:
-                _print_t2i_summary(images, saved_paths)
+                _print_t2i_summary(images, saved_paths, result_warnings)
 
             _record_generated_images_safe(
                 recorder,
@@ -1396,9 +1393,14 @@ async def _run_t2i(
         recorder.close()
 
 
-def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
-    """Render a Rich table of generated images and where they landed."""
-    table = Table(title=_T2I_PROJECT_TITLE)
+def _print_image_summary(
+    title: str,
+    images: list[GeneratedImage],
+    saved_paths: list[Path],
+    warnings: list[dict[str, Any]] | None = None,
+) -> None:
+    """Render a Rich table of generated images and any saved-file warnings (#1534)."""
+    table = Table(title=title)
     table.add_column("media_name", overflow="fold")
     table.add_column("seed", justify="right")
     table.add_column("dimensions")
@@ -1407,11 +1409,19 @@ def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) ->
         w, h = img.dimensions
         table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
     console.print(table)
+    for warning in warnings or ():
+        console.print(f"[yellow]{describe_result_warning(warning)}[/yellow]")
 
 
-# ---------------------------------------------------------------------------
+def _print_t2i_summary(
+    images: list[GeneratedImage],
+    saved_paths: list[Path],
+    warnings: list[dict[str, Any]] | None = None,
+) -> None:
+    _print_image_summary(_T2I_PROJECT_TITLE, images, saved_paths, warnings)
+
+
 # batch subcommand
-# ---------------------------------------------------------------------------
 
 _BATCH_TITLE = "gflow-cli image batch"
 
@@ -1583,9 +1593,7 @@ def batch(
         sys.exit(exit_code)
 
 
-# ---------------------------------------------------------------------------
 # i2i subcommand
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -1928,6 +1936,7 @@ async def _run_i2i(
                 input_media_ids=[ref.name for ref in req.refs],
             )
 
+            result_warnings = saved_images_warnings(req, images, saved_paths)
             if output_format == OutputFormat.ID.value:
                 for img in images:
                     click.echo(img.media_name)
@@ -1940,10 +1949,11 @@ async def _run_i2i(
                         images=images,
                         saved_paths=saved_paths,
                         ref_count=n_refs,
+                        warnings=result_warnings,
                     ),
                 )
             else:
-                _print_i2i_summary(images, saved_paths)
+                _print_i2i_summary(images, saved_paths, result_warnings)
 
             _record_generated_images_safe(
                 recorder,
@@ -1982,14 +1992,9 @@ async def _run_i2i(
         recorder.close()
 
 
-def _print_i2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
-    """Render a Rich table of generated images and where they landed."""
-    table = Table(title=_I2I_PROJECT_TITLE)
-    table.add_column("media_name", overflow="fold")
-    table.add_column("seed", justify="right")
-    table.add_column("dimensions")
-    table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=True):
-        w, h = img.dimensions
-        table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
-    console.print(table)
+def _print_i2i_summary(
+    images: list[GeneratedImage],
+    saved_paths: list[Path],
+    warnings: list[dict[str, Any]] | None = None,
+) -> None:
+    _print_image_summary(_I2I_PROJECT_TITLE, images, saved_paths, warnings)

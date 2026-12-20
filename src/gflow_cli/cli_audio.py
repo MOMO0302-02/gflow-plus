@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
+from typing import Any
 
 import click
+import structlog
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
@@ -14,12 +17,22 @@ from gflow_cli._cli_helpers import (
     run_with_handlers,
     spends_credits,
 )
+from gflow_cli.errors import exit_code_for
+from gflow_cli.observability import emit_error_event
 from gflow_cli.services.audio_narration import Provider, narrate
+from gflow_cli.services.sound_generation import (
+    SoundReport,
+    generate_sounds,
+    generate_sounds_until_cancelled,
+    is_free_source,
+)
+
+_log = structlog.get_logger(__name__)
 
 
 @click.group()
 def audio() -> None:
-    """Create local narration audio from text."""
+    """Create local narration audio or generate sound effects and music cues."""
 
 
 @spends_credits(False)
@@ -99,3 +112,126 @@ def narrate_command(
     run_with_handlers(
         execute, cli_command="audio narrate", as_json=is_json, output_format=output_format
     )
+
+
+@spends_credits(True)
+@audio.command("generate")
+@click.argument("plan", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--force", is_flag=True, help="Regenerate sounds whose file already exists.")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="List what would be generated, its seconds and expected cost; no key, no request.",
+)
+@click.option(
+    "--max-credits",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        "Cap the run's provider cost, in the provider's own unit (ElevenLabs or Flow Music "
+        "credits). A request is refused when its estimated cost would bring the run over the "
+        "cap; a reply that charges more than its estimate can pass the cap by the difference, "
+        "and the run then stops."
+    ),
+)
+@click.option(
+    "--profile",
+    default=None,
+    help="Profile name for Flow Music sounds (signed in via `gflow auth login --music`).",
+)
+@click.option(
+    "--allow-public-clips",
+    is_flag=True,
+    default=False,
+    help="Acknowledge that Flow Music clips are reachable by public URL.",
+)
+@output_format_option()
+def generate_command(
+    plan: Path,
+    force: bool,
+    dry_run: bool,
+    max_credits: int | None,
+    profile: str | None,
+    allow_public_clips: bool,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
+    """Generate the sound effects or music cues listed in the TOML file PLAN.
+
+    Each sound is sent to its declared source: ElevenLabs (key in ELEVENLABS_API_KEY) or
+    Flow Music (`source = "flow-music"`, signed in via `gflow auth login --music` and
+    requiring --allow-public-clips) or Openverse (`source = "openverse"`, free, no account:
+    the prompt is a search for a CC0 or CC BY recording, credited in manifest.json). Existing
+    files are kept unless --force, and manifest.json in the output folder records every
+    sound's provenance.
+    """
+    is_json = as_json or output_format == OutputFormat.JSON.value
+
+    async def execute() -> None:
+        report = await generate_sounds_until_cancelled(  # Ctrl-C stops before the next request
+            generate_sounds,
+            plan.expanduser(),
+            force=force,
+            dry_run=dry_run,
+            max_credits=max_credits,
+            profile=profile,
+            allow_public_clips=allow_public_clips,
+            progress=_progress_to_stderr,
+        )
+        if is_json:
+            json_output.emit(report.payload())
+        elif output_format == OutputFormat.ID.value:
+            for outcome in report.outcomes:
+                if outcome.status in ("made", "kept"):
+                    click.echo(outcome.path)
+        else:
+            _print_summary(report)
+        if report.halted is not None:
+            if is_json:  # the report above is the error envelope; log it as other commands do
+                emit_error_event(_log, report.halted, cli_command="audio generate")
+                sys.exit(exit_code_for(report.halted))
+            raise report.halted
+
+    run_with_handlers(
+        execute, cli_command="audio generate", as_json=is_json, output_format=output_format
+    )
+
+
+def _print_summary(report: SoundReport) -> None:
+    if report.dry_run:
+        click.echo(
+            f"Dry run: {report.seconds:g} s to generate, expected cost "
+            f"{report.expected_cost} credits."
+        )
+    elif report.unknown:
+        click.echo(
+            f"Spent at least {report.spent} credits (the charge for {', '.join(report.unknown)} "
+            f"is unknown); manifest: {report.manifest}"
+        )
+    else:
+        click.echo(f"Spent {report.spent} credits; manifest: {report.manifest}")
+    for outcome in report.outcomes:
+        for attempt in outcome.failed_attempts:
+            click.echo(_failed_attempt_line(outcome.sound.file, attempt))
+
+
+def _failed_attempt_line(file: str, attempt: dict[str, Any]) -> str:
+    """A charged sound that was not saved, and how to recover it without paying again."""
+    cost: Any = attempt.get("cost") or {}
+    charge = f"{cost.get('amount', '?')} {cost.get('unit', 'credits')}"
+    part = attempt.get("part")
+    if "job" in attempt:
+        return f"{file}: an attempt may have been charged. {attempt.get('error', '')}"
+    if is_free_source(attempt.get("source")):
+        kept = f"is in {part}; rename it to {file} and run again to keep it."
+        return f"{file}: a free attempt " + ("was not saved." if part is None else kept)
+    if part is None:
+        return f"{file}: a paid attempt ({charge}) was not saved."
+    return (
+        f"{file}: a paid attempt ({charge}) is in {part}; rename it to {file} "
+        "and run again to keep it without a new charge."
+    )
+
+
+def _progress_to_stderr(line: str) -> None:
+    click.echo(line, err=True)  # stdout stays valid JSON under --json
