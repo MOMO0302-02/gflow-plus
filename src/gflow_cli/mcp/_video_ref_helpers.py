@@ -156,3 +156,45 @@ def resolve_video_references(
     if video_ids:
         out["reference_video_ids"] = video_ids
     return out, None
+
+
+def build_video_payload(
+    prompt: str,
+    mode: str,
+    aspect: str,
+    count: int,
+    model: str | None,
+    duration: int | None,
+    resolution: str | None,
+    tool_specs: Any,
+    project: str | None,
+    project_name: str | None,
+    output: str | None = None,
+    ui_mode: str | None = None,
+    reference_entities: list[str] | None = None,
+    reference_entity_names: list[str] | None = None,
+    max_credits: int | None = None,
+) -> dict[str, Any]:
+    """Assemble the worker payload dict for ``gflow_generate_video``."""
+    payload: dict[str, Any] = {"prompt": prompt, "mode": mode, "aspect": aspect, "count": count}
+    names = list(reference_entity_names) if reference_entity_names else None
+    payload.update(
+        {
+            key: value
+            for key, value in (
+                ("ui_mode", ui_mode),
+                ("model", model),
+                ("duration", duration),
+                ("resolution", resolution),
+                ("project_id", project),
+                ("project_name", project_name),
+                ("output_file", output),
+                ("max_credits", max_credits),
+                ("tool_specs", list(tool_specs) if tool_specs else None),
+                ("reference_entities", list(reference_entities) if reference_entities else None),
+                ("reference_entity_names", names),
+            )
+            if value is not None
+        }
+    )
+    return payload

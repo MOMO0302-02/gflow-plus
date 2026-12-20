@@ -59,12 +59,21 @@ from gflow_cli.errors import (
     outcome_members,
 )
 from gflow_cli.mcp._video_ref_helpers import (
+    build_video_payload as _build_video_payload,
+)
+from gflow_cli.mcp._video_ref_helpers import (
     resolve_video_ref_ids,
     resolve_video_references,
     validate_mcp_video_duration,
 )
 from gflow_cli.mcp.auth_status_errors import auth_status_error
-from gflow_cli.mcp.out_file import OutFileParam, is_network_path, network_input_is_refused
+from gflow_cli.mcp.out_file import (
+    OutFileParam,
+    is_network_path,
+    network_input_is_refused,
+    refuse_network_card_refs,
+    refuse_network_ref,
+)
 from gflow_cli.mcp.rate_limit import _TokenBucket  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.mcp.server import no_spend_active, server
 from gflow_cli.mcp.tasks_extension import detach
@@ -1237,47 +1246,6 @@ async def gflow_generate_image(
     return result
 
 
-def _build_video_payload(
-    prompt: str,
-    mode: str,
-    aspect: str,
-    count: int,
-    model: str | None,
-    duration: int | None,
-    resolution: str | None,
-    tool_specs: Any,
-    project: str | None,
-    project_name: str | None,
-    output: str | None = None,
-    ui_mode: str | None = None,
-    reference_entities: list[str] | None = None,
-    reference_entity_names: list[str] | None = None,
-    max_credits: int | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {"prompt": prompt, "mode": mode, "aspect": aspect, "count": count}
-    names = list(reference_entity_names) if reference_entity_names else None
-    payload.update(
-        {
-            key: value
-            for key, value in (
-                ("ui_mode", ui_mode),
-                ("model", model),
-                ("duration", duration),
-                ("resolution", resolution),
-                ("project_id", project),
-                ("project_name", project_name),
-                ("output_file", output),
-                ("max_credits", max_credits),
-                ("tool_specs", list(tool_specs) if tool_specs else None),
-                ("reference_entities", list(reference_entities) if reference_entities else None),
-                ("reference_entity_names", names),
-            )
-            if value is not None
-        }
-    )
-    return payload
-
-
 @server.tool(
     name="gflow_generate_video",
     description=(
@@ -1682,6 +1650,8 @@ async def gflow_character_list(
     profile: str = _DEFAULT_PROFILE,
 ) -> dict[str, Any]:
     """List a project's Flow Character entities (#499)."""
+    if (proj_err := _validate_project(project)) is not None:
+        return proj_err
     log.info("mcp.tool.character_list", project=project, profile=profile)
     resolved = _resolve_and_validate_profile(profile)
     if isinstance(resolved, dict):
@@ -1763,6 +1733,8 @@ async def gflow_character_show(
     Returns:
         ``{"status": "ok", "character": {...}}``.
     """
+    if (proj_err := _validate_project(project)) is not None:
+        return proj_err
     if (entity_id is None) == (name is None):
         return _bad_param(
             "Ambiguous Character Selector",
@@ -2459,6 +2431,11 @@ async def gflow_instructions_add(
         Dict with 'status', 'project_id', and the created 'card'.
     """
 
+    if bad_ref := refuse_network_ref(refs, resolve_allowed_output_dirs(get_settings())):
+        return _bad_param(
+            "Invalid Reference", f"ref '{bad_ref}' is a network path; use a local file."
+        )
+
     async def _op(client: FlowApiClient) -> dict[str, Any]:
         brief = await client.get_agent_info(project)
         image_ids, char_ids = await classify_refs(client, project, tuple(refs or ()))
@@ -2628,6 +2605,11 @@ async def gflow_instructions_apply(
     Returns:
         Dict with 'status', 'project_id', and the applied 'cards'.
     """
+
+    if bad := refuse_network_card_refs(
+        cast("list[dict[str, object]]", cards), resolve_allowed_output_dirs(get_settings())
+    ):
+        return _bad_param("Invalid Reference", f"ref '{bad}' is a network path; use a local file.")
 
     async def _op(client: FlowApiClient) -> dict[str, Any]:
         built: list[AgentInstruction] = []

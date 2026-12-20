@@ -190,7 +190,15 @@ def _is_video_batch_item(item: dict[str, Any]) -> bool:
     raw_mode = str(item.get("mode") or item.get("task_type") or "").strip().lower()
     if raw_kind in ("image", "upscale_image") or raw_mode in ("t2i", "i2i", "upscale_image"):
         return False
-    return raw_kind != "upscale" or str(item.get("media_kind") or "").strip().lower() == "video"
+    if raw_kind == "upscale":
+        media_kind = str(item.get("media_kind") or "").strip().lower()
+        if media_kind == "video":
+            return True
+        if media_kind == "image":
+            return False
+        scale = str(item.get("scale") or "").strip().lower()
+        return scale in ("1080p", "720p", "270p")
+    return True
 
 
 def _reject_network_inputs(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -344,6 +352,7 @@ async def gflow_plus_submit_image(
         "output_file": out_file,
         "out_dir": out_dir,
         "project_id": project_id,
+        "ref_paths": ref_paths,
     }
     if (refused := _confine_outputs(outputs)) is not None:
         return refused
@@ -465,6 +474,10 @@ async def gflow_plus_submit_video(
         "output_file": out_file,
         "out_dir": out_dir,
         "project_id": project_id,
+        "start_image": start_image,
+        "end_image": end_image,
+        "reference_images": reference_images,
+        "reference_videos": reference_videos,
     }
     if (refused := _confine_outputs(outputs, local_only=True)) is not None:
         return refused
@@ -533,6 +546,14 @@ def _resolve_batch_source_items(
             "Batch Input Required", "Provide either items or manifest_path."
         )
     if manifest_path is not None:
+        from gflow_cli.config import get_settings, resolve_allowed_output_dirs
+
+        roots = resolve_allowed_output_dirs(get_settings())
+        if all(network_input_is_refused(manifest_path, r) for r in roots):
+            return None, common._bad_param(  # pyright: ignore[reportPrivateUsage]
+                "Invalid Manifest Path",
+                f"manifest_path '{manifest_path}' is a network path; use a local file.",
+            )
         try:
             loaded = load_manifest_items(Path(manifest_path))
         except (OSError, ValueError, json.JSONDecodeError) as exc:

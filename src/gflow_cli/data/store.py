@@ -292,8 +292,8 @@ class DataStore:
             try:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys = ON")
-                conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                conn.execute("PRAGMA journal_mode = WAL")
                 if sys.platform == "win32" and real is not None:
                     _restrict_win32_sidecars(path, real)
                 store = cls(conn=conn, path=path)
@@ -325,7 +325,7 @@ class DataStore:
         (doctor) can degrade to a finding instead of crashing.
         """
         try:
-            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             try:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only = ON")

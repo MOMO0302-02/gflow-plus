@@ -5,6 +5,7 @@ MCP clients read ``OutFileParam``'s description, not the docstrings.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
 from typing import Annotated
 
@@ -33,6 +34,31 @@ def is_network_path(value: str) -> bool:
 def network_input_is_refused(value: str, output_dir: Path) -> bool:
     """Whether a network input is outside the configured output directory."""
     return is_network_path(value) and not _network_value_is_inside_output(value, output_dir)
+
+
+def refuse_network_ref(refs: list[str] | None, roots: Sequence[Path]) -> str | None:
+    """Return the first ref that is a disallowed network path outside ``roots``, else None."""
+    from gflow_cli.api.video import is_media_uuid
+
+    if not refs:
+        return None
+    for ref in refs:
+        if not is_media_uuid(ref) and all(network_input_is_refused(ref, r) for r in roots):
+            return ref
+    return None
+
+
+def refuse_network_card_refs(cards: list[dict[str, object]], roots: Sequence[Path]) -> str | None:
+    """Return the first disallowed network ref across instruction card dicts, else None."""
+    from typing import cast
+
+    for entry in cards:
+        raw_refs = entry.get("ref", [])
+        if isinstance(raw_refs, list):
+            bad = refuse_network_ref([str(r) for r in cast("list[object]", raw_refs)], roots)
+            if bad is not None:
+                return bad
+    return None
 
 
 def confine_to_output_dir(value: str, output_dir: Path) -> Path:

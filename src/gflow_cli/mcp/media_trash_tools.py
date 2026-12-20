@@ -6,7 +6,17 @@ from typing import Any
 
 from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.server import server
+from gflow_cli.profile_store import NoDefaultProfileError, NoProfilesError, resolve_profile
 from gflow_cli.services.media_trash import restore_media_service, trash_media_service
+
+
+def _resolved_lock_profile(profile: str | None) -> str | dict[str, Any]:
+    if profile is not None:
+        return common._resolve_and_validate_profile(profile)  # pyright: ignore[reportPrivateUsage]
+    try:
+        return resolve_profile(None)
+    except (NoProfilesError, NoDefaultProfileError):
+        return "default"
 
 
 @server.tool(
@@ -47,12 +57,9 @@ async def gflow_media_trash(
             },
         }
 
-    lock_profile = "default"
-    if profile is not None:
-        resolved = common._resolve_and_validate_profile(profile)  # pyright: ignore[reportPrivateUsage]
-        if isinstance(resolved, dict):
-            return resolved
-        lock_profile = resolved
+    lock_profile = _resolved_lock_profile(profile)
+    if isinstance(lock_profile, dict):
+        return lock_profile
 
     async with common._profile_lock(lock_profile):  # pyright: ignore[reportPrivateUsage]
         res = await trash_media_service(
@@ -80,12 +87,9 @@ async def gflow_media_restore(
             "Invalid Media ID", "media_id must not be empty or blank."
         )
 
-    lock_profile = "default"
-    if profile is not None:
-        resolved = common._resolve_and_validate_profile(profile)  # pyright: ignore[reportPrivateUsage]
-        if isinstance(resolved, dict):
-            return resolved
-        lock_profile = resolved
+    lock_profile = _resolved_lock_profile(profile)
+    if isinstance(lock_profile, dict):
+        return lock_profile
 
     async with common._profile_lock(lock_profile):  # pyright: ignore[reportPrivateUsage]
         res = await restore_media_service(
