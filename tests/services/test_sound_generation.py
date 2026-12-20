@@ -470,4 +470,477 @@ def test_resuming_a_pending_free_sound_whose_rename_fails_reports_not_charged(
     with pytest.raises(RuntimeError):
         generate_sounds(plan, generator=FakeGenerator(source="openverse"))
     _refuse_mp3_renames(monkeypatch)
-    report = generate_so
+    report = generate_sounds(plan, generator=FakeGenerator(source="openverse"))
+    assert isinstance(report.halted, ConfigurationError)
+    assert report.halted.charged == "no"
+    assert "free sound" in report.halted.detail
+    assert "charged" not in (report.halted.remediation_hint or "")
+
+
+def test_the_default_generator_reads_the_key_from_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli import config
+
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-from-env")
+    config.reset_settings()
+    try:
+        captured: dict[str, Any] = {}
+
+        def spy(**kwargs: Any) -> FakeGenerator:
+            captured.update(kwargs)
+            return FakeGenerator()
+
+        monkeypatch.setattr("gflow_cli.services.sound_generation.ElevenLabsSoundGenerator", spy)
+        generate_sounds(_write_plan(tmp_path, ("door", 2)))
+        assert captured == {"api_key": "sk-from-env"}
+    finally:
+        config.reset_settings()
+
+
+@pytest.mark.parametrize(
+    ("content", "fragment"),
+    [("not = = toml", "TOML"), (None, "Could not read")],
+)
+def test_an_unreadable_plan_is_a_configuration_error(
+    tmp_path: Path, content: str | None, fragment: str
+) -> None:
+    plan = tmp_path / "plan.toml"
+    if content is not None:
+        plan.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=fragment):
+        load_sound_plan(plan)
+
+
+def test_a_plan_saved_with_a_byte_order_mark_is_read(tmp_path: Path) -> None:
+    plan = tmp_path / "plan.toml"
+    plan.write_bytes(b'\xef\xbb\xbf[[sounds]]\nid = "door"\nprompt = "door"\nseconds = 2\n')
+    assert load_sound_plan(plan).sounds[0].id == "door"
+
+
+def test_an_existing_file_after_a_halt_is_kept_with_its_record(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 3))
+    generate_sounds(plan, generator=FakeGenerator())
+    (tmp_path / "sounds" / "door.mp3").unlink()
+    halting = FakeGenerator(fail={"door": NetworkError("down", charged="maybe")})
+    report = generate_sounds(plan, generator=halting)
+    assert _statuses(report) == {"door": "failed", "wind": "kept"}
+    wind = _manifest(plan)["sounds"]["wind"]
+    assert wind["status"] == "kept"
+    assert wind["cost"] == {"amount": 30, "unit": "credits"}
+
+
+def test_a_forced_sound_that_fails_keeps_its_earlier_record(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())
+    failing = FakeGenerator(fail={"door": NetworkError("down", charged="maybe")})
+    generate_sounds(plan, generator=failing, force=True)
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "failed"
+    assert door["error"]
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    assert door["prompt"] == "door sound"
+
+
+def test_the_manifest_is_written_after_every_sound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 3))
+    generator = FakeGenerator()
+    real_generate = generator.generate
+
+    def die_on_wind(sound: Sound) -> GeneratedSound:
+        if sound.id == "wind":
+            raise RuntimeError("process killed")
+        return real_generate(sound)
+
+    monkeypatch.setattr(generator, "generate", die_on_wind)
+    with pytest.raises(RuntimeError):
+        generate_sounds(plan, generator=generator)
+    assert _manifest(plan)["sounds"]["door"]["status"] == "made"
+
+
+def test_the_manifest_names_the_last_runs_spend(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())
+    manifest = _manifest(plan)
+    assert manifest["last_run_spent"] == 20
+    assert "spent" not in manifest
+
+
+def test_an_output_folder_that_is_a_file_is_a_configuration_error(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    (tmp_path / "sounds").write_text("not a folder", encoding="utf-8")
+    generator = FakeGenerator()
+    with pytest.raises(ConfigurationError, match="output folder"):
+        generate_sounds(plan, generator=generator)
+    assert generator.made == []
+
+
+def test_a_dry_run_over_the_cap_fails_as_the_run_would(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 3))
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator, dry_run=True, max_credits=30)
+    assert _statuses(report) == {"door": "planned", "wind": "skipped"}
+    assert isinstance(report.halted, CreditCapExceededError)
+    assert report.halted.quoted == 50
+    assert generator.made == []
+
+
+def test_a_charge_above_the_estimate_that_passes_the_cap_halts_the_run(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 1))
+    generator = FakeGenerator(overcharge=20)
+    report = generate_sounds(plan, generator=generator, max_credits=30)
+    assert _statuses(report) == {"door": "made", "wind": "skipped"}
+    assert report.spent == 40
+    assert isinstance(report.halted, CreditCapExceededError)
+    assert report.halted.quoted == 40
+    assert generator.made == ["door"]
+
+
+def test_every_sound_outside_the_provider_limits_is_reported_at_once(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("storm", 45), ("door", 2), ("flood", 50))
+    generator = FakeGenerator()
+    with pytest.raises(ConfigurationError) as caught:
+        generate_sounds(plan, generator=generator)
+    assert "storm" in caught.value.detail
+    assert "flood" in caught.value.detail
+    assert caught.value.charged == "no"
+    assert generator.made == []
+
+
+def test_a_stop_after_the_first_sound_makes_no_further_request(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 3), ("rain", 1))
+    generator = FakeGenerator()
+    report = generate_sounds(
+        plan, generator=generator, should_stop=lambda: len(generator.made) >= 1
+    )
+    assert generator.made == ["door"]
+    assert _statuses(report) == {"door": "made", "wind": "skipped", "rain": "skipped"}
+    manifest = _manifest(plan)
+    assert manifest["sounds"]["door"]["status"] == "made"
+    assert manifest["sounds"]["rain"]["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_is_stopped_and_finishes_before_the_cancel_returns() -> None:
+    started, seen = threading.Event(), threading.Event()
+
+    def run(plan_file: Path, *, should_stop: Any) -> None:
+        started.set()
+        while not should_stop():
+            threading.Event().wait(0.01)
+        seen.set()
+
+    task = asyncio.ensure_future(generate_sounds_until_cancelled(run, Path("plan.toml")))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert seen.is_set()
+
+
+def test_a_second_run_on_the_same_output_folder_fails_fast(tmp_path: Path) -> None:
+    from gflow_cli.services.run_lock import run_lock
+
+    plan = _write_plan(tmp_path, ("door", 2))
+    (tmp_path / "sounds").mkdir()
+    generator = FakeGenerator()
+    with run_lock(tmp_path / "sounds" / "manifest.json", "another run"):
+        with pytest.raises(ConfigurationError, match="already running"):
+            generate_sounds(plan, generator=generator)
+    assert generator.made == []
+
+
+def _parts(plan: Path) -> list[Path]:
+    return sorted((plan.parent / "sounds").glob("door.*.mp3.part"))
+
+
+def test_a_second_failed_attempt_never_overwrites_the_first_paid_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    generate_sounds(plan, generator=FakeGenerator())
+    parts = _parts(plan)
+    assert len(parts) == 2
+    attempts = _manifest(plan)["sounds"]["door"]["failed_attempts"]
+    assert sorted(a["part"] for a in attempts) == [str(p) for p in parts]
+
+
+def test_failed_attempts_are_carried_by_every_outcome_until_the_sound_is_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    generate_sounds(plan, generator=FakeGenerator(), should_stop=lambda: True)
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "skipped"
+    assert [a["cost"]["amount"] for a in door["failed_attempts"]] == [20]
+    generate_sounds(
+        plan, generator=FakeGenerator(fail={"door": NetworkError("down", charged="maybe")})
+    )
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "failed"
+    assert [a["cost"]["amount"] for a in door["failed_attempts"]] == [20]
+    generate_sounds(plan, generator=FakeGenerator())
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "made"
+    assert "failed_attempts" not in door
+
+
+def test_two_failed_paid_attempts_are_both_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    report = generate_sounds(plan, generator=FakeGenerator(overcharge=5))
+    amounts = [a["cost"]["amount"] for a in _manifest(plan)["sounds"]["door"]["failed_attempts"]]
+    assert amounts == [20, 25]
+    assert [a["cost"]["amount"] for a in report.outcomes[0].record()["failed_attempts"]] == [
+        20,
+        25,
+    ]
+
+
+def test_a_renamed_part_is_kept_with_its_provenance_and_not_charged_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    (part,) = _parts(plan)
+    part.rename(tmp_path / "sounds" / "door.mp3")
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator)
+    assert generator.made == []
+    assert report.spent == 0
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    assert door["prompt"] == "door sound"
+    assert "failed_attempts" not in door
+
+
+def test_a_file_matching_two_renamed_attempts_adopts_neither(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    generate_sounds(plan, generator=FakeGenerator(overcharge=5))
+    monkeypatch.undo()
+    first, second = (a["part"] for a in _manifest(plan)["sounds"]["door"]["failed_attempts"])
+    Path(first).unlink()  # both attempts hold the same bytes, so the file is ambiguous
+    Path(second).rename(tmp_path / "sounds" / "door.mp3")
+    generate_sounds(plan, generator=FakeGenerator())
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert "cost" not in door
+    assert [a["part"] for a in door["failed_attempts"]] == [first, second]
+
+
+def test_a_forced_rerun_whose_part_still_exists_keeps_the_earlier_provenance_and_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator(overcharge=5), force=True)
+    monkeypatch.undo()
+    (part,) = _parts(plan)  # same bytes as door.mp3, but the user renamed nothing
+    generator = FakeGenerator()
+    generate_sounds(plan, generator=generator)
+    assert generator.made == []
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    (attempt,) = door["failed_attempts"]
+    assert attempt["cost"] == {"amount": 25, "unit": "credits"}
+    assert attempt["part"] == str(part)
+
+
+def test_a_part_renamed_after_a_forced_rerun_replaces_the_earlier_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator(overcharge=5, variant=" take 2"), force=True)
+    monkeypatch.undo()
+    (part,) = _parts(plan)
+    os.replace(part, tmp_path / "sounds" / "door.mp3")
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator)
+    assert generator.made == []
+    assert report.spent == 0
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 25, "unit": "credits"}
+    assert "failed_attempts" not in door
+
+
+def test_a_deleted_part_whose_bytes_match_no_file_stays_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    (part,) = _parts(plan)
+    part.unlink()
+    (tmp_path / "sounds" / "door.mp3").write_bytes(b"a sound the user made")
+    report = generate_sounds(plan, generator=FakeGenerator())
+    assert report.outcomes[0].provenance is None
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert "cost" not in door
+    (attempt,) = door["failed_attempts"]
+    assert attempt["part"] == str(part)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_folder_at_a_sounds_path_is_refused_before_any_request(
+    tmp_path: Path, force: bool
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2), ("wind", 1))
+    (tmp_path / "sounds" / "door.mp3").mkdir(parents=True)
+    generator = FakeGenerator()
+    with pytest.raises(ConfigurationError, match=r"door\.mp3") as caught:
+        generate_sounds(plan, generator=generator, force=force)
+    assert caught.value.charged == "no"
+    assert generator.made == []
+
+
+def test_a_cap_halt_after_a_charge_reports_the_sound_as_charged(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    report = generate_sounds(plan, generator=FakeGenerator(overcharge=20), max_credits=30)
+    assert isinstance(report.halted, CreditCapExceededError)
+    assert report.halted.charged == "yes"
+    assert report.halted.next_action == "reconcile"
+
+
+def test_a_failed_cleanup_does_not_hide_the_charged_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    real_write = Path.write_bytes
+
+    def refuse_part(self: Path, data: bytes) -> int:
+        if self.name.endswith(".part"):
+            raise OSError("disk full")
+        return real_write(self, data)
+
+    def refuse_unlink(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("held open")
+
+    monkeypatch.setattr(Path, "write_bytes", refuse_part)
+    monkeypatch.setattr(Path, "unlink", refuse_unlink)
+    report = generate_sounds(plan, generator=FakeGenerator())
+    assert isinstance(report.halted, ConfigurationError)
+    assert report.halted.charged == "yes"
+    (attempt,) = _manifest(plan)["sounds"]["door"]["failed_attempts"]
+    assert attempt["cost"] == {"amount": 20, "unit": "credits"}
+
+
+def test_a_failed_manifest_cleanup_still_raises_the_typed_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+
+    def refuse_replace(source: Path, target: Path) -> None:
+        raise PermissionError("locked")
+
+    def refuse_unlink(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("held open")
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", refuse_replace)
+    monkeypatch.setattr(Path, "unlink", refuse_unlink)
+    with pytest.raises(ConfigurationError, match="Could not write"):
+        generate_sounds(plan, generator=FakeGenerator())
+
+
+def _assert_repaired_without_a_request(plan: Path) -> None:
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator)
+    assert generator.made == []
+    assert report.spent == 0
+    assert (plan.parent / "sounds" / "door.mp3").read_bytes() == b"audio:door"
+    assert _parts(plan) == []
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    assert "failed_attempts" not in door
+
+
+def test_a_pending_manifest_write_failure_leaves_paid_bytes_unpublished_and_records_the_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    real_replace = os.replace
+    failed = False
+
+    def refuse_the_first_manifest_write(source: Path, target: Path) -> None:
+        nonlocal failed
+        if Path(target).name == "manifest.json" and not failed:
+            failed = True
+            raise PermissionError("manifest locked")
+        real_replace(source, target)
+
+    monkeypatch.setattr(
+        "gflow_cli.services.sound_generation.os.replace", refuse_the_first_manifest_write
+    )
+    report = generate_sounds(plan, generator=FakeGenerator())
+    assert isinstance(report.halted, ConfigurationError)
+    assert report.halted.charged == "yes"
+    assert not (tmp_path / "sounds" / "door.mp3").exists()
+    (part,) = _parts(plan)
+    assert part.read_bytes() == b"audio:door"
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "failed"
+    assert door["failed_attempts"][0]["part"] == str(part)
+    assert door["failed_attempts"][0]["cost"] == {"amount": 20, "unit": "credits"}
+
+
+def test_a_forced_rerun_after_a_lost_final_record_keeps_the_published_sound_without_a_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    real_replace = os.replace
+    writes = 0
+
+    def refuse_the_final_manifest_write(source: Path, target: Path) -> None:
+        nonlocal writes
+        if Path(target).name == "manifest.json":
+            writes += 1
+            if writes == 2:  # the pending record landed and the sound was renamed
+                raise PermissionError("manifest locked")
+        real_replace(source, target)
+
+    monkeypatch.setattr(
+        "gflow_cli.services.sound_generation.os.replace", refuse_the_final_manifest_write
+    )
+    with pytest.raises(ConfigurationError):
+        generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    assert _manifest(plan)["sounds"]["door"]["status"] == "pending"
+    assert _parts(plan) == []
+
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator, force=True)
+
+    assert generator.made == []
+    assert report.spent == 0
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    assert "failed_attempts" not in door
+
+
+def test_a_lost_pending_part_with_the_kept_sounds_bytes_is_not_taken_for_published(
+    tmp_path: Path, monk
