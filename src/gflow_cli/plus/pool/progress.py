@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from gflow_cli.plus.batch_runner import format_duration_short
+from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 
 _ALL_STATUSES: tuple[str, ...] = (
     "queued",
@@ -71,7 +72,7 @@ def _read_active_worker_phases(worker_db_path: Path | None) -> dict[str, str]:
     if worker_db_path is None or not worker_db_path.is_file():
         return {}
     try:
-        con = sqlite3.connect(f"file:{worker_db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        con = open_readonly_sqlite(worker_db_path, timeout=2.0)
     except sqlite3.Error:
         return {}
     try:
@@ -303,7 +304,7 @@ def build_progress_report(
     cut_60m = _iso_utc(now_utc - timedelta(minutes=60))
     active_phases = _read_active_worker_phases(worker_db_path)
 
-    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    con = open_readonly_sqlite(db_path, timeout=5.0)
     try:
         con.row_factory = sqlite3.Row
         counts = _query_counts(con, where_sql, params)

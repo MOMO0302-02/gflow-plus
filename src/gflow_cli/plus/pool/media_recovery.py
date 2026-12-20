@@ -13,9 +13,11 @@ Solves two production hazards:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sqlite3
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -24,10 +26,16 @@ import structlog
 
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.data.models import AssetKind, AssetLookup
-from gflow_cli.errors import ConfigurationError, DataStoreError, WireFormatError
+from gflow_cli.errors import (
+    ConfigurationError,
+    DataStoreError,
+    ProfileLockedError,
+    WireFormatError,
+)
 from gflow_cli.paths import correct_image_extension, validate_job_id
 from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
 from gflow_cli.plus.pool.models import PoolJob
+from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 from gflow_cli.plus.win_stealth import taskbar_stealth_guard
 from gflow_cli.services import media_recovery as base_recovery
 
@@ -92,7 +100,7 @@ def lookup_orphan_queue_handles(
     if not resolved_db.is_file():
         return None, None
     try:
-        con = sqlite3.connect(f"file:{resolved_db.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        con = open_readonly_sqlite(resolved_db, timeout=2.0)
     except sqlite3.Error:
         return None, None
     try:
@@ -124,8 +132,6 @@ def lookup_orphan_queue_handles(
             mid, pid = _extract_handles_from_row(row)
             if mid or pid:
                 return mid, pid
-    if len(rows) == 1:
-        return _extract_handles_from_row(rows[0])
     return None, None
 
 
@@ -188,6 +194,29 @@ def _resolve_target_for_download(
     return asset, resolved_profile, resolved_project
 
 
+@contextlib.asynccontextmanager
+async def _recovery_page(
+    scheduler: AccountPoolScheduler, profile: str, client: Any
+) -> AsyncGenerator[Any]:
+    """Use a dedicated tab when another pipelined job is rendering on ``profile``."""
+    in_flight = scheduler.inflight_videos(profile) > 0 or scheduler.inflight_images(profile) > 0
+    if not in_flight:
+        yield client.page
+        return
+    ctx = getattr(client, "_context", None)
+    new_page = getattr(ctx, "new_page", None)
+    if not callable(new_page):
+        raise ProfileLockedError(
+            detail=f"profile {profile!r} has in-flight renders and cannot share its active page"
+        )
+    page: Any = await cast("Any", new_page)()
+    try:
+        yield page
+    finally:
+        with contextlib.suppress(Exception):
+            await page.close()
+
+
 async def download_media_via_pool(
     *,
     media_id: str,
@@ -229,9 +258,10 @@ async def download_media_via_pool(
                     out_dir=target_dir,
                     settings=effective_settings,
                 ) as client,
+                _recovery_page(active_scheduler, resolved_profile, client) as page,
             ):
                 clip = await recover_clip(
-                    client.page,
+                    page,
                     project_id=resolved_project,
                     media_id=media_id,
                     out_dir=target_dir,
@@ -440,8 +470,8 @@ async def _recover_image_via_pool(
                     out_dir=target_dir,
                     settings=effective,
                 ) as client,
+                _recovery_page(scheduler, target.profile, client) as page,
             ):
-                page = client.page
                 await page.goto(
                     f"https://flow.google.com/project/{target.project_id}",
                     wait_until="domcontentloaded",
