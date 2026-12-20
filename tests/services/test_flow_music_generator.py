@@ -457,4 +457,228 @@ def test_flow_music_parses_float_billing_credits(profile_with_music: Path) -> No
         if request.url.path == "/__api/producer/tool-call":
             return httpx.Response(200, json={"job_id": "job-float"})
         if request.url.path == "/__api/messages/job-float/stream":
-            return h
+            return httpx.Response(200, text=_sse_body())
+        if request.url.path == "/__api/audio-create-song-status/op-1":
+            return httpx.Response(200, json={"status": "complete"})
+        return httpx.Response(
+            200,
+            json={
+                "clips": {
+                    "clip-1": {
+                        "duration": {"status": "completed"},
+                        "audio_url": _PUBLIC_URL,
+                    }
+                }
+            },
+        )
+
+    gen = FlowMusicSoundGenerator(
+        profile_dir=profile_with_music,
+        allow_public_clips=True,
+        transport=httpx.MockTransport(handler),
+    )
+    generated = gen.generate(Sound("float_cue", "ambient strings", 2.0, source="flow-music"))
+    assert generated.provenance.cost == Cost(5, "credits")
+
+    low_gen = FlowMusicSoundGenerator(
+        profile_dir=profile_with_music,
+        allow_public_clips=True,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"data": {"tokens_remaining": 24.0}})
+        ),
+    )
+    with pytest.raises(ProviderCreditsError):
+        low_gen.generate(Sound("low_float", "piano", 2.0, source="flow-music"))
+
+
+def _failing_at(stage: str, status: int) -> httpx.MockTransport:
+    """The happy wire, except that *stage* (a path fragment) answers *status*."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if stage in path:
+            return httpx.Response(status)
+        if path == "/__api/billing/credits":
+            return httpx.Response(200, json={"data": {"tokens_remaining": 600}})
+        if path == "/__api/producer/tool-call":
+            return httpx.Response(200, json={"job_id": "job-1"})
+        if path == "/__api/messages/job-1/stream":
+            return httpx.Response(200, text=_sse_body())
+        if path == "/__api/audio-create-song-status/op-1":
+            return httpx.Response(200, json={"status": "complete"})
+        if path == "/__api/clips":
+            done = {"duration": {"status": "completed"}, "audio_url": _PUBLIC_URL}
+            return httpx.Response(200, json={"clips": {"clip-1": done}})
+        return httpx.Response(200, content=b"not audio")
+
+    return httpx.MockTransport(handler)
+
+
+def _generate_error(profile: Path, transport: httpx.MockTransport) -> GFlowError:
+    gen = FlowMusicSoundGenerator(
+        profile_dir=profile,
+        allow_public_clips=True,
+        transport=transport,
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(GFlowError) as raised:
+        gen.generate(Sound("cue", "calm felt piano", 2.0, source="flow-music"))
+    return raised.value
+
+
+def test_a_5xx_submit_may_have_billed_and_is_not_retryable(profile_with_music: Path) -> None:
+    error = _generate_error(profile_with_music, _failing_at("tool-call", 503))
+    assert (error.charged, error.next_action, error.retryable) == ("maybe", "reconcile", False)
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_no_failure_after_an_accepted_job_claims_nothing_was_charged(
+    profile_with_music: Path, status: int
+) -> None:
+    error = _generate_error(profile_with_music, _failing_at("song-status", status))
+    assert error.charged == "maybe"
+    assert error.retryable is False
+    assert "job-1" in error.detail
+
+
+def test_a_paid_clip_that_cannot_be_transcoded_is_reported_with_its_url(
+    profile_with_music: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_raw: bytes, _seconds: float) -> tuple[bytes, float]:
+        raise RuntimeError("encoder exploded")
+
+    monkeypatch.setattr(flow_music, "fit_audio_to_mp3", boom)
+    error = _generate_error(profile_with_music, _failing_at("nowhere", 200))
+    assert error.charged == "yes"
+    assert _PUBLIC_URL in error.detail
+
+
+def test_a_submit_that_times_out_is_not_retryable(profile_with_music: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/__api/producer/tool-call":
+            raise httpx.ReadTimeout("no reply", request=request)
+        return httpx.Response(200, json={"data": {"tokens_remaining": 600}})
+
+    error = _generate_error(profile_with_music, httpx.MockTransport(handler))
+    assert (error.charged, error.next_action, error.retryable) == ("maybe", "reconcile", False)
+    assert "retry" not in (error.remediation_hint or "")
+    plan = profile_with_music / "plan.toml"
+    plan.write_text(
+        'out = "out"\n[[sounds]]\nid = "cue"\nprompt = "calm piano"\nseconds = 2\n'
+        'source = "flow-music"\n',
+        encoding="utf-8",
+    )
+    gen = FlowMusicSoundGenerator(
+        profile_dir=profile_with_music,
+        allow_public_clips=True,
+        transport=httpx.MockTransport(handler),
+        sleep=lambda _s: None,
+    )
+    assert generate_sounds(plan, generator=gen).payload()["spent_is_lower_bound"] is True
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_a_refused_submit_claims_nothing_was_charged(profile_with_music: Path, status: int) -> None:
+    error = _generate_error(profile_with_music, _failing_at("tool-call", status))
+    assert error.charged == "no"
+
+
+def test_a_paid_failure_is_counted_and_its_clip_url_survives_a_rerun(
+    profile_with_music: Path, tmp_path: Path
+) -> None:
+    plan = tmp_path / "plan.toml"
+    plan.write_text(
+        'out = "out"\n[[sounds]]\nid = "cue"\nprompt = "calm piano"\nseconds = 2\n'
+        'source = "flow-music"\n',
+        encoding="utf-8",
+    )
+    gen = FlowMusicSoundGenerator(
+        profile_dir=profile_with_music,
+        allow_public_clips=True,
+        transport=_failing_at("never", 500),  # every call succeeds; the clip is not audio
+        sleep=lambda _s: None,
+    )
+
+    report = generate_sounds(plan, generator=gen)
+
+    assert report.payload()["spent_is_lower_bound"] is True
+    generate_sounds(plan, generator=gen, should_stop=lambda: True)  # a rerun that skips it
+    record = json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8"))
+    [attempt] = record["sounds"]["cue"]["failed_attempts"]
+    assert (attempt["job"], attempt["charged"]) == ("job-1", "yes")
+    assert _PUBLIC_URL in attempt["error"]
+
+
+def test_resampled_audio_carries_no_frame_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gflow_cli.services.sound_generators import _audio_fit
+
+    seen: list[int] = []
+    real = _audio_fit._slice_or_loop_pcm
+
+    def spy(pcm: bytes, target_bytes: int) -> bytes:
+        seen.append(len(pcm))
+        return real(pcm, target_bytes)
+
+    monkeypatch.setattr(_audio_fit, "_slice_or_loop_pcm", spy)
+    _audio_fit._fit_with_pyav(_wav_bytes(1.0, rate=44_100), 1.0)
+
+    assert abs(seen[0] - 48_000 * 4) <= 4 * 4  # a few samples of resampler delay, no padding
+
+
+@pytest.mark.parametrize("after", [600, 570])
+def test_a_balance_that_barely_moved_states_no_charge(after: int) -> None:
+    assert flow_music._compute_cost(600, after) is None
+
+
+def test_a_balance_too_large_to_convert_is_unknown() -> None:
+    reply = httpx.Response(200, content=b'{"data": {"credits_remaining": 1e308}}')
+    assert flow_music._parse_tokens(reply) is None
+
+
+def test_a_stream_that_never_ends_a_line_stops_at_the_deadline(
+    profile_with_music: Path,
+) -> None:
+    sent: list[int] = []
+
+    def trickle() -> Iterator[bytes]:
+        for i in range(1000):
+            sent.append(i)
+            yield b"x"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=trickle())
+
+    gen = FlowMusicSoundGenerator(profile_dir=profile_with_music, poll_timeout_s=0)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(GFlowError):
+            gen._follow_stream(client, "job-1")
+
+    assert len(sent) < 10
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_clip_read_that_fails_after_completion_is_charged(
+    profile_with_music: Path, status: int
+) -> None:
+    error = _generate_error(profile_with_music, _failing_at("clips", status))
+    assert error.charged == "yes"
+    assert "Run the plan again" not in (error.remediation_hint or "")
+    assert "check www.flowmusic.app" in (error.remediation_hint or "").lower()
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_stream_lines_split_on_every_sse_separator_across_chunks(newline: str) -> None:
+    body = newline.join(["event: final", "data: x", "", "tail"]).encode()
+    reply = httpx.Response(200, content=iter([bytes([b]) for b in body]))
+    lines = list(flow_music._lines_until(reply, time.monotonic() + 60))
+    assert lines == ["event: final", "data: x", "", "tail"]
+
+
+def test_a_final_bare_cr_is_delivered_without_another_read() -> None:
+    def body() -> Iterator[bytes]:
+        yield b"event: final\rdata: {}\r\r"
+        raise AssertionError("read past the finished event")
+
+    lines = flow_music._lines_until(httpx.Response(200, content=body()), time.monotonic() + 60)
+
+    assert [next(lines), next(lines), next(lines)] == ["event: final", "data: {}", ""]

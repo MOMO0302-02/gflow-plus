@@ -502,4 +502,205 @@ def _generate(
         if job is None:
             return SoundOutcome(sound, path, "failed", error=error)
         # Recorded as an attempt so a later run keeps the job and the clip URL.
-        attempt = {"job": jo
+        attempt = {"job": job, "charged": exc.charged, "cost": None, "error": error}
+        return SoundOutcome(sound, path, "failed", error=error, failed_attempts=(attempt,))
+    provenance = replace(made.provenance, estimated_cost=expected)
+    _count_charge(report, sound, provenance.cost)  # first, so a failed write reports charged
+    paid = {**provenance.payload(), "sha256": hashlib.sha256(made.audio_bytes).hexdigest()}
+    try:
+        _publish(
+            path,
+            made.audio_bytes,
+            lambda part: _record_pending(report, sound, path, {**paid, "part": str(part)}),
+            free=is_free_source(provenance.source),
+        )
+    except _NotPublishedError as exc:
+        report.halted = exc.error
+        attempt = {**paid, "part": exc.kept}
+        error = f"{exc.error.title}: {exc.error.detail}"
+        return SoundOutcome(sound, path, "failed", error=error, failed_attempts=(attempt,))
+    if max_credits is not None and report.spent > max_credits:
+        halted = CreditCapExceededError(
+            f"{sound.id} was charged more than the {expected} credits expected, bringing the "
+            f"run to {report.spent}, over the cap of {max_credits}.",
+            quoted=report.spent,
+            max_credits=max_credits,
+        )
+        halted.charged, halted.next_action = "yes", "reconcile"  # the sound was paid and saved
+        report.halted = halted
+    return SoundOutcome(sound, path, "made", provenance, sha256=paid["sha256"])
+
+
+def _count_charge(report: SoundReport, sound: Sound, cost: Cost | None) -> None:
+    """A stated charge adds to ``spent``; an unstated one is never replaced by its estimate."""
+    if cost is None:
+        report.unknown.append(sound.id)
+    else:
+        report.spent += cost.amount
+
+
+def _default_generator(
+    settings: Settings,
+    *,
+    profile: str | None = None,
+    allow_public_clips: bool = False,
+) -> SoundGenerator:
+    key = settings.elevenlabs_api_key
+    return SourceRouterSoundGenerator(
+        {
+            "elevenlabs": ElevenLabsSoundGenerator(api_key=key.get_secret_value() if key else None),
+            "flow-music": FlowMusicSoundGenerator(
+                profile=profile, allow_public_clips=allow_public_clips
+            ),
+            "openverse": OpenverseSoundGenerator(),
+        }
+    )
+
+
+def _record_pending(report: SoundReport, sound: Sound, path: Path, attempt: dict[str, Any]) -> None:
+    """Save *attempt* to the manifest before its ``.part`` file is renamed (``_resume_pending``).
+
+    It is recorded among the failed attempts, so the earlier file's provenance stays put.
+    """
+    attempts = (*_earlier_attempts(report.previous.get(sound.id)), attempt)
+    _write_manifest(report, SoundOutcome(sound, path, "pending", failed_attempts=attempts))
+
+
+def _publish(
+    path: Path, data: bytes, record: Callable[[Path], None], *, free: bool = False
+) -> None:
+    """Write ``<stem>.<attempt>.<suffix>.part`` (unique to this paid attempt), *record*, rename.
+
+    The sound is paid for once it arrives, so no failing step drops paid bytes or overwrites
+    an earlier attempt's: a failed write removes only its own file, and a failed rename leaves
+    the bytes in the ``.part`` file. Generating again charges again.
+    """
+    attempt = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{secrets.token_hex(3)}"
+    part = path.with_name(f"{path.stem}.{attempt}{path.suffix}.part")
+    try:
+        part.write_bytes(data)
+    except OSError as exc:
+        with contextlib.suppress(OSError):  # best effort: the write error is the one to report
+            part.unlink(missing_ok=True)
+        error = ConfigurationError(
+            f"Could not write {part}; the sound was "
+            + ("downloaded free of charge" if free else "charged")
+            + " and was not saved.",
+            charged="no" if free else "yes",
+            remediation_hint="Free disk space or fix the folder's permissions"
+            + ("." if free else "; generating the sound again is charged again."),
+        )
+        raise _NotPublishedError(error, None) from exc
+    try:
+        record(part)
+    except ConfigurationError as exc:
+        raise _NotPublishedError(exc, part) from exc
+    _rename(part, path, free=free)
+
+
+def _rename(part: Path, path: Path, *, free: bool = False) -> None:
+    try:
+        os.replace(part, path)
+    except OSError as exc:
+        error = ConfigurationError(
+            f"Could not rename {part} to {path.name}; the "
+            + ("free" if free else "paid")
+            + f" sound is kept in {part}.",
+            charged="no" if free else "yes",
+            remediation_hint=(
+                f"Close any program holding {path.name}, then rename {part.name} to "
+                f"{path.name}; the next run keeps it with its provenance."
+                + ("" if free else " Generating the sound again is charged again.")
+            ),
+        )
+        raise _NotPublishedError(error, part) from exc
+
+
+def _write_atomically(path: Path, data: bytes, *, charged: Literal["no", "yes"]) -> None:
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):  # best effort: the write error is the one to report
+            temporary.unlink(missing_ok=True)
+        raise ConfigurationError(
+            f"Could not write {path}.",
+            charged=charged,
+            remediation_hint="Free disk space or fix the folder's permissions.",
+        ) from exc
+
+
+def _read_manifest(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        sounds = json.loads(path.read_text(encoding="utf-8"))["sounds"]
+        if not isinstance(sounds, dict):
+            raise TypeError("sounds is not an object")
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        raise ConfigurationError(
+            f"The existing manifest {path} cannot be read.",
+            charged="no",
+            remediation_hint="Fix or remove manifest.json; it is rewritten after the run.",
+        ) from exc
+    return cast(dict[str, Any], sounds)
+
+
+def _earlier_provenance(record: Any) -> Provenance | None:
+    """The provenance a previous run recorded for a kept file, when it is intact."""
+    if not isinstance(record, dict):
+        return None
+    entry = cast(dict[str, Any], record)
+    try:
+        names = Provenance.__dataclass_fields__
+        fields: dict[str, Any] = {name: entry[name] for name in names if name in entry}
+        cost: Any = fields["cost"]  # a missing required field is a KeyError or a TypeError
+        fields["cost"] = None if cost is None else Cost(**cast(dict[str, Any], cost))
+        return Provenance(**fields)
+    except (KeyError, TypeError):
+        return None
+
+
+def _earlier_attempts(record: Any) -> tuple[dict[str, Any], ...]:
+    """The failed paid attempts a previous run recorded for a sound."""
+    if not isinstance(record, dict):
+        return ()
+    attempts: Any = cast(dict[str, Any], record).get("failed_attempts")
+    if not isinstance(attempts, list):
+        return ()
+    entries = cast(list[Any], attempts)
+    return tuple(cast(dict[str, Any], a) for a in entries if isinstance(a, dict))
+
+
+def _write_manifest(report: SoundReport, pending: SoundOutcome | None = None) -> None:
+    previous = report.previous
+    outcomes = report.outcomes if pending is None else [*report.outcomes, pending]
+    sounds = {**previous, **{o.sound.id: _merged(o, previous.get(o.sound.id)) for o in outcomes}}
+    body = {"plan": report.plan_file.name, "last_run_spent": report.spent, "sounds": sounds}
+    data = json.dumps(body, indent=2).encode("utf-8")
+    charged = "yes" if report.spent or report.unknown else "no"
+    _write_atomically(report.out_dir / MANIFEST, data, charged=charged)
+
+
+def _merged(outcome: SoundOutcome, earlier: Any) -> dict[str, Any]:
+    """An outcome without provenance keeps the earlier record's: its file was not replaced.
+
+    Failed attempts sit in ``failed_attempts``, never over that provenance; the outcome
+    carries the whole list forward, so the earlier one is replaced.
+    """
+    record = outcome.record()
+    if outcome.provenance is not None or not isinstance(earlier, dict):
+        return record
+    stale = ("error", "failed_attempts")
+    kept = {k: v for k, v in cast(dict[str, Any], earlier).items() if k not in stale}
+    return {**kept, **record}
+
+
+def _progress_line(outcome: SoundOutcome) -> str:
+    sound = outcome.sound
+    line = f"{outcome.status:<7} {sound.file} ({sound.seconds:g} s)"
+    cost = outcome.provenance.cost if outcome.provenance else None
+    if outcome.status == "made" and cost is not None:
+        line += f", {cost.amount} {cost.unit}"
+    return line

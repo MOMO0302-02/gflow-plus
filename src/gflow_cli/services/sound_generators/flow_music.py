@@ -465,4 +465,164 @@ def parse_sse_parts(lines: list[str]) -> list[dict[str, Any]]:
         elif line == "" and data_lines:
             _collect_sse_data(event_name, "\n".join(data_lines), parts)
             data_lines = []
- 
+            event_name = "message"
+    return parts
+
+
+def _collect_sse_data(event_name: str, raw_json: str, parts: list[dict[str, Any]]) -> None:
+    try:
+        data: Any = json.loads(raw_json)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    payload = cast(dict[str, Any], data)
+    part = payload.get("part")
+    if isinstance(part, dict) and payload.get("status") == "final":
+        parts.append(cast(dict[str, Any], part))
+    raw_parts: Any = payload.get("parts")
+    if event_name != "suggestion" and isinstance(raw_parts, list):
+        for item in cast(list[Any], raw_parts):
+            if isinstance(item, dict):
+                parts.append(cast(dict[str, Any], item))
+
+
+def extract_song_tool_return(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the decoded ``audio__create_song`` ``tool-return`` payload, or ``None``."""
+    for part in parts:
+        if part.get("part_kind") != "tool-return" or part.get("tool_name") != "audio__create_song":
+            continue
+        content = part.get("content")
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                return None
+        if isinstance(content, dict):
+            return cast(dict[str, Any], content)
+    return None
+
+
+def _extract_job_ids(ret: dict[str, Any]) -> tuple[str, str]:
+    op_id = ret.get("operation_id")
+    clip_id = ret.get("clip_id")
+    if not (isinstance(op_id, str) and op_id and isinstance(clip_id, str) and clip_id):
+        raise ConfigurationError(
+            "Flow Music tool-return did not include operation_id and clip_id.",
+            charged="maybe",
+            remediation_hint="Check www.flowmusic.app before retrying.",
+        )
+    return op_id, clip_id
+
+
+def _send(
+    call: Callable[[], httpx.Response], *, action: str, charged_on_error: Charged
+) -> httpx.Response:
+    try:
+        return call()
+    except httpx.TimeoutException as exc:
+        charged: Charged = "no" if isinstance(exc, httpx.ConnectTimeout) else charged_on_error
+        raise TransportTimeoutError(
+            f"Flow Music timed out while {action}.",
+            charged=charged,
+            remediation_hint="Check your connection and retry.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        charged = "no" if isinstance(exc, httpx.ConnectError) else charged_on_error
+        raise NetworkError(
+            f"Flow Music network error while {action}.",
+            charged=charged,
+            remediation_hint="Check connectivity to www.flowmusic.app and retry.",
+        ) from exc
+
+
+def _check_status(response: httpx.Response, *, charged: Charged) -> None:
+    status = response.status_code
+    if status < 300:
+        return
+    if status == 402:
+        raise ProviderCreditsError(
+            "Flow Music refused the request (HTTP 402, insufficient credits)."
+        )
+    if status == 429:
+        raise RateLimitError(
+            "Flow Music rate limit reached.",
+            retry_after=parse_retry_after(response),
+            remediation_hint="Wait, then run the plan again; sounds already made are kept.",
+        )
+    if status >= 500:
+        raise NetworkError(
+            f"Flow Music failed (HTTP {status}).",
+            charged=charged,
+            remediation_hint="Run the plan again after a moment.",
+        )
+    if status < 400:
+        raise ConfigurationError(
+            "Flow Music redirected the request; it was not followed.",
+            charged=charged,
+            remediation_hint="Check network proxies between this machine and www.flowmusic.app.",
+        )
+    raise ConfigurationError(
+        f"Flow Music refused the request (HTTP {status}).",
+        charged=charged,
+        remediation_hint=_LOGIN_HINT if status in (401, 403) else "Check the sound prompt.",
+    )
+
+
+def _json_dict(response: httpx.Response, *, charged: Charged) -> dict[str, Any]:
+    try:
+        data: Any = response.json()
+    except ValueError as exc:
+        raise ConfigurationError(
+            "Flow Music returned non-JSON data.",
+            charged=charged,
+            remediation_hint="Retry in a moment.",
+        ) from exc
+    if not isinstance(data, dict):
+        raise ConfigurationError(
+            "Flow Music returned an unexpected JSON shape.",
+            charged=charged,
+            remediation_hint="Retry in a moment.",
+        )
+    return cast(dict[str, Any], data)
+
+
+def _parse_tokens(response: httpx.Response) -> int | None:
+    try:
+        body: Any = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    data = cast(dict[str, Any], body).get("data")
+    if not isinstance(data, dict):
+        return None
+    tokens = cast(dict[str, Any], data).get("tokens_remaining")
+    if isinstance(tokens, (int, float)) and not isinstance(tokens, bool) and math.isfinite(tokens):
+        return int(tokens)
+    credits_rem = cast(dict[str, Any], data).get("credits_remaining")
+    if (
+        isinstance(credits_rem, (int, float))
+        and not isinstance(credits_rem, bool)
+        and math.isfinite(credits_rem * _TOKENS_PER_CREDIT)
+    ):
+        return int(round(credits_rem * _TOKENS_PER_CREDIT))
+    return None
+
+
+def _read_tokens_best_effort(client: httpx.Client) -> int | None:
+    try:
+        reply = client.get(f"{FLOW_MUSIC_SITE}/__api/billing/credits")
+    except httpx.HTTPError:
+        return None
+    return _parse_tokens(reply) if reply.status_code == 200 else None
+
+
+def _compute_cost(tokens_before: int | None, tokens_after: int | None) -> Cost | None:
+    if tokens_before is None or tokens_after is None:
+        return None
+    delta = tokens_before - tokens_after
+    # Less than a song's price: something else moved the balance, so the charge is unknown.
+    if delta < _EXPECTED_CREDITS_PER_SONG * _TOKENS_PER_CREDIT:
+        return None
+    return Cost(math.ceil(delta / _TOKENS_PER_CREDIT), "credits")
