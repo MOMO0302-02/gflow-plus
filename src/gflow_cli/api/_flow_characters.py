@@ -13,6 +13,9 @@ from urllib.parse import quote
 import structlog
 
 from gflow_cli.api import routes
+from gflow_cli.api._flow_generation import (
+    _validate_fife_final_url,  # pyright: ignore[reportPrivateUsage]
+)
 from gflow_cli.api._flow_media_edit import MediaEditSurface
 from gflow_cli.api._flow_session import _APPLICATION_JSON, JsonObject  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.api._flow_workspace import (
@@ -33,10 +36,11 @@ from gflow_cli.errors import (
     ConfigurationError,
     WireFormatError,
 )
-from gflow_cli.paths import character_output_path
+from gflow_cli.paths import character_output_path, extension_from_magic
 from gflow_cli.storage import AnyPath
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from gflow_cli.api.transports.migrated_character import CreatedCharacter, ProjectRead
@@ -44,8 +48,30 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
+def _full_size_media_url(url: str) -> str:
+    """Request the original-size (``=s0``) form of an ``/asb/`` URL (#1940/#2104).
+
+    A sized URL has its spec replaced (the agent-only composer's rule); a bare one gets
+    ``=s0``. Non-``/asb/`` and query/fragment URLs are left unchanged."""
+    from gflow_cli.api.transports.agent_only_composer import (  # noqa: PLC0415
+        _full_size_src,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    if (sized := _full_size_src(url)) != url:
+        return sized
+    if not url.startswith("https://") or "?" in url or "#" in url:
+        return url
+    _, sep, tail = url.partition("/asb/")
+    if not sep or not tail or "=" in tail:
+        return url
+    return f"{url}=s0"
+
+
 class CharacterSurface(MediaEditSurface):
     """Character surface: character entities and character image generation."""
+
+    #: Media id -> URL from the last ``Zzl0ze`` read, tried before labs media route (#1940).
+    _last_project_media_urls: tuple[str, Mapping[str, str]] | None = None
 
     # --- Character entity API (issue #145) -----------------------------------
 
@@ -104,9 +130,13 @@ class CharacterSurface(MediaEditSurface):
                     exc, event="character.labs_route_refused"
                 ):
                     raise
-                chars = list((await self._read_migrated_project(project_id)).characters)
+                read = await self._read_migrated_project(project_id)
+                self._last_project_media_urls = (project_id, read.media_urls)
+                chars = list(read.characters)
         else:
-            chars = list((await self._read_migrated_project(project_id)).characters)
+            read = await self._read_migrated_project(project_id)
+            self._last_project_media_urls = (project_id, read.media_urls)
+            chars = list(read.characters)
         logger.debug("character.list_fetched", project_id=project_id, count=len(chars))
         return chars
 
@@ -399,23 +429,93 @@ class CharacterSurface(MediaEditSurface):
         # JFIF. Re-probe before assuming either way for a new media kind.
         local_path: AnyPath | None = None
         if media_id:
+            local_path = await self._download_character_slot_image(
+                project_id=project_id,
+                entity_id=entity_id,
+                slot=image_reference_index,
+                media_id=media_id,
+            )
+        return workflow_id, media_id, local_path
+
+    async def _migrated_media_url(self, project_id: str, media_id: str) -> str | None:
+        """Resolve *media_id*'s authorized HTTPS URL from a ``Zzl0ze`` read (#1940)."""
+        read = await self._read_migrated_project(project_id)
+        self._last_project_media_urls = (project_id, read.media_urls)
+        return read.media_urls.get(media_id)
+
+    async def _download_migrated(self, url: str, out_path: Path) -> AnyPath:
+        """Fetch a ``Zzl0ze`` media URL at original size with redirect host validation (#1940)."""
+        _validate_fife_final_url(url)
+        path = await self.download(_full_size_media_url(url), out_path, check_final_host=True)
+        with path.open("rb") as fh:
+            header = fh.read(16)
+        if extension_from_magic(header) is None:
+            path.unlink(missing_ok=True)
+            msg = "Zzl0ze media URL returned a body that is not an image"
+            raise ValueError(msg)
+        return path
+
+    async def _download_character_slot_image(
+        self,
+        *,
+        project_id: str,
+        entity_id: str,
+        slot: int,
+        media_id: str,
+    ) -> AnyPath | None:
+        """Download a character slot image, falling back to ``Zzl0ze`` on labs 401/404 (#1940)."""
+        try:
+            out_path = character_output_path(
+                self.settings.output_dir,
+                entity_id=entity_id,
+                slot=slot,
+            )
+            cached = self._last_project_media_urls
+            if cached is not None and cached[0] == project_id:
+                if migrated_url := cached[1].get(media_id):
+                    try:
+                        return await self._download_migrated(migrated_url, out_path)
+                    except Exception as exc:  # noqa: BLE001 - fall through to media-ID route
+                        logger.warning(
+                            "character.cached_media_url_download_failed",
+                            entity_id=entity_id,
+                            slot=slot,
+                            error_type=type(exc).__name__,
+                        )
             try:
-                local_path = await self.download(
-                    media_id,
-                    character_output_path(
-                        self.settings.output_dir,
-                        entity_id=entity_id,
-                        slot=image_reference_index,
-                    ),
-                )
-            except Exception:  # noqa: BLE001 - a missing file never loses the ids
+                return await self.download(media_id, out_path)
+            except (AuthExpiredError, WireFormatError) as exc:
+                refused = self._labs_project_route_refused(
+                    exc, event="character.media_labs_route_refused"
+                ) or (self.settings.flow_host == _MIGRATED_FLOW_HOST and exc.status in (401, 404))
+                if not refused:
+                    raise
+                if migrated_url := await self._migrated_media_url(project_id, media_id):
+                    try:
+                        return await self._download_migrated(migrated_url, out_path)
+                    except Exception as dl_exc:  # noqa: BLE001 - never log signed URLs
+                        logger.warning(
+                            "character.result_read_back_download_failed",
+                            entity_id=entity_id,
+                            slot=slot,
+                            error_type=type(dl_exc).__name__,
+                        )
+                        return None
                 logger.warning(
                     "character.result_read_back_download_failed",
                     entity_id=entity_id,
-                    slot=image_reference_index,
-                    exc_info=True,
+                    slot=slot,
+                    reason="migrated_media_url_missing",
                 )
-        return workflow_id, media_id, local_path
+                return None
+        except Exception:  # noqa: BLE001 - a missing file never loses the ids
+            logger.warning(
+                "character.result_read_back_download_failed",
+                entity_id=entity_id,
+                slot=slot,
+                exc_info=True,
+            )
+            return None
 
     async def _generate_character_image_impl(
         self,

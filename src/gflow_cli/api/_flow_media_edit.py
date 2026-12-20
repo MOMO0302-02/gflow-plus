@@ -317,9 +317,12 @@ class MediaEditSurface(GenerationSurface):
             # WAF/fingerprint block. Surface the distinct error (exit 22) so callers
             # can branch on "upgrade your plan" — and crucially, NEVER auto-retry it
             # (a retry only inflates per-profile WAF heat and never succeeds).
-            if target_resolution is TargetResolution.RES_4K:
+            if target_resolution in (TargetResolution.RES_4K, TargetResolution.RES_8K):
                 raise UpscaleUnavailableError(
-                    detail=("4K upscale rejected (HTTP 403) — requires a Flow Ultra subscription"),
+                    detail=(
+                        f"{target_resolution.label} upscale rejected (HTTP 403) — "
+                        "requires a Flow Ultra subscription"
+                    ),
                     status=403,
                     instance=_make_instance(),
                     route="upsampleImage",
