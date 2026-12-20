@@ -32,7 +32,7 @@ import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.transports._common import raise_if_known_landing
-from gflow_cli.api.transports.batchexecute import find_record, parse_frames
+from gflow_cli.api.transports.batchexecute import current_workflow, find_record, parse_frames
 from gflow_cli.api.transports.migrated_composer import (
     LISTING_RPC,
     MIGRATED_PROJECT_URL,
@@ -146,16 +146,6 @@ def _at(node: Any, *path: int) -> Any:
     return current
 
 
-def _current_workflow(payload: Any, media_id: str) -> str | None:
-    """The workflow the media's own entry (payload slot 1) names as current (slot 3, item 4)."""
-    entries = _at(payload, 1)
-    for entry in cast(list[Any], entries) if isinstance(entries, list) else []:
-        current = _at(entry, 3, 4)
-        if _at(entry, 0) == media_id and isinstance(current, str):
-            return current
-    return None
-
-
 def source_record(payload: Any, media_id: str) -> SourceClip | None:
     """The ``Zzl0ze`` record for ``media_id``: its workflow id (slot 0) and kind.
 
@@ -168,7 +158,7 @@ def source_record(payload: Any, media_id: str) -> SourceClip | None:
     rec = find_record(payload, (2, media_id))
     if rec is None:
         return None
-    current = _current_workflow(payload, media_id)
+    current = current_workflow(payload, media_id)
     head = find_record(payload, (0, current)) if current else None
     if head is not None and head[2] == media_id:
         rec = head

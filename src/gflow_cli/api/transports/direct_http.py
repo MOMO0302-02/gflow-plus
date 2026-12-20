@@ -459,6 +459,7 @@ class DirectHttpTransport(UiAutomationTransport):
         project_id: str | None,
         request: GenerateImageRequest,
         name_resolver: Callable[[str], str | None] | None = None,
+        on_submit_done: Callable[[], None] | None = None,
     ) -> list[GeneratedImage]:
         """Generate via one direct POST when the request is measured; otherwise, or when
         nothing was accepted, through the inherited UI path."""
@@ -488,8 +489,11 @@ class DirectHttpTransport(UiAutomationTransport):
                     # Never leave a mounted composer for the next request (_park_composer_page).
                     await self._park_composer_page(page, event="direct.page_park_failed")
             log.info("direct.fallback_to_ui", reason=reason)
+            del on_submit_done
             return await self._generate_images_locked(
-                request, project_id=project_id, name_resolver=name_resolver
+                request,
+                project_id=project_id,
+                name_resolver=name_resolver,
             )
 
     async def upload_reference(self, *, project_id: str, path: Path) -> ImageRef | None:

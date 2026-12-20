@@ -239,6 +239,9 @@ from gflow_cli.api.transports._mc_common import (
     RENAME_PROJECT_RPC as RENAME_PROJECT_RPC,
 )
 from gflow_cli.api.transports._mc_common import (
+    SIDENAV_EXPAND as SIDENAV_EXPAND,
+)
+from gflow_cli.api.transports._mc_common import (
     STATUS_RPCS as STATUS_RPCS,
 )
 from gflow_cli.api.transports._mc_common import (
@@ -317,7 +320,13 @@ from gflow_cli.api.transports._mc_common import (
     _wait_anchor as _wait_anchor,
 )
 from gflow_cli.api.transports._mc_common import (
+    _wait_title_input as _wait_title_input,
+)
+from gflow_cli.api.transports._mc_common import (
     body_rpcid as body_rpcid,
+)
+from gflow_cli.api.transports._mc_common import (
+    body_without_prompt as body_without_prompt,
 )
 from gflow_cli.api.transports._mc_common import (
     is_at as is_at,
@@ -340,6 +349,7 @@ from gflow_cli.api.transports._mc_common import (
 from gflow_cli.api.transports._mc_common import (
     url_rpcid as url_rpcid,
 )
+from gflow_cli.api.transports._mc_direct_command import is_direct_command_surface
 from gflow_cli.api.transports._mc_page_guards import mark_home_walkthrough_seen
 from gflow_cli.api.transports._mc_submit_observe import SubmitObserveMixin
 from gflow_cli.api.transports.batchexecute import GenerationRecord
@@ -602,6 +612,7 @@ async def _submit_video_with_evidence(
     expect_end_media_id: str | None,
     reference_ids: tuple[str, ...],
     entity_ids: tuple[str, ...],
+    before_click: Callable[[], None] | None = None,
     on_submit_done: Callable[[], None] | None = None,
     video_ref_ids: tuple[str, ...] = (),
     uploaded_video_ids: tuple[str, ...] = (),
@@ -630,6 +641,8 @@ async def _submit_video_with_evidence(
             adopt_prompt=(
                 request.prompt if request.mode is Mode.T2V and request.count == 1 else None
             ),
+            expect_prompt=request.prompt,
+            before_click=before_click,
             on_submit_done=on_submit_done,
         )
     except Exception as exc:
@@ -741,22 +754,25 @@ async def run_video(
             quoted_credits,
             allow_quote_change=request.has_video_reference,
         )
-    record = await _submit_video_with_evidence(
-        composer,
-        page,
-        request,
-        poll_timeout_s=poll_timeout_s,
-        project_id=pid,
-        on_started=on_started,
-        quoted_credits=quoted_credits,
-        expect_media_id=media_id,
-        expect_end_media_id=end_media_id,
-        reference_ids=reference_ids,
-        entity_ids=entity_ids,
-        on_submit_done=on_submit_done,
-        video_ref_ids=video_ref_ids,
-        uploaded_video_ids=uploaded_video_ids,
-    )
+        direct_command = await is_direct_command_surface(page)
+    with watch:
+        record = await _submit_video_with_evidence(
+            composer,
+            page,
+            request,
+            poll_timeout_s=poll_timeout_s,
+            project_id=pid,
+            on_started=on_started,
+            quoted_credits=quoted_credits,
+            expect_media_id=media_id,
+            expect_end_media_id=end_media_id,
+            reference_ids=reference_ids,
+            entity_ids=entity_ids,
+            before_click=lambda: watch.close_before_click(direct_command=direct_command),
+            on_submit_done=on_submit_done,
+            video_ref_ids=video_ref_ids,
+            uploaded_video_ids=uploaded_video_ids,
+        )
     status = VideoStatus(
         media_id=record.media_id,
         status=(
@@ -785,6 +801,48 @@ async def run_video(
         workflow_id=record.workflow_id,
         quoted_credits=quoted_credits,
     )
+
+
+async def _prepare_image_composer(
+    composer: MigratedComposer,
+    page: Page,
+    pid: str,
+    request: GenerateImageRequest,
+    *,
+    name_resolver: Callable[[str], str | None] | None,
+    uploaded: list[ImageRef] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """Apply image settings, attach references/characters, and type prompt inside the watch."""
+    reference_ids: tuple[str, ...] = ()
+    if request.refs:
+        reference_ids = await composer.reference_existing(
+            page, pid, request, name_resolver=name_resolver
+        )
+    else:
+        await composer.apply_image_settings(page, request)
+    if request.ref_paths:
+        reference_ids = await composer.attach_references(
+            page, pid, request.ref_paths, uploaded=uploaded
+        )
+        chips = await composer.read_chips(page)
+        if len(chips) != len(reference_ids):
+            raise ReferenceNotFoundError(
+                detail=(
+                    f"migrated host: {len(reference_ids)} image reference(s) uploaded but "
+                    f"{len(chips)} mention chip(s) were bound before submit"
+                )
+            )
+    entity_ids: tuple[str, ...] = ()
+    if request.reference_entity_names:
+        entity_ids = await composer.attach_character_entities(
+            page,
+            entity_ids=tuple(request.reference_entities),
+            names=tuple(request.reference_entity_names),
+            clear=not reference_ids,
+        )
+    await composer.send_prompt(page, request.prompt, append=bool(reference_ids) or bool(entity_ids))
+    direct_command = await is_direct_command_surface(page)
+    return reference_ids, entity_ids, direct_command
 
 
 async def run_images(
@@ -817,8 +875,6 @@ async def run_images(
             )
         )
 
-    # $0 and before the page only when NEITHER composer takes it: the agent-only one has
-    # its own limits (#799) — its Agent-settings pane offers 3:4, the classic pane does not.
     needs_classic = agent.unported_image(request) is not None
     if unported is not None and needs_classic:
         raise refuse()
@@ -836,57 +892,30 @@ async def run_images(
         return await agent.run_agent_images(page, request, project_id=pid)
     if unported is not None:
         raise refuse()
-    # Everything up to the submit click spends nothing (#1320); see run_video on the watch.
     with SubmitWatch(page) as watch, nothing_submitted(sent=watch.seen):
-        reference_ids: tuple[str, ...] = ()
-        if request.refs:
-            # Images already in this project (a manifest's `batch:N`, #913): referenced in
-            # place, never re-uploaded. Finding them may reload, so settings are applied there.
-            reference_ids = await composer.reference_existing(
-                page, pid, request, name_resolver=name_resolver
-            )
-        else:
-            await composer.apply_image_settings(page, request)
-        if request.ref_paths:
-            reference_ids = await composer.attach_references(
-                page, pid, request.ref_paths, uploaded=uploaded
-            )
-            chips = await composer.read_chips(page)
-            if len(chips) != len(reference_ids):
-                raise ReferenceNotFoundError(
-                    detail=(
-                        f"migrated host: {len(reference_ids)} image reference(s) uploaded but "
-                        f"{len(chips)} mention chip(s) were bound before submit"
-                    )
-                )
-        entity_ids: tuple[str, ...] = ()
-        if request.reference_entity_names:
-            # #723: characters go through the same `@` picker, after any uploads (whose file
-            # chooser steals focus) and without clearing the mentions those placed. Each
-            # chip is verified to be an ENTITY before anything is submitted.
-            entity_ids = await composer.attach_character_entities(
-                page,
-                entity_ids=tuple(request.reference_entities),
-                names=tuple(request.reference_entity_names),
-                clear=not reference_ids,
-            )
-        await composer.send_prompt(
-            page, request.prompt, append=bool(reference_ids) or bool(entity_ids)
+        reference_ids, entity_ids, direct_command = await _prepare_image_composer(
+            composer,
+            page,
+            pid,
+            request,
+            name_resolver=name_resolver,
+            uploaded=uploaded,
         )
-    # The submit guard holds the body to EXACTLY these references: a lost character, or
-    # any reference that is not on this list, aborts the run before Flow generates it.
-    observe_kw: dict[str, Any] = {}
+    observe_kw: dict[str, Any] = {
+        "before_click": lambda: watch.close_before_click(direct_command=direct_command)
+    }
     if on_submit_done is not None:
         observe_kw["on_submit_done"] = on_submit_done
     if exclude_media_ids is not None:
         observe_kw["exclude_media_ids"] = exclude_media_ids
-    return await composer.submit_images_and_observe(
-        page,
-        request,
-        reference_ids=reference_ids,
-        entity_ids=tuple(e for e in entity_ids if e),
-        **observe_kw,
-    )
+    with watch:
+        return await composer.submit_images_and_observe(
+            page,
+            request,
+            reference_ids=reference_ids,
+            entity_ids=tuple(e for e in entity_ids if e),
+            **observe_kw,
+        )
 
 
 #: How long a timed-out Create click waits for a late ``jHPbke`` before calling it unsent.
@@ -1019,10 +1048,8 @@ async def rename_project(
     if not is_at(getattr(page, "url", ""), target):
         await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
     await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-    field = await _wait_anchor(
+    field = await _wait_title_input(
         page,
-        PROJECT_TITLE_INPUT,
-        named="project title input",
         requested=target,
         at="migrated.rename_project",
         timeout_s=min(timeout_s, ANCHOR_TIMEOUT_S),

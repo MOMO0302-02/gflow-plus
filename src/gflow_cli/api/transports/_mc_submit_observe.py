@@ -19,11 +19,13 @@ from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.transports._mc_common import (
+    _CARET_TO_END_JS,
     ABORTED_BEFORE_SEND,
     ASYNC_IMAGE_GRID_GRACE_S,
     ASYNC_IMAGE_GRID_POLL_S,
     BATCHEXECUTE_GLOB,
     COMPOSER,
+    COMPOSER_CHIP_SELECTORS,
     DIRECT_COMMAND_SUBMIT_RPC,
     IMAGE_RECOVERY_SETTLE_S,
     IMAGE_REPLY_BUDGET_S,
@@ -53,12 +55,15 @@ from gflow_cli.api.transports._mc_common import (
     _raise_if_out_of_credits,
     _recover_images,
     _submit_body_problem,
-    _submit_refusal,
     body_rpcid,
+    body_without_prompt,
     request_body,
     url_rpcid,
+    url_rpcids,
 )
 from gflow_cli.api.transports._mc_mention import MentionMixin
+from gflow_cli.api.transports._mc_page_guards import insert_prompt_text
+from gflow_cli.api.transports._mc_refusal import _submit_refusal
 from gflow_cli.api.transports.batchexecute import (
     GenerationRecord,
     RpcError,
@@ -140,7 +145,7 @@ def _image_request_listener(
 
     def on_request(raw_request: Any) -> None:
         url = str(getattr(raw_request, "url", ""))
-        if url_rpcid(url) != IMAGE_SUBMIT_RPC or route_error.done():
+        if IMAGE_SUBMIT_RPC not in url_rpcids(url) or route_error.done():
             return
         problem = problem_of(raw_request)
         if problem is None:
@@ -195,10 +200,15 @@ def _ogiz0b_rpc_error(err: RpcError) -> FlowApiError:
 def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[GeneratedImage]:
     """Extract GeneratedImage DTOs from an ogiZ0b batchexecute response.
 
-    Raises refusal exception (ContentPolicyError, WafRejectionError) if Flow refused the submit,
-    FlowApiError if Flow returned another gRPC error envelope for ``ogiZ0b``, or WireFormatError
-    if no ogiZ0b frame or records were returned.
+    Raises refusal exception (ContentPolicyError, WafRejectionError, ModelQuotaReachedError,
+    ModelAccessDeniedError) if Flow refused the submit, FlowApiError if Flow returned another
+    gRPC error envelope for ``ogiZ0b``, or WireFormatError if no ogiZ0b frame or records were
+    returned.
     """
+    from gflow_cli.api._flow_characters import (  # noqa: PLC0415 - cycle
+        _full_size_media_url,  # pyright: ignore[reportPrivateUsage]
+    )
+
     refusal = _submit_refusal(text, (IMAGE_SUBMIT_RPC,))
     if refusal is not None:
         raise refusal
@@ -238,7 +248,8 @@ def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[Genera
             # user would check to find out.
             model_name_type=None,
             aspect_ratio=request.aspect.value,
-            fife_url=record.image_url,
+            # #2086/#2104: details[13] is a bare /asb/ token (512 px preview); request =s0.
+            fife_url=_full_size_media_url(record.image_url),
             dimensions=record.dimensions,
             display_name=record.display_name,
         )
@@ -273,7 +284,14 @@ class SubmitObserveMixin(MentionMixin):
             await self._click(page, composer, named=COMPOSER, timeout=5000)
         # insert_text dispatches input events without key presses: a newline in the
         # prompt lands as text instead of an Enter that might submit early.
-        await page.keyboard.insert_text(prompt)
+        await insert_prompt_text(
+            page,
+            prompt,
+            selector=COMPOSER,
+            chip_selectors=COMPOSER_CHIP_SELECTORS,
+            caret_to_end_js=_CARET_TO_END_JS,
+            refocus=lambda: self._click(page, composer, named=COMPOSER, timeout=5000),
+        )
         log.info("migrated.prompt_typed", chars=len(prompt))
 
     async def submit_and_observe(
@@ -292,6 +310,8 @@ class SubmitObserveMixin(MentionMixin):
         request_check: Callable[[str, str], GFlowError | None] | None = None,
         adopt_ids: tuple[str, ...] = (),
         adopt_prompt: str | None = None,
+        expect_prompt: str | None = None,
+        before_click: Callable[[], None] | None = None,
         on_submit_done: Callable[[], None] | None = None,
     ) -> GenerationRecord:
         """Click submit, then read the page's own submit / ``jwpduf`` / ``as29s``
@@ -360,7 +380,7 @@ class SubmitObserveMixin(MentionMixin):
             if rpcid in submit_rpcs:
                 submit_requests.append((request, rpcid))
                 # The prompt comes first in the body, and a prompt can read like a key.
-                if key := MODEL_KEY.search(body.replace(adopt_prompt or "", "")):
+                if key := MODEL_KEY.search(body_without_prompt(body, adopt_prompt)):
                     submit_key["key"] = key.group(0)
                 try:
                     problem = _submit_body_problem(
@@ -370,6 +390,7 @@ class SubmitObserveMixin(MentionMixin):
                         expect_end_media_id=expect_end_media_id,
                         expect_reference_ids=expect_reference_ids,
                         expect_video_ref_ids=expect_video_ref_ids,
+                        prompt=expect_prompt,
                     )
                 except Exception:  # noqa: BLE001 - a listener must not raise; the route
                     return  # guard runs the same check and aborts the submit on failure
@@ -567,6 +588,7 @@ class SubmitObserveMixin(MentionMixin):
                         expect_end_media_id=expect_end_media_id,
                         expect_reference_ids=expect_reference_ids,
                         expect_video_ref_ids=expect_video_ref_ids,
+                        prompt=expect_prompt,
                     )
                     if rpcid is not None and rpcid in submit_rpcs
                     else None
@@ -616,7 +638,7 @@ class SubmitObserveMixin(MentionMixin):
             clicked_at = time.time()
             # The credit-spending click: a bare timeout here leaves "did it submit?"
             # unanswerable, which is the worst place in this driver to lose attribution.
-            await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
+            await self._click_submit(page, submit, before_click=before_click)
             log.info("migrated.submit_clicked")
             budget = min(SUBMIT_REPLY_BUDGET_S, poll_timeout_s)
             await asyncio.wait(
@@ -725,6 +747,18 @@ class SubmitObserveMixin(MentionMixin):
             page.remove_listener("response", on_response)
             page.remove_listener("request", on_request)
             await _remove_submit_route(page, guard)
+
+    async def _click_submit(
+        self,
+        page: Page,
+        submit: Locator,
+        *,
+        before_click: Callable[[], None] | None,
+    ) -> None:
+        """Invoke *before_click* (stray-submit guard) then click the Generate button."""
+        if before_click is not None:
+            before_click()
+        await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
 
     async def _read_listing(self, page: Page, project_id: str, *, budget_s: float) -> Any | None:
         """The project's ``Zzl0ze`` payload; see :func:`read_project_listing`."""
@@ -871,6 +905,7 @@ class SubmitObserveMixin(MentionMixin):
         *,
         reference_ids: tuple[str, ...] = (),
         entity_ids: tuple[str, ...] = (),
+        before_click: Callable[[], None] | None = None,
         on_submit_done: Callable[[], None] | None = None,
         exclude_media_ids: Collection[str] = (),
     ) -> list[GeneratedImage]:
@@ -890,20 +925,9 @@ class SubmitObserveMixin(MentionMixin):
         grid = await _grid_images(page)
         # References and characters already exist; a late-listed upload is not output.
         baseline = (
-            None
-            if grid is None
-            else {*grid, *reference_ids, *entity_ids, *exclude_media_ids}
+            None if grid is None else {*grid, *reference_ids, *entity_ids, *exclude_media_ids}
         )
-
-        notified_submit = False
-
-        def _notify_submit_done() -> None:
-            nonlocal notified_submit
-            if notified_submit or on_submit_done is None:
-                return
-            notified_submit = True
-            on_submit_done()
-
+        notify_submit_done = _once_callback(on_submit_done)
         guarded = bool(reference_ids or entity_ids)
         on_request, unguarded_problem = _image_request_listener(
             route_error,
@@ -911,192 +935,75 @@ class SubmitObserveMixin(MentionMixin):
             problem_of=lambda raw: _image_body_problem(
                 request_body(raw), reference_ids, request.model, entity_ids
             ),
-            on_dispatched=_notify_submit_done,
+            on_dispatched=notify_submit_done,
         )
-
-        ogiz0b_seen = False
+        ogiz0b_seen = [False]
         async_activity = asyncio.Event()
-
-        async def on_response(response: Any) -> None:
-            nonlocal ogiz0b_seen
-            url = str(getattr(response, "url", ""))
-            if result.done() or body_lost.done():
-                return
-            rid_hint = url_rpcid(url)
-            if rid_hint == IMAGE_SUBMIT_RPC:
-                ogiz0b_seen = True
-                status = int(getattr(response, "status", 0) or 0)
-                if status != 200:
-                    result.set_exception(
-                        WireFormatError(
-                            detail=f"migrated image submit answered HTTP {status}",
-                            status=status,
-                            route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
-                        )
-                    )
-                    return
-                try:
-                    text = await response.text()
-                except Exception:  # noqa: BLE001 - a raw Playwright error here was retried (#1010)
-                    # #1075: the image was made; read it off the grid instead of the reply.
-                    body_lost.set_result(None)
-                    return
-                try:
-                    images = ogiz0b_reply_images(text, request)
-                except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
-                    result.set_exception(exc)
-                    return
-                result.set_result(images)
-                return
-
-            if "batchexecute" not in url:
-                return
-            status = int(getattr(response, "status", 0) or 0)
-            if status != 200:
-                return
-            if rid_hint in (*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC):
-                async_activity.set()
-            if rid_hint in (LISTING_RPC, UPLOAD_RPC):
-                return
-            try:
-                text = await response.text()
-            except Exception:  # noqa: BLE001 - ignore transient non-ogiZ0b read errors
-                return
-            parsed = parse_frames(text)
-            if any(
-                rid in (*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC)
-                for rid, _ in parsed
-            ):
-                async_activity.set()
-            err_rpcs = (
-                err.rpcid
-                for err in rpc_errors(text)
-                if err.rpcid not in (LISTING_RPC, UPLOAD_RPC)
-            )
-            candidate_rpcs = tuple(
-                dict.fromkeys(
-                    [
-                        *(rid for rid, _ in parsed if rid not in (LISTING_RPC, UPLOAD_RPC)),
-                        *err_rpcs,
-                    ]
-                )
-            )
-            if candidate_rpcs:
-                refusal = _submit_refusal(text, candidate_rpcs)
-                if refusal is not None and not result.done():
-                    result.set_exception(refusal)
-
-        async def _watch_async_grid() -> None:
-            if baseline is None:
-                return
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(async_activity.wait(), timeout=ASYNC_IMAGE_GRID_GRACE_S)
-            while not (result.done() or route_error.done() or body_lost.done() or ogiz0b_seen):
-                effective = {*baseline, *exclude_media_ids}
-                grid_now = await _grid_images(page)
-                fresh = (
-                    {u: src for u, src in grid_now.items() if u not in effective}
-                    if grid_now is not None
-                    else {}
-                )
-                if len(fresh) == request.count and all(fresh.values()):
-                    await asyncio.sleep(IMAGE_RECOVERY_SETTLE_S)
-                    if result.done() or ogiz0b_seen:
-                        return
-                    effective = {*baseline, *exclude_media_ids}
-                    grid_settled = await _grid_images(page)
-                    fresh = (
-                        {u: src for u, src in grid_settled.items() if u not in effective}
-                        if grid_settled is not None
-                        else {}
-                    )
-                    if (
-                        len(fresh) == request.count
-                        and all(fresh.values())
-                        and not result.done()
-                        and not ogiz0b_seen
-                    ):
-                        images = await _images_from_grid_tiles(page, request, fresh)
-                        log.info("migrated.image_observed_from_grid", count=len(images))
-                        if not result.done():
-                            result.set_result(images)
-                        return
-                await asyncio.sleep(ASYNC_IMAGE_GRID_POLL_S)
-
-        def is_image_submit(url: str) -> bool:
-            return url_rpcid(url) == IMAGE_SUBMIT_RPC
-
-        async def guard(route: Any, raw_request: Any) -> None:
-            problem = await _guard_image_submit(
-                route, raw_request, reference_ids, request.model, entity_ids
-            )
-            found = _image_body_references(request_body(raw_request))
-            log.info(
-                "migrated.image_submit_guarded",
-                outcome="aborted" if problem else "passed",
-                references=len(reference_ids),
-                characters=len(entity_ids),
-                # What the body actually carried, per slot (#723: extras rode slot 2).
-                body_media=None if found is None else len(found[0]),
-                body_characters=None if found is None else len(found[1]),
-            )
-            if problem is None:
-                _notify_submit_done()
-                return
-            if not route_error.done():
-                route_error.set_result(_aborted_before_send(problem, IMAGE_SUBMIT_RPC))
+        on_response = _make_image_response_handler(
+            request=request,
+            result=result,
+            body_lost=body_lost,
+            ogiz0b_seen=ogiz0b_seen,
+            async_activity=async_activity,
+        )
+        guard = _make_image_submit_guard(
+            request=request,
+            reference_ids=reference_ids,
+            entity_ids=entity_ids,
+            route_error=route_error,
+            on_dispatched=notify_submit_done,
+        )
 
         page.on("request", on_request)
         page.on("response", on_response)
         grid_task: asyncio.Task[None] | None = None
         try:
             if guarded:
-                await page.route(is_image_submit, guard)
+                await page.route(_is_image_submit, guard)
             await self._await_submit_enabled(
                 page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
             )
-            await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
+            await self._click_submit(page, submit, before_click=before_click)
             if baseline is not None:
-                grid_task = asyncio.create_task(_watch_async_grid())
+                grid_task = asyncio.create_task(
+                    _watch_async_image_grid(
+                        page=page,
+                        request=request,
+                        baseline=baseline,
+                        exclude_media_ids=exclude_media_ids,
+                        result=result,
+                        route_error=route_error,
+                        body_lost=body_lost,
+                        ogiz0b_seen=ogiz0b_seen,
+                        async_activity=async_activity,
+                    )
+                )
             done, _ = await asyncio.wait(
                 {result, route_error, body_lost},
                 timeout=IMAGE_REPLY_BUDGET_S,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if route_error.done():
-                raise route_error.result()
-            if unguarded_problem:  # it left the browser: Flow may have billed it
-                raise unguarded_problem[0]
-            if body_lost.done():
-                effective_baseline = (
-                    None if baseline is None else {*baseline, *exclude_media_ids}
-                )
-                return await _recover_images(page, request, effective_baseline)
-            if result not in done:
-                raise _outcome_unknown(
-                    f"migrated host: no {IMAGE_SUBMIT_RPC} image result within "
-                    f"{IMAGE_REPLY_BUDGET_S:.0f}s of clicking submit"
-                )
-            return result.result()
+            return await _resolve_image_observe_outcome(
+                page=page,
+                request=request,
+                done=done,
+                result=result,
+                route_error=route_error,
+                body_lost=body_lost,
+                unguarded_problem=unguarded_problem,
+                baseline=baseline,
+                exclude_media_ids=exclude_media_ids,
+            )
         finally:
-            if grid_task is not None:
-                if not grid_task.done():
-                    grid_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await grid_task
-            # Consume the future's exception even on the paths that never read it
-            # (a route error raised first, a timeout): otherwise asyncio logs
-            # "exception was never retrieved" at GC, in a process that has already
-            # reported a different, correct error. Not a no-op — do not delete.
-            if result.done() and not result.cancelled():
-                result.exception()
-            page.remove_listener("request", on_request)
-            page.remove_listener("response", on_response)
-            if guarded:
-                try:
-                    await page.unroute(is_image_submit, guard)
-                except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
-                    log.debug("migrated.image_submit_unroute_failed", error=type(exc).__name__)
+            await _cleanup_image_observe(
+                page=page,
+                grid_task=grid_task,
+                result=result,
+                on_request=on_request,
+                on_response=on_response,
+                guarded=guarded,
+                guard=guard,
+            )
 
     async def _recover_terminal_from_listing(
         self,
@@ -1150,11 +1057,8 @@ class SubmitObserveMixin(MentionMixin):
             done, _ = await asyncio.wait(
                 {terminal, done_no_url}, timeout=silence_s, return_when=asyncio.FIRST_COMPLETED
             )
-            if terminal.done():
-                return terminal.result()
             if not done:
-                recovered = await on_silence()
-                if recovered is not None:
+                if (recovered := await on_silence()) is not None:
                     return recovered
                 remaining = max(deadline - time.monotonic(), 0.01)
         if not done:
@@ -1164,10 +1068,8 @@ class SubmitObserveMixin(MentionMixin):
         if terminal.done():
             return terminal.result()
         if not done:
-            if on_silence is not None:
-                recovered = await on_silence()
-                if recovered is not None:
-                    return recovered
+            if on_silence is not None and (recovered := await on_silence()) is not None:
+                return recovered
             raise _outcome_unknown(
                 f"migrated host: generation {workflow_id} was not terminal within the poll timeout"
             )
@@ -1177,6 +1079,235 @@ class SubmitObserveMixin(MentionMixin):
         except TimeoutError:
             log.info("migrated.result_url_not_observed", grace_s=grace)
             return done_no_url.result()
+
+
+_ASYNC_ACTIVITY_RPCS = frozenset((*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC))
+_IGNORED_IMAGE_REFUSAL_RPCS = frozenset((LISTING_RPC, UPLOAD_RPC))
+
+
+def _is_image_submit(url: str) -> bool:
+    return IMAGE_SUBMIT_RPC in url_rpcids(url)
+
+
+def _once_callback(fn: Callable[[], None] | None) -> Callable[[], None]:
+    called = False
+
+    def _call() -> None:
+        nonlocal called
+        if not called and fn is not None:
+            called = True
+            fn()
+
+    return _call
+
+
+async def _handle_ogiz0b_response(
+    response: Any,
+    request: GenerateImageRequest,
+    result: asyncio.Future[list[GeneratedImage]],
+    body_lost: asyncio.Future[None],
+) -> None:
+    status = int(getattr(response, "status", 0) or 0)
+    if status != 200:
+        result.set_exception(
+            WireFormatError(
+                detail=f"migrated image submit answered HTTP {status}",
+                status=status,
+                route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
+            )
+        )
+        return
+    try:
+        text = await response.text()
+    except Exception:  # noqa: BLE001 - a raw Playwright error here was retried (#1010)
+        body_lost.set_result(None)
+        return
+    try:
+        images = ogiz0b_reply_images(text, request)
+    except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
+        result.set_exception(exc)
+        return
+    result.set_result(images)
+
+
+async def _handle_non_ogiz0b_response(
+    response: Any,
+    rpcids: tuple[str, ...],
+    result: asyncio.Future[list[GeneratedImage]],
+    async_activity: asyncio.Event,
+) -> None:
+    if int(getattr(response, "status", 0) or 0) != 200:
+        return
+    if not _ASYNC_ACTIVITY_RPCS.isdisjoint(rpcids):
+        async_activity.set()
+    if rpcids and set(rpcids).issubset(_IGNORED_IMAGE_REFUSAL_RPCS):
+        return
+    try:
+        text = await response.text()
+    except Exception:  # noqa: BLE001 - ignore transient non-ogiZ0b read errors
+        return
+    parsed = parse_frames(text)
+    if any(rid in _ASYNC_ACTIVITY_RPCS for rid, _ in parsed):
+        async_activity.set()
+    err_rpcs = (
+        err.rpcid for err in rpc_errors(text) if err.rpcid not in _IGNORED_IMAGE_REFUSAL_RPCS
+    )
+    candidate_rpcs = tuple(
+        dict.fromkeys(
+            [
+                *(rid for rid, _ in parsed if rid not in _IGNORED_IMAGE_REFUSAL_RPCS),
+                *err_rpcs,
+            ]
+        )
+    )
+    if candidate_rpcs:
+        refusal = _submit_refusal(text, candidate_rpcs, generation_record_exempts=False)
+        if refusal is not None and not result.done():
+            result.set_exception(refusal)
+
+
+def _make_image_response_handler(
+    *,
+    request: GenerateImageRequest,
+    result: asyncio.Future[list[GeneratedImage]],
+    body_lost: asyncio.Future[None],
+    ogiz0b_seen: list[bool],
+    async_activity: asyncio.Event,
+) -> Callable[[Any], Awaitable[None]]:
+    async def on_response(response: Any) -> None:
+        if result.done() or body_lost.done():
+            return
+        url = str(getattr(response, "url", ""))
+        rpcids = url_rpcids(url)
+        if IMAGE_SUBMIT_RPC in rpcids:
+            ogiz0b_seen[0] = True
+            await _handle_ogiz0b_response(response, request, result, body_lost)
+            return
+        if "batchexecute" in url:
+            await _handle_non_ogiz0b_response(response, rpcids, result, async_activity)
+
+    return on_response
+
+
+async def _fresh_grid_tiles(
+    page: Page, baseline: set[str], exclude_media_ids: Collection[str]
+) -> dict[str, str]:
+    effective = {*baseline, *exclude_media_ids}
+    grid_now = await _grid_images(page)
+    return {u: src for u, src in grid_now.items() if u not in effective} if grid_now else {}
+
+
+async def _watch_async_image_grid(
+    *,
+    page: Page,
+    request: GenerateImageRequest,
+    baseline: set[str],
+    exclude_media_ids: Collection[str],
+    result: asyncio.Future[list[GeneratedImage]],
+    route_error: asyncio.Future[WireFormatError],
+    body_lost: asyncio.Future[None],
+    ogiz0b_seen: list[bool],
+    async_activity: asyncio.Event,
+) -> None:
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(async_activity.wait(), timeout=ASYNC_IMAGE_GRID_GRACE_S)
+    while not (result.done() or route_error.done() or body_lost.done() or ogiz0b_seen[0]):
+        fresh = await _fresh_grid_tiles(page, baseline, exclude_media_ids)
+        if len(fresh) == request.count and all(fresh.values()):
+            await asyncio.sleep(IMAGE_RECOVERY_SETTLE_S)
+            if result.done() or ogiz0b_seen[0]:
+                return
+            fresh = await _fresh_grid_tiles(page, baseline, exclude_media_ids)
+            if len(fresh) == request.count and all(fresh.values()) and not result.done():
+                images = await _images_from_grid_tiles(page, request, fresh)
+                log.info("migrated.image_observed_from_grid", count=len(images))
+                if not result.done():
+                    result.set_result(images)
+                return
+        await asyncio.sleep(ASYNC_IMAGE_GRID_POLL_S)
+
+
+def _make_image_submit_guard(
+    *,
+    request: GenerateImageRequest,
+    reference_ids: tuple[str, ...],
+    entity_ids: tuple[str, ...],
+    route_error: asyncio.Future[WireFormatError],
+    on_dispatched: Callable[[], None],
+) -> Callable[[Any, Any], Awaitable[None]]:
+    async def guard(route: Any, raw_request: Any) -> None:
+        problem = await _guard_image_submit(
+            route, raw_request, reference_ids, request.model, entity_ids
+        )
+        found = _image_body_references(request_body(raw_request))
+        log.info(
+            "migrated.image_submit_guarded",
+            outcome="aborted" if problem else "passed",
+            references=len(reference_ids),
+            characters=len(entity_ids),
+            body_media=None if found is None else len(found[0]),
+            body_characters=None if found is None else len(found[1]),
+        )
+        if problem is None:
+            on_dispatched()
+            return
+        if not route_error.done():
+            route_error.set_result(_aborted_before_send(problem, IMAGE_SUBMIT_RPC))
+
+    return guard
+
+
+async def _resolve_image_observe_outcome(
+    *,
+    page: Page,
+    request: GenerateImageRequest,
+    done: set[asyncio.Future[Any]],
+    result: asyncio.Future[list[GeneratedImage]],
+    route_error: asyncio.Future[WireFormatError],
+    body_lost: asyncio.Future[None],
+    unguarded_problem: list[WireFormatError],
+    baseline: set[str] | None,
+    exclude_media_ids: Collection[str],
+) -> list[GeneratedImage]:
+    if route_error.done():
+        raise route_error.result()
+    if unguarded_problem:  # it left the browser: Flow may have billed it
+        raise unguarded_problem[0]
+    if body_lost.done():
+        effective_baseline = None if baseline is None else {*baseline, *exclude_media_ids}
+        return await _recover_images(page, request, effective_baseline)
+    if result not in done:
+        raise _outcome_unknown(
+            f"migrated host: no {IMAGE_SUBMIT_RPC} image result within "
+            f"{IMAGE_REPLY_BUDGET_S:.0f}s of clicking submit"
+        )
+    return result.result()
+
+
+async def _cleanup_image_observe(
+    *,
+    page: Page,
+    grid_task: asyncio.Task[None] | None,
+    result: asyncio.Future[list[GeneratedImage]],
+    on_request: Callable[[Any], None],
+    on_response: Callable[[Any], Awaitable[None]],
+    guarded: bool,
+    guard: Callable[[Any, Any], Awaitable[None]],
+) -> None:
+    if grid_task is not None:
+        if not grid_task.done():
+            grid_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await grid_task
+    if result.done() and not result.cancelled():
+        result.exception()
+    page.remove_listener("request", on_request)
+    page.remove_listener("response", on_response)
+    if guarded:
+        try:
+            await page.unroute(_is_image_submit, guard)
+        except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
+            log.debug("migrated.image_submit_unroute_failed", error=type(exc).__name__)
 
 
 async def read_project_listing(page: Page, project_id: str, *, budget_s: float) -> Any | None:
