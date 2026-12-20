@@ -552,39 +552,46 @@ async def _verify_migrated_host_fallback(
 
     try:
         channel = channel_for_profile(profile_dir)
-        ensure_profile_engine_compatible(profile_dir, channel)
-        async with async_playwright() as pw:
-            ctx = await pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel=channel,
-                headless=True,
-                # Same flags as renew.py: the workspace read below visits Flow itself.
-                ignore_default_args=["--enable-automation", "--no-sandbox"],
-                args=[
-                    "--password-store=basic",
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                    *disable_features_args(BrowserEngine.PLAYWRIGHT),
-                ],
-                **browser_proxy_kwargs(get_settings().browser_proxy),
-            )
-            try:
-                if not has_migrated_app_session(await ctx.cookies()):
-                    return None
+        async with ProfileLease(profile_dir):
+            ensure_profile_engine_compatible(profile_dir, channel)
+            async with async_playwright() as pw:
+                ctx = await pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_dir),
+                    channel=channel,
+                    headless=True,
+                    # Same flags as renew.py: the workspace read below visits Flow itself.
+                    ignore_default_args=["--enable-automation", "--no-sandbox"],
+                    args=[
+                        "--password-store=basic",
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                        *disable_features_args(BrowserEngine.PLAYWRIGHT),
+                    ],
+                    **browser_proxy_kwargs(get_settings().browser_proxy),
+                )
                 try:
-                    resp = await ctx.request.get(_MYACCOUNT_URL, timeout=_MIGRATED_PROBE_TIMEOUT_MS)
-                    page_body = await resp.text()
-                    final_url = str(resp.url)
-                except Exception as exc:
-                    logger.warning(
-                        "auth_myaccount_probe_unavailable", source=source, error=type(exc).__name__
-                    )
-                    await ctx.add_init_script(
-                        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
-                    )
-                    return await _verify_migrated_workspace(ctx, source)
-            finally:
-                await ctx.close()
+                    if not has_migrated_app_session(await ctx.cookies()):
+                        return None
+                    try:
+                        resp = await ctx.request.get(
+                            _MYACCOUNT_URL, timeout=_MIGRATED_PROBE_TIMEOUT_MS
+                        )
+                        page_body = await resp.text()
+                        final_url = str(resp.url)
+                    except Exception as exc:
+                        logger.warning(
+                            "auth_myaccount_probe_unavailable",
+                            source=source,
+                            error=type(exc).__name__,
+                        )
+                        await ctx.add_init_script(
+                            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
+                        )
+                        return await _verify_migrated_workspace(ctx, source)
+                finally:
+                    await ctx.close()
+    except ProfileLockedError:
+        raise
     except Exception as exc:
         logger.warning(
             "auth_migrated_fallback_probe_error", source=source, error=type(exc).__name__
@@ -601,7 +608,11 @@ async def _verify_migrated_host_fallback(
     # match) — so #791 stayed open for them with no signal that the fallback had
     # refused. Widening that regex alone would have been worse: any address on a
     # signed-out page would then read as proof of a session.
-    if not final_url.startswith(_MYACCOUNT_ORIGIN):
+    from urllib.parse import urlsplit
+
+    landed = urlsplit(final_url)
+    expected = urlsplit(_MYACCOUNT_ORIGIN)
+    if (landed.scheme, landed.netloc) != (expected.scheme, expected.netloc):
         logger.warning(
             "auth_migrated_fallback_not_signed_in", source=source, landed=_origin_of(final_url)
         )

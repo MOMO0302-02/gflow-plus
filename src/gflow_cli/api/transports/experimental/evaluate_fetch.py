@@ -56,13 +56,20 @@ log = structlog.get_logger(__name__)
 # Flow's own JS attaches the Bearer header before the request leaves the browser.
 _FETCH_JS = """
 async (args) => {
-    const r = await fetch(args.url, {
-        method: 'POST',
-        headers: {'content-type': 'text/plain;charset=UTF-8'},
-        body: args.body,
-        credentials: 'include',
-    });
-    return {status: r.status, body: await r.text()};
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), args.timeoutMs || 120000);
+    try {
+        const r = await fetch(args.url, {
+            method: 'POST',
+            headers: {'content-type': 'text/plain;charset=UTF-8'},
+            body: args.body,
+            credentials: 'include',
+            signal: controller.signal,
+        });
+        return {status: r.status, body: await r.text()};
+    } finally {
+        clearTimeout(timer);
+    }
 }
 """.strip()
 
@@ -269,7 +276,11 @@ class EvaluateFetchTransport:
             raw: dict[str, Any] = await asyncio.wait_for(
                 self._page.evaluate(
                     _FETCH_JS,
-                    {"url": url, "body": json.dumps(body)},
+                    {
+                        "url": url,
+                        "body": json.dumps(body),
+                        "timeoutMs": int(PER_CALL_TIMEOUT_S * 1000),
+                    },
                 ),
                 timeout=PER_CALL_TIMEOUT_S,
             )
@@ -277,6 +288,7 @@ class EvaluateFetchTransport:
             msg = f"evaluate_fetch: page.evaluate hung > {PER_CALL_TIMEOUT_S}s"
             raise TransportTimeoutError(
                 msg,
+                next_action="reconcile",
             ) from exc
 
         return await self._handle_response(

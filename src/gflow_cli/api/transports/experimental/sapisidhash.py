@@ -319,6 +319,7 @@ class SapisidhashTransport:
             msg = f"sapisidhash: hung > {PER_CALL_TIMEOUT_S}s on POST {url}"
             raise TransportTimeoutError(
                 msg,
+                next_action="reconcile",
             ) from exc
         except httpx.RequestError as exc:
             msg = f"sapisidhash: httpx request error: {exc}"

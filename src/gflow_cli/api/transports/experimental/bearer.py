@@ -353,6 +353,7 @@ class BearerTransport:
             msg = f"bearer: hung > {PER_CALL_TIMEOUT_S}s on POST {url}"
             raise TransportTimeoutError(
                 msg,
+                next_action="reconcile",
             ) from exc
         except httpx.RequestError as exc:
             msg = f"bearer: httpx request error: {exc}"

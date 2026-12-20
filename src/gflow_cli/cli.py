@@ -912,6 +912,9 @@ def serve(port: int, host: str, profile: str | None, transport: str, no_spend: b
       gflow serve --host 0.0.0.0 --port 8000  # requires GFLOW_DAEMON_TOKEN
     """
     _activate_no_spend(no_spend)
+    if profile:
+        os.environ["GFLOW_CLI_PROFILE"] = profile
+        sys.stderr.write(f"[gflow] server using profile: {profile}\n")
 
     if host != "127.0.0.1":
         token = get_settings().daemon_token if hasattr(get_settings(), "daemon_token") else None

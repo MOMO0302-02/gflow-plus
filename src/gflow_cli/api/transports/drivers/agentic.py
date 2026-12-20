@@ -525,17 +525,36 @@ class AgenticFlowUiDriver:
 
         # Fetch the SPA access token via the /fx/api/auth/session endpoint —
         # the same path used by FlowApiClient._fetch_access_token.
-        session_resp = await page.request.get(_SESSION_API_URL)
         try:
+            session_resp = await page.request.get(_SESSION_API_URL)
+            session_status = getattr(session_resp, "status", 200)
+            if isinstance(session_status, int) and session_status >= 400:  # noqa: PLR2004
+                log.warning(
+                    "agentic_driver.reconcile_instructions.session_failed",
+                    project_id=project_id,
+                    status=session_status,
+                )
+                return
             session_data = await session_resp.json()
-        except Exception:  # noqa: BLE001
-            session_data = {}
+        except Exception as exc:  # noqa: BLE001 — brief sync must never fail generation
+            log.warning(
+                "agentic_driver.reconcile_instructions.session_error",
+                project_id=project_id,
+                error=type(exc).__name__,
+            )
+            return
         if isinstance(session_data, dict):
             session_dict = cast("dict[str, object]", session_data)
             token_val = session_dict.get("access_token")
             access_token = str(token_val) if isinstance(token_val, str) else ""
         else:
             access_token = ""
+        if not access_token:
+            log.warning(
+                "agentic_driver.reconcile_instructions.no_access_token",
+                project_id=project_id,
+            )
+            return
 
         headers = {
             "authorization": f"Bearer {access_token}",
@@ -563,7 +582,15 @@ class AgenticFlowUiDriver:
             project_id=project_id,
             card_count=len(cards),
         )
-        resp = await page.request.patch(url, data=json.dumps(body), headers=headers)
+        try:
+            resp = await page.request.patch(url, data=json.dumps(body), headers=headers)
+        except Exception as exc:  # noqa: BLE001 — brief sync must never fail generation
+            log.warning(
+                "agentic_driver.reconcile_instructions.patch_error",
+                project_id=project_id,
+                error=type(exc).__name__,
+            )
+            return
         status = getattr(resp, "status", None)
         if isinstance(status, int) and status >= 400:  # noqa: PLR2004
             # Never fail the generation over a brief sync (instructions are
@@ -712,6 +739,12 @@ class AgenticFlowUiDriver:
         """
         refuse_menu_only_aspect(request.aspect, route="the labs agentic composer")
         aspect = _ASPECT_PROMPT_LABEL.get(str(request.aspect))
+        # Capture baseline BEFORE send_prompt so fast renders appearing during
+        # the settle window are not misclassified as pre-existing (#281).
+        first_baseline_srcs = await _scrape_img_srcs(page)
+        await asyncio.sleep(_POLL_INTERVAL_S)
+        second_baseline_srcs = await _scrape_img_srcs(page)
+        baseline_uuids = _extract_uuids(first_baseline_srcs) | _extract_uuids(second_baseline_srcs)
         await self.send_prompt(
             page, request.prompt, out_dir=out_dir, count=request.count, aspect=aspect
         )
@@ -721,6 +754,7 @@ class AgenticFlowUiDriver:
             out_dir=out_dir,
             model=str(request.model),
             aspect=aspect,
+            baseline_uuids=baseline_uuids,
         )
 
     # ------------------------------------------------------------------
@@ -735,6 +769,7 @@ class AgenticFlowUiDriver:
         out_dir: Path | None = None,  # NOSONAR
         model: str = "BELUGA_THINKING_MED",
         aspect: str | None = None,
+        baseline_uuids: set[str] | None = None,
     ) -> list[GeneratedImage]:
         """Poll the DOM until ``expected_count`` distinct new media UUIDs appear.
 
@@ -784,13 +819,16 @@ class AgenticFlowUiDriver:
         Because no positive block-refusal sample was captured, we prefer a false
         *miss* (timeout) over a false *positive* (spurious ContentPolicyError).
         """
-        # Baseline settle (issue #281): union two scrapes separated by one
-        # poll interval so a lazily-rendered pre-existing tile is captured as
-        # baseline, not miscounted as "new" media.
-        first_baseline_srcs = await _scrape_img_srcs(page)
-        await asyncio.sleep(_POLL_INTERVAL_S)
-        second_baseline_srcs = await _scrape_img_srcs(page)
-        baseline_uuids = _extract_uuids(first_baseline_srcs) | _extract_uuids(second_baseline_srcs)
+        if baseline_uuids is None:
+            # Baseline settle (issue #281): union two scrapes separated by one
+            # poll interval so a lazily-rendered pre-existing tile is captured as
+            # baseline, not miscounted as "new" media.
+            first_baseline_srcs = await _scrape_img_srcs(page)
+            await asyncio.sleep(_POLL_INTERVAL_S)
+            second_baseline_srcs = await _scrape_img_srcs(page)
+            baseline_uuids = _extract_uuids(first_baseline_srcs) | _extract_uuids(
+                second_baseline_srcs
+            )
 
         deadline = asyncio.get_event_loop().time() + _AWAIT_TIMEOUT_S
         new_uuids: set[str] = set()
@@ -834,7 +872,11 @@ class AgenticFlowUiDriver:
                     f"Agentic DOM scraping timed out after {_AWAIT_TIMEOUT_S:.0f}s: "
                     f"0/{expected_count} distinct media UUIDs appeared"
                 )
-            raise TransportTimeoutError(detail=detail, route=_ROUTE_AWAIT_IMAGES)
+            raise TransportTimeoutError(
+                detail=detail,
+                route=_ROUTE_AWAIT_IMAGES,
+                next_action="reconcile",
+            )
 
         if len(new_uuids) > expected_count:
             candidates = sorted(new_uuids)

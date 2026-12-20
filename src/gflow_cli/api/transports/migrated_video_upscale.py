@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from gflow_cli.api.credit_cap import enforce_credit_cap, parse_credit_quote, resolve_max_credits
+from gflow_cli.api.transports._mc_common import url_rpcids
 from gflow_cli.api.transports.batchexecute import rpc_errors
 from gflow_cli.api.transports.migrated_recover import MIGRATED_CLIP_URL
 from gflow_cli.api.transports.migrated_upscale import (
@@ -28,6 +29,7 @@ from gflow_cli.api.transports.migrated_upscale import (
     open_tile_download_menu,
     restore_capture_hooks,
     settle_exception,
+    upscale_failure_outcome,
     wait_for_or_none,
 )
 from gflow_cli.config import get_settings
@@ -130,21 +132,17 @@ def _export_hint(scale: str) -> str:
 def _check_mp4_resolution(video_bytes: bytes, scale: str) -> None:
     """Refuse an MP4 smaller than ``scale`` — a preview or the 720p original."""
     dims = mp4_track_dimensions(video_bytes)
-    hint = _export_hint(scale)
     if dims is None:
-        raise WireFormatError(
-            detail=f"{scale} export: could not read the MP4's track dimensions (no tkhd box)",
-            route="video_upscale",
-            remediation_hint=hint,
+        raise _bad_export(
+            f"{scale} export: could not read the MP4's track dimensions (no tkhd box)", scale
         )
     if min(dims) < _MIN_SHORT_SIDE[scale]:
-        raise WireFormatError(
-            detail=(
+        raise _bad_export(
+            (
                 f"{scale} export returned a {dims[0]}x{dims[1]} MP4, smaller than {scale} "
                 "(a preview or the original was captured, not the export)"
             ),
-            route="video_upscale",
-            remediation_hint=hint,
+            scale,
         )
 
 
@@ -153,6 +151,7 @@ async def _open_download_menu(page: Page, *, project_id: str, media_id: str) -> 
     await page.goto(
         MIGRATED_CLIP_URL.format(project_id=project_id, media_id=media_id),
         wait_until="domcontentloaded",
+        timeout=45_000,
     )
     download_btn = await wait_for_or_none(page, DOWNLOAD_BUTTON_SELECTOR, 15_000)
     if download_btn:
@@ -205,6 +204,9 @@ def _export_refusal_listener(
     async def on_response(response: Response) -> None:
         if "batchexecute" not in response.url:
             return
+        rpcids = url_rpcids(response.url)
+        if rpcids and not any(rid in _EXPORT_RPCIDS for rid in rpcids):
+            return
         try:
             text = await response.text()
         except Exception as exc:  # noqa: BLE001 - evicted body (Network.getResponseBody)
@@ -214,13 +216,12 @@ def _export_refusal_listener(
             if err.rpcid in _EXPORT_RPCIDS:
                 settle_exception(
                     failed,
-                    WireFormatError(
-                        detail=(
+                    _bad_export(
+                        (
                             f"Video export RPC {err.rpcid} refused: code={err.code} "
                             f"reasons={err.reasons}"
                         ),
-                        route="video_upscale",
-                        remediation_hint=_export_hint(scale_norm),
+                        scale_norm,
                     ),
                 )
 
@@ -263,9 +264,18 @@ async def _await_capture(
 
 
 def _bad_export(detail: str, scale_norm: str) -> WireFormatError:
-    return WireFormatError(
-        detail=detail, route="video_upscale", remediation_hint=_export_hint(scale_norm)
+    outcome = upscale_failure_outcome(scale_norm)
+    err = WireFormatError(
+        detail=detail,
+        route="video_upscale",
+        remediation_hint=_export_hint(scale_norm),
+        charged=outcome.get("charged"),
     )
+    if "next_action" in outcome:
+        err.next_action = outcome["next_action"]
+    if scale_norm == "4k":
+        err.retryable = False
+    return err
 
 
 def _decode_export(b64_data: str, scale_norm: str) -> bytes:

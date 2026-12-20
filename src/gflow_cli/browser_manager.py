@@ -126,8 +126,11 @@ def _find_chrome_binary() -> str:
         platform_paths = [
             Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
             Path("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
-            Path(local_app_data or "") / "Google" / "Chrome" / "Application" / "chrome.exe",
         ]
+        if local_app_data:
+            platform_paths.append(
+                Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            )
     elif sys.platform == "darwin":
         platform_paths = [
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -178,8 +181,11 @@ def is_playwright_chrome_channel_available() -> bool:
         chrome_paths: list[Path] = [
             Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
             Path("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
-            Path(local_app_data or "") / "Google" / "Chrome" / "Application" / "chrome.exe",
         ]
+        if local_app_data:
+            chrome_paths.append(
+                Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            )
     elif sys.platform == "darwin":
         chrome_paths = [
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -375,7 +381,10 @@ def channel_for_profile(profile_dir: Path) -> str | None:
     marker = profile_dir / ".gflow_browser_strategy"
     if not marker.exists():
         return None
-    strategy = marker.read_text(encoding="utf-8").strip()
+    try:
+        strategy = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
     if strategy != "chrome":
         return None
     if is_playwright_chrome_channel_available():

@@ -134,13 +134,24 @@ async def refreshed_from_picker(
         grid = {ref.name: str(await page.evaluate(grid_js, ref.name) or "") for ref in refs}
         if not any(grid.values()):
             return None
+        from gflow_cli.api.transports._mc_mention_wait import (  # noqa: PLC0415
+            _PICKER_OPEN_JS,  # pyright: ignore[reportPrivateUsage]
+            _poll,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        async def _picker_open() -> bool:
+            return bool(await page.evaluate(_PICKER_OPEN_JS, [mc.PICKER, mc.PICKER_OPTION]))
+
+        async def _picker_closed() -> bool:
+            return not await page.evaluate(_PICKER_OPEN_JS, [mc.PICKER, mc.PICKER_OPTION])
+
         await composer._caret_to_end(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         await page.keyboard.type("@", delay=120)
-        await page.wait_for_timeout(2200)
+        await _poll(page, _picker_open, budget_ms=2200, what="caption_picker")
         pairs = await page.evaluate(OPTION_PAIRS_JS, mc.PICKER_OPTION)
         captions = {str(token): str(title) for token, title in pairs}
         await page.keyboard.press("Escape")
-        await page.wait_for_timeout(800)
+        await _poll(page, _picker_closed, budget_ms=800, what="caption_picker_close")
     except Exception:  # noqa: BLE001 - a failed look must not cost the reload that follows
         log.warning("migrated.caption_lookup_failed")
         return refs

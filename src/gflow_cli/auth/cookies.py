@@ -15,6 +15,7 @@ from gflow_cli.browser_manager import (
     browser_proxy_kwargs,
     channel_for_profile,
     disable_features_args,
+    ensure_profile_engine_compatible,
     profile_in_use_error,
 )
 from gflow_cli.config import BrowserEngine, get_settings
@@ -177,24 +178,29 @@ async def _get_chrome_cookies_playwright(profile_dir: Path) -> ChromeCookieSnaps
     # the OUTER context so it releases only after the driver stops (inner
     # async_playwright exits first). Contention -> ProfileLockedError before the
     # headless Chrome launches.
-    async with ProfileLease(profile_dir), async_playwright() as pw:
-        try:
-            ctx = await pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel=channel,
-                headless=True,
-                args=["--password-store=basic", *disable_features_args(BrowserEngine.PLAYWRIGHT)],
-                **browser_proxy_kwargs(get_settings().browser_proxy),
-            )
-        except Exception as exc:
-            if (in_use := profile_in_use_error(exc, profile_dir)) is not None:
-                raise in_use from exc  # the user's own Chrome holds it (#1059)
-            raise
-        try:
-            all_cookies = await ctx.cookies()
-            flow_cookies = await ctx.cookies([_FLOW_COOKIE_URL])
-        finally:
-            await ctx.close()
+    async with ProfileLease(profile_dir):
+        ensure_profile_engine_compatible(profile_dir, channel)
+        async with async_playwright() as pw:
+            try:
+                ctx = await pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_dir),
+                    channel=channel,
+                    headless=True,
+                    args=[
+                        "--password-store=basic",
+                        *disable_features_args(BrowserEngine.PLAYWRIGHT),
+                    ],
+                    **browser_proxy_kwargs(get_settings().browser_proxy),
+                )
+            except Exception as exc:
+                if (in_use := profile_in_use_error(exc, profile_dir)) is not None:
+                    raise in_use from exc  # the user's own Chrome holds it (#1059)
+                raise
+            try:
+                all_cookies = await ctx.cookies()
+                flow_cookies = await ctx.cookies([_FLOW_COOKIE_URL])
+            finally:
+                await ctx.close()
 
     # #222: derive the flow cookies from the FULL jar (domain-filtered), NOT from
     # ctx.cookies([_FLOW_COOKIE_URL]) — that URL filter only returns cookies whose
