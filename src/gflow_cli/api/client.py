@@ -642,13 +642,16 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
     async def __aexit__(self, *exc: object) -> None:
         # _close_browser_resources is fully guarded internally and always resets
         # the pool fields (even if context.close raises), so the client is left
-        # in a clean state without a separate finally block here.
-        await self._close_browser_resources()
-        if self._owns_transport and self.transport is not None:
-            try:
-                await self.transport.teardown()
-            except Exception:
-                logger.warning("transport_teardown_error", exc_info=True)
+        # in a clean state. Use try/finally so a CancelledError re-raised after
+        # browser teardown still runs transport teardown.
+        try:
+            await self._close_browser_resources()
+        finally:
+            if self._owns_transport and self.transport is not None:
+                try:
+                    await self.transport.teardown()
+                except Exception:
+                    logger.warning("transport_teardown_error", exc_info=True)
 
     async def _close_browser_resources(self) -> None:
         """Close the BrowserContext and stop the Playwright driver, best-effort.

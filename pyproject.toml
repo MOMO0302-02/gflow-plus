@@ -1,6 +1,6 @@
 [project]
 name = "gflow-plus"
-version = "1.14.1"
+version = "1.14.2"
 description = "MCP server and CLI for Google Flow: generate Veo 3.1 and Omni video and Nano Banana and Imagen images from Claude, Cursor, Codex or the terminal."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -237,6 +237,7 @@ pythonVersion = "3.11"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 # Pin pytest's tmp_path basetemp under the repo's gitignored tmp/ dir so
 # tests never pollute the project root (or other CWDs) with pytest-of-<user>/
 # fixtures.  Without this, pytest falls back to `tempfile.gettempdir()` which

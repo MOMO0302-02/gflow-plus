@@ -29,6 +29,7 @@ import secrets
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from enum import StrEnum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -109,7 +110,20 @@ Tokens = _Tokens
 _tokens: dict[Path, _Tokens] = {}
 _signed_out: dict[Path, WireFallbackReason] = {}
 _throttled: dict[Path, tuple[float, int]] = {}
-_locks: dict[Path, asyncio.Lock] = {}
+_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _profile_lock(profile_dir: Path) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    per_loop = _locks.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _locks[loop] = per_loop
+    return per_loop.setdefault(profile_dir, asyncio.Lock())
+
+
 _clock = time.monotonic
 _reqid = 1000 + secrets.randbelow(9000)  # the app's own counter starts at a random 4 digits
 
@@ -181,7 +195,8 @@ def _check(response: httpx.Response, profile_dir: Path, *, rpcid: str = "nzlxg")
         _signed_out[profile_dir] = WireFallbackReason.HTTP_401
         raise WireReadUnavailable(WireFallbackReason.HTTP_401)
     if status in (429, 503):
-        window = parse_retry_after(response) or _THROTTLE_DEFAULT_S
+        parsed_wait = parse_retry_after(response)
+        window = _THROTTLE_DEFAULT_S if parsed_wait is None or parsed_wait <= 0 else parsed_wait
         if rpcid == "pGCYOe":
             raise RateLimitError(
                 f"HTTP {status}",
@@ -246,9 +261,13 @@ user_agent = _user_agent
 
 
 async def _shell_tokens(
-    client: httpx.AsyncClient, profile_dir: Path, headers: dict[str, str]
+    client: httpx.AsyncClient,
+    profile_dir: Path,
+    headers: dict[str, str],
+    *,
+    rpcid: str = "nzlxg",
 ) -> _Tokens:
-    async with _locks.setdefault(profile_dir, asyncio.Lock()):  # single flight per profile
+    async with _profile_lock(profile_dir):  # single flight per profile per event loop
         _gate(profile_dir)  # a read that held the lock may just have closed the door
         if (cached := _tokens.get(profile_dir)) is not None:
             return cached
@@ -262,7 +281,7 @@ async def _shell_tokens(
             "sec-fetch-user": "?1",
         }
         response = await _send(client, client.build_request("GET", f"{_ORIGIN}/", headers=nav))
-        _check(response, profile_dir)
+        _check(response, profile_dir, rpcid=rpcid)
         if not (at := _wiz(response.text, "SNlM0e")):
             _signed_out[profile_dir] = WireFallbackReason.SIGNED_OUT_SHELL
             raise WireReadUnavailable(WireFallbackReason.SIGNED_OUT_SHELL)
@@ -347,7 +366,7 @@ async def _execute_direct_rpc(
                 cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
             ) as client,
         ):
-            tokens = await _shell_tokens(client, profile_dir, headers)
+            tokens = await _shell_tokens(client, profile_dir, headers, rpcid=rpcid)
             _gate(profile_dir)  # another read's POST may have been throttled meanwhile
             response = await _send(client, _rpc_request(rpcid, tokens, headers, payload=payload))
             _check(response, profile_dir, rpcid=rpcid)

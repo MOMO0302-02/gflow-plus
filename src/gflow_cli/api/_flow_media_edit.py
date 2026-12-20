@@ -311,6 +311,7 @@ class MediaEditSurface(GenerationSurface):
                 build_upsample_image_body(req, session_id=session_id),
                 route_name="upsampleImage",
                 billed=True,
+                timeout=120_000,
             )
         except WafRejectionError as exc:
             # A 403 on a 4K request is almost certainly the Ultra-tier gate, not a

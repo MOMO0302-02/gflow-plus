@@ -816,6 +816,7 @@ class FlowSession:
         content_type: str = _AISANDBOX_CONTENT_TYPE,
         route_name: str | None = None,
         billed: bool = False,
+        timeout: float | None = None,
     ) -> Any:
         """POST a JSON body with retry + typed-error classification.
 
@@ -854,8 +855,11 @@ class FlowSession:
                         url=url,
                         headers=_redact_headers_for_log(headers),
                     )
+                post_kwargs: dict[str, Any] = {"data": body_str, "headers": headers}
+                if timeout is not None:
+                    post_kwargs["timeout"] = timeout
                 try:
-                    return await page.request.post(url, data=body_str, headers=headers)
+                    return await page.request.post(url, **post_kwargs)
                 except retryable_engine_errors() as exc:
                     if not billed:
                         raise
