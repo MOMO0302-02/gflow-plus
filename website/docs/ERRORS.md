@@ -227,9 +227,12 @@ uses it for "findings present".
 | `https://gflow-cli.dev/errors/extend-unavailable` | `ExtendUnavailableError` | 35 | `no` | `none` |
 | `https://gflow-cli.dev/errors/flow-host-migrated` | `FlowHostMigratedError` | 36 | `no` | `none` |
 | `https://gflow-cli.dev/errors/insufficient-credits` | `InsufficientCreditsError` | 37 | `no` | `wait` |
+| `https://gflow-cli.dev/errors/provider-credits` | `ProviderCreditsError` | 37 | `no` | `wait` |
 | `https://gflow-cli.dev/errors/flow-account-chooser` | `FlowAccountChooserError` | 38 | `no` | `reauth` |
 | `https://gflow-cli.dev/errors/flow-access-unavailable` | `FlowAccessUnavailableError` | 39 | `no` | `none` |
 | `https://gflow-cli.dev/errors/credit-cap-exceeded` | `CreditCapExceededError` | 45 | `no` | `fix_input` |
+| `https://gflow-cli.dev/errors/model-quota-reached` | `ModelQuotaReachedError` | 47 | `no` | `wait` |
+| `https://gflow-cli.dev/errors/model-access-denied` | `ModelAccessDeniedError` | 11 | `no` | `fix_input` |
 
 ### Envelopes built without an error class
 
