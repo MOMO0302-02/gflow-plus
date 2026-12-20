@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from gflow_cli.api.video import is_media_uuid
+from gflow_cli.config import get_settings
 from gflow_cli.mcp import tools as common
-from gflow_cli.mcp.out_file import OutFileParam
+from gflow_cli.mcp.out_file import OutFileParam, network_input_is_refused
 from gflow_cli.mcp.server import server
 from gflow_cli.services.video_captions import (
     caption_video,
@@ -36,6 +37,14 @@ def _result(result: Any) -> dict[str, Any]:
     return result_payload(result)
 
 
+def _reject_network_input(raw: str | None, label: str) -> dict[str, Any] | None:
+    if raw and not is_media_uuid(raw) and network_input_is_refused(raw, get_settings().output_dir):
+        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
+            "Invalid Input", f"{label} '{raw}' is a network path; use a local file."
+        )
+    return None
+
+
 @server.tool(
     name="gflow_video_transcribe",
     description=(
@@ -53,6 +62,8 @@ async def gflow_video_transcribe(
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Transcribe FILE and return the SRT path and timed segments."""
+    if (bad := _reject_network_input(file, "Video file")) is not None:
+        return bad
     resolved_profile = _profile(file, profile)
     if isinstance(resolved_profile, dict):
         return resolved_profile
@@ -82,6 +93,10 @@ async def gflow_video_captions(
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Burn SRT captions into FILE, optionally transcribing first."""
+    if (bad := _reject_network_input(file, "Video file")) is not None:
+        return bad
+    if (bad := _reject_network_input(srt, "SRT file")) is not None:
+        return bad
     resolved_profile = _profile(file, profile)
     if isinstance(resolved_profile, dict):
         return resolved_profile

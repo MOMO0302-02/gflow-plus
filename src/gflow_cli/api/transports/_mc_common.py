@@ -19,7 +19,7 @@ from uuid import uuid4
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from gflow_cli.api._engine import engine_timeout_errors
+from gflow_cli.api._engine import engine_timeout_errors, retryable_engine_errors
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.image import Aspect as ImageAspect
 from gflow_cli.api.image import Model as ImageModel
@@ -27,6 +27,12 @@ from gflow_cli.api.transports._common import (
     extract_project_id,
     raise_if_known_landing,
     safe_page_url,
+)
+from gflow_cli.api.transports._mc_refusal import (
+    _match_content_safety_reason as _match_content_safety_reason,
+)
+from gflow_cli.api.transports._mc_refusal import (
+    _submit_refusal as _submit_refusal,
 )
 from gflow_cli.api.transports.batchexecute import (
     GenerationRecord,
@@ -36,14 +42,11 @@ from gflow_cli.api.transports.batchexecute import (
 )
 from gflow_cli.api.video import Aspect, Mode, VideoModel
 from gflow_cli.errors import (
-    CONTENT_SAFETY_REASONS,
     ConfigurationError,
-    ContentPolicyError,
     InsufficientCreditsError,
     RpcResponseUnavailableError,
     TransportTimeoutError,
     UiSelectorDriftError,
-    WafRejectionError,
     WireFormatError,
 )
 
@@ -376,6 +379,7 @@ R2V_DURATION_S = 8
 #: A mention chip in the prompt document — how a reference is represented once
 #: attached. Its ``data-reference-type`` decides which wire slot carries the id.
 MENTION_CHIP = ".mention-chip"
+COMPOSER_CHIP_SELECTORS = f"{MENTION_CHIP}, button.chip-container"
 FRAME_PICKER_OPEN_S = 8.0
 #: The picker search is server-side (``UpteDb``) and a fresh upload is not always
 #: indexed by the first query: on 2026-09-05 a project holding 30+ assets missed it
@@ -932,62 +936,6 @@ async def _recover_images(
     return await _images_from_grid_tiles(page, request, fresh)
 
 
-def _match_content_safety_reason(reasons: tuple[str, ...]) -> str | None:
-    """Return the first ``CONTENT_SAFETY_REASONS`` token matched in *reasons*, or ``None``."""
-    for reason in reasons:
-        if reason in CONTENT_SAFETY_REASONS:
-            return reason
-    for reason in reasons:
-        for token in sorted(CONTENT_SAFETY_REASONS):
-            if token in reason:
-                return token
-    return None
-
-
-def _submit_refusal(
-    text: str, rpcids: tuple[str, ...]
-) -> WafRejectionError | ContentPolicyError | None:
-    """The typed refusal a submit reply states on the wire, or ``None``.
-
-    flow.google.com refuses a submit with HTTP 200 and an error envelope whose payload
-    is null, so ``parse_frames`` sees nothing and the run used to end as a video
-    timeout or an image "no frame" wire fault, while the grid showed "We noticed some
-    unusual activity". Measured 2026-09-27 (spike
-    2026-09-27-migrated-refusal-is-on-the-wire). Only REASONS decide: a bare status
-    is not a refusal, since the #723 entity submit Flow queued and ran replies ``[5]``.
-    """
-    for err in rpc_errors(text):
-        if err.rpcid not in rpcids:
-            continue
-        route = f"batchexecute:{err.rpcid}"
-        if err.reasons:
-            log.info("migrated.submit_refused", rpc=err.rpcid, code=err.code, reasons=err.reasons)
-        if UNUSUAL_ACTIVITY_REASON in err.reasons:
-            # Same class as the labs raise sites for the same reason, with no per-site
-            # override, so retryability is the class default there and here: a
-            # per-profile WAF score that decays (KNOWN_ISSUES).
-            return WafRejectionError(
-                detail=f"Flow refused the submit: {UNUSUAL_ACTIVITY_REASON} (gRPC {err.code})",
-                route=route,
-                remediation_hint=(
-                    "Flow's bot check scored this browser profile as unusual activity; "
-                    "the prompt is not the cause and nothing was charged. Wait a few "
-                    "hours before retrying on this profile, or use another profile. "
-                    "See KNOWN_ISSUES: PUBLIC_ERROR_UNUSUAL_ACTIVITY."
-                ),
-            )
-        # Same reason set the REST path maps to ContentPolicyError. Refused synchronously
-        # on the wire before generation, so nothing was charged.
-        safety = _match_content_safety_reason(err.reasons)
-        if safety is not None:
-            return ContentPolicyError(
-                detail=f"Flow refused the submit: {safety} (gRPC {err.code})",
-                route=route,
-                charged="no",
-            )
-    return None
-
-
 async def _raise_if_out_of_credits(page: Any) -> None:
     """Raise :class:`InsufficientCreditsError` when Flow has swapped the submit control
     for its insufficient-credits warning.
@@ -1009,9 +957,19 @@ async def _raise_if_out_of_credits(page: Any) -> None:
         )
 
 
+def url_rpcids(url: str) -> tuple[str, ...]:
+    """Every rpcid carried by a ``batchexecute`` URL's ``rpcids=`` query parameter (#1990)."""
+    m = re.search(r"[?&]rpcids=([^&#]+)", url)
+    if not m:
+        return ()
+    from urllib.parse import unquote
+
+    return tuple(r for r in unquote(m.group(1)).split(",") if r and r.isalnum())
+
+
 def url_rpcid(url: str) -> str | None:
-    m = re.search(r"[?&]rpcids=([A-Za-z0-9]+)", url)
-    return m.group(1) if m else None
+    ids = url_rpcids(url)
+    return ids[0] if ids else None
 
 
 def body_rpcid(body: str) -> str | None:
@@ -1124,13 +1082,8 @@ async def _project_snapshot(
             wait_until="domcontentloaded",
             timeout=45_000,
         )
-        field = await _wait_anchor(
-            probe,
-            PROJECT_TITLE_INPUT,
-            named="project title input",
-            requested=project_id,
-            at="migrated.rpc_readback",
-            timeout_s=15,
+        field = await _wait_title_input(
+            probe, requested=project_id, at="migrated.rpc_readback", timeout_s=15
         )
         deadline = time.monotonic() + 15.0
         while True:
@@ -1154,7 +1107,9 @@ async def _project_snapshot(
             # The upload's follow-up library write may finish after its response event.
             await probe.wait_for_timeout(1000)
             await probe.reload(wait_until="domcontentloaded", timeout=15_000)
-            await field.wait_for(state="visible", timeout=15_000)
+            field = await _wait_title_input(
+                probe, requested=project_id, at="migrated.rpc_readback", timeout_s=15
+            )
         return await field.input_value(), tiles
     finally:
         await probe.close()
@@ -1190,8 +1145,31 @@ def request_body(request: Any) -> str:
     return unquote_plus(body) if body else ""
 
 
+def body_without_prompt(body: str, prompt: str | None) -> str:
+    """The body with the typed prompt blanked, so a model key is read from the rest and
+    never from the prompt, which precedes it and can read like one (``veo_3 style``, #1596)."""
+    if not prompt:
+        return body
+    literals: dict[str, str] = {}
+    for ascii_only in (True, False):
+        value, delim = prompt, '"'
+        for _ in range(3):
+            escaped = json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+            for carried in (value, escaped):
+                literals[delim + carried + delim] = delim + delim
+            value, delim = escaped, json.dumps(delim)[1:-1]
+    for literal in sorted(literals, key=len, reverse=True):
+        if literal in body:
+            return body.replace(literal, literals[literal], 1)
+    return body
+
+
 def _i2v_body_problem(
-    body: str, rpcid: str, media_id: str, end_media_id: str | None = None
+    body: str,
+    rpcid: str,
+    media_id: str,
+    end_media_id: str | None = None,
+    prompt: str | None = None,
 ) -> str | None:
     """Why this submit body is NOT the image-to-video generation the user asked for,
     or ``None``. A t2v key means the chip was empty at submit time; a body without
@@ -1202,9 +1180,10 @@ def _i2v_body_problem(
             f"migrated host: the {rpcid} submit body could not be read, so the "
             "image-to-video request could not be confirmed before Flow acted on it"
         )
-    key = MODEL_KEY.search(body)
+    keyed = body_without_prompt(body, prompt)
+    key = MODEL_KEY.search(keyed)
     key_text = key.group(0) if key else "no model key"
-    if "_t2v_" in body or "_i2v_" not in body:
+    if "_t2v_" in keyed or "_i2v_" not in keyed:
         return (
             f"migrated host: the submit went out on {rpcid} with a text-to-video model key "
             f"({key_text}) for an image-to-video (i2v) request — the start frame was not "
@@ -1228,7 +1207,11 @@ def _i2v_body_problem(
 
 
 def _interpolation_body_problem(
-    body: str, rpcid: str, start_media_id: str | None, end_media_id: str | None
+    body: str,
+    rpcid: str,
+    start_media_id: str | None,
+    end_media_id: str | None,
+    prompt: str | None = None,
 ) -> str | None:
     """Why this submit body is NOT the start+end interpolation run, or ``None``.
 
@@ -1249,7 +1232,7 @@ def _interpolation_body_problem(
             "start+end interpolation request could not be confirmed before Flow "
             "acted on it"
         )
-    key = MODEL_KEY.search(body)
+    key = MODEL_KEY.search(body_without_prompt(body, prompt))
     key_text = key.group(0) if key else "no model key"
     # Interpolation keys differ per model: veo uses ``*_interpolation_*`` and omni
     # uses ``*_i2v_*s_first_last``. Both are MEASURED, not inferred —
@@ -1282,7 +1265,9 @@ def _interpolation_body_problem(
     return None
 
 
-def _r2v_body_problem(body: str, rpcid: str, media_ids: tuple[str, ...]) -> str | None:
+def _r2v_body_problem(
+    body: str, rpcid: str, media_ids: tuple[str, ...], prompt: str | None = None
+) -> str | None:
     """Why this submit body is NOT the references run the user asked for, or ``None``.
 
     The i2v twin of this check exists because a chip that was empty at submit time
@@ -1295,9 +1280,10 @@ def _r2v_body_problem(body: str, rpcid: str, media_ids: tuple[str, ...]) -> str 
             f"migrated host: the {rpcid} submit body could not be read, so the "
             "references could not be confirmed before Flow acted on it"
         )
-    key = MODEL_KEY.search(body)
+    keyed = body_without_prompt(body, prompt)
+    key = MODEL_KEY.search(keyed)
     key_text = key.group(0) if key else "no model key"
-    if "_r2v_" not in body:
+    if "_r2v_" not in keyed:
         # A duration segment in a t2v key is the measured cause, not a guess: below
         # R2V_DURATION_S this host flattens the mention chips to plain prompt text and
         # submits t2v. Say so — "no reference was bound" alone sent the first reporter
@@ -1428,6 +1414,7 @@ def _submit_body_problem(
     expect_end_media_id: str | None,
     expect_reference_ids: tuple[str, ...],
     expect_video_ref_ids: tuple[str, ...] = (),
+    prompt: str | None = None,
 ) -> str | None:
     """Why this video submit body is not the run asked for, or ``None``. No side effects:
     the route guard and the request observer both call it on the same request."""
@@ -1436,7 +1423,9 @@ def _submit_body_problem(
         # carries only record ids, not the prompt or reference payload (#2109).
         return None
     if rpcid == INTERPOLATION_SUBMIT_RPC:
-        return _interpolation_body_problem(body, rpcid, expect_media_id, expect_end_media_id)
+        return _interpolation_body_problem(
+            body, rpcid, expect_media_id, expect_end_media_id, prompt=prompt
+        )
     if expect_video_ref_ids:
         from gflow_cli.api.transports._mc_video_ref import (  # noqa: PLC0415
             video_ref_body_problem,
@@ -1444,9 +1433,11 @@ def _submit_body_problem(
 
         return video_ref_body_problem(body, rpcid, expect_video_ref_ids, expect_reference_ids)
     if expect_reference_ids:
-        return _r2v_body_problem(body, rpcid, expect_reference_ids)
+        return _r2v_body_problem(body, rpcid, expect_reference_ids, prompt=prompt)
     if expect_media_id is not None:
-        return _i2v_body_problem(body, rpcid, expect_media_id, end_media_id=expect_end_media_id)
+        return _i2v_body_problem(
+            body, rpcid, expect_media_id, end_media_id=expect_end_media_id, prompt=prompt
+        )
     return None
 
 
@@ -1552,6 +1543,8 @@ PROJECTS_TAB = "flow-home-page button[role='tab']:has(mat-icon:text-is('grid_vie
 PROJECTS_HOME_READY = f"{NEW_PROJECT_BUTTON}, {PROJECTS_TAB}"
 #: The project header's editable title.
 PROJECT_TITLE_INPUT = "flow-editable-text input"
+#: Collapsed left rail's expand toggle; matched by ``.google-symbols`` under any tag (#2145/#2179).
+SIDENAV_EXPAND = "button:has(.google-symbols:text-is('left_panel_open'))"
 #: `["projects/*", [null, [title]], …]` -> `[project_id, [title]]`
 CREATE_PROJECT_RPC = "jHPbke"
 #: `["projects/<id>", [title], [["project_title"]], …]` -> `[title]`
@@ -1570,6 +1563,8 @@ PAGE_RPC_TIMEOUT_S = 120.0
 ANCHOR_TIMEOUT_S = 30.0
 #: The least time given to Flow's navigation to a new project after its reply was lost.
 NAVIGATION_GRACE_S = 5.0
+#: Grace given to the visible title input when the rail toggle paints first on an open rail (#2145).
+SIDENAV_TITLE_GRACE_S = 1.0
 
 
 def _write_outcome_unknown(
@@ -1597,20 +1592,76 @@ async def select_projects_tab(page: Page, *, timeout_s: float) -> None:
 
 
 async def _wait_anchor(
-    page: Page, selector: str, *, named: str, requested: str, at: str, timeout_s: float
+    page: Page,
+    selector: str,
+    *,
+    named: str,
+    requested: str,
+    at: str,
+    timeout_s: float,
+    budget_s: float | None = None,
 ) -> Any:
     locator = page.locator(selector).first
     try:
         await locator.wait_for(state="visible", timeout=int(timeout_s * 1000))
-    except PlaywrightTimeoutError as e:
+    except (PlaywrightTimeoutError, *engine_timeout_errors()) as e:
         await raise_if_known_landing(page, requested=requested, at=at)
+        shown = timeout_s if budget_s is None else budget_s
+        window = f"{shown:.0f}s" if shown >= 1 else f"{max(shown, 0.01):.2g}s"
         raise UiSelectorDriftError(
             detail=(
                 f"migrated host: the {named} ({selector}) did not become visible within "
-                f"{timeout_s:.0f}s on {safe_page_url(page.url)} (host=migrated)"
+                f"{window} on {safe_page_url(page.url)} (host=migrated)"
             ),
         ) from e
     return locator
+
+
+async def _wait_title_input(page: Page, *, requested: str, at: str, timeout_s: float) -> Any:
+    """The project header's title input, opening a collapsed left rail first (#2145/#2179)."""
+    named = "project title input"
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    await _wait_anchor(
+        page,
+        f"{PROJECT_TITLE_INPUT}:visible, {SIDENAV_EXPAND}:visible",
+        named=named,
+        requested=requested,
+        at=at,
+        timeout_s=timeout_s,
+    )
+    if not await page.locator(f"{PROJECT_TITLE_INPUT}:visible").count():
+        grace = min(SIDENAV_TITLE_GRACE_S, deadline - loop.time())
+        if grace > 0:
+            try:
+                locator = page.locator(f"{PROJECT_TITLE_INPUT}:visible").first
+                await locator.wait_for(state="visible", timeout=max(1, int(grace * 1000)))
+                return locator
+            except (PlaywrightTimeoutError, *engine_timeout_errors()):
+                pass
+        remaining = deadline - loop.time()
+        if remaining > 0:
+            try:
+                # No ``.first``: Playwright strict mode refuses clicking when 2+ toggles exist.
+                await page.locator(f"{SIDENAV_EXPAND}:visible").click(
+                    timeout=max(1, int(remaining * 1000))
+                )
+                log.info("migrated.sidenav_expanded", at=at, issue_ref="#2145")
+            except (PlaywrightTimeoutError, *engine_timeout_errors()):
+                pass
+            except retryable_engine_errors() as exc:
+                if "strict mode violation" not in str(exc):
+                    raise
+                log.warning("migrated.sidenav_toggle_ambiguous", at=at)
+    return await _wait_anchor(
+        page,
+        f"{PROJECT_TITLE_INPUT}:visible",
+        named=named,
+        requested=requested,
+        at=at,
+        timeout_s=max(0.01, deadline - loop.time()),
+        budget_s=timeout_s,
+    )
 
 
 def _navigated_project_id(url: str, before: str) -> str | None:
@@ -1743,10 +1794,11 @@ async def rpc_reply(
 
 
 class SubmitWatch:
-    """While open, notes whether any generation submit request left the page (#1320).
+    """While open, notes whether any generation submit request left the page (#1320/#2018).
 
     A pre-submit region types into the composer; a stray Enter there can submit. The
-    region's ``charged: no`` claim is withheld once this has seen a submit."""
+    region's ``charged: no`` claim is withheld once this has seen a submit, and
+    :meth:`close_before_click` refuses gflow's own Create click so Flow cannot bill twice."""
 
     _RPCS = frozenset((*SUBMIT_RPCS, IMAGE_SUBMIT_RPC))
 
@@ -1754,26 +1806,65 @@ class SubmitWatch:
         self._page = page
         self._rpcs = rpcs
         self._seen = False
+        self._agent_sent = False
+        self._batch_sent = False
+        self._listening = False
 
     def _on_request(self, request: Any) -> None:
-        if self._seen:
-            return
         url = str(getattr(request, "url", ""))
-        if (
-            "batchexecute" in url
-            and (url_rpcid(url) or body_rpcid(request_body(request))) in self._rpcs
-        ):
-            self._seen = True
-            return
         if DIRECT_COMMAND_SUBMIT_RPC in self._rpcs and DIRECT_COMMAND_CHANNEL_FRAGMENT in url:
             self._seen = True
+            if str(getattr(request, "method", "POST")).upper() != "GET":
+                self._agent_sent = True
+            return
+        if (
+            not self._batch_sent
+            and "batchexecute" in url
+            and (rpcid := (url_rpcid(url) or body_rpcid(request_body(request)))) in self._rpcs
+        ):
+            self._seen = True
+            # Classic pages also fetch records via bOKtO; withhold `no`, never refuse click.
+            self._batch_sent = rpcid != DIRECT_COMMAND_SUBMIT_RPC
+
+    def agent_sent(self) -> bool:
+        """True when a non-GET send left over the agent WebChannel."""
+        return self._agent_sent
 
     def seen(self) -> bool:
         return self._seen
 
+    def close(self) -> None:
+        """Stop listening before gflow's own click (idempotent)."""
+        if self._listening:
+            self._listening = False
+            self._page.remove_listener("request", self._on_request)
+
+    def close_before_click(self, *, direct_command: bool) -> None:
+        """Close, then refuse gflow's own click if a submit already left (#2018/#2152)."""
+        self.close()
+        if self._batch_sent or (direct_command and self._agent_sent):
+            err = UiSelectorDriftError(
+                detail=(
+                    "migrated host: a generation submit left the page while the prompt was "
+                    "composed (e.g. a stray Enter); gflow did not click Create, so Flow may run "
+                    "that submit alone - check the project before retrying"
+                ),
+                charged="maybe",
+                next_action="reconcile",
+                retryable=False,
+                remediation_hint=(
+                    "A submit already left while the prompt was composed, so Flow may have made "
+                    "and billed this generation. Open the project in Flow and check before "
+                    "re-running: a re-run may bill again."
+                ),
+            )
+            raise err
+
     def __enter__(self) -> SubmitWatch:
-        self._page.on("request", self._on_request)
+        if not self._listening:
+            self._listening = True
+            self._page.on("request", self._on_request)
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self._page.remove_listener("request", self._on_request)
+        self.close()

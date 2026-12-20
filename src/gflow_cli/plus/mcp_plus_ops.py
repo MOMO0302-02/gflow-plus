@@ -35,8 +35,9 @@ _UpscaleScale = Annotated[
     str | None,
     Field(
         description=(
-            "Target scale: '2k' or '4k' for images (default '2k', free); "
-            "'1080p', '720p', '270p' (GIF, free) or '4k' (Ultra, billed) for videos."
+            "Target scale: '2k', '4k', or '8k' for images (default '2k'; 4k/8k are Ultra-only "
+            "and may spend credits); '1080p', '720p', '270p' (GIF, free) or '4k' (Ultra, billed) "
+            "for videos."
         )
     ),
 ]
@@ -250,7 +251,8 @@ async def _set_pool_profile_proxy(
         "Submit a non-blocking image or video upscale job into the multi-account pool and "
         "return immediately with a job_id (avoids 50s MCP timeouts). Automatically routes to "
         "the account that owns media_id via the local catalog and reuses its warm browser. "
-        "Image upscale (2k/4k) and video 1080p/720p/270p are free; video 4k spends Ultra credits. "
+        "Image upscale 2k and video 1080p/720p/270p are free; image 4k/8k and video 4k are "
+        "Ultra-only and may spend credits. "
         "out_file and out_dir, if given, must resolve inside the configured output directory "
         "(GFLOW_CLI_OUTPUT_DIR)."
     ),

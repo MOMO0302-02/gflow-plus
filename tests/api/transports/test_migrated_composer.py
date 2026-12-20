@@ -4570,8 +4570,10 @@ async def test_a_finished_clip_with_no_url_is_read_from_its_own_route(
 
     asked: dict[str, str] = {}
 
-    async def read_clip(_page: Any, *, project_id: str, media_id: str) -> tuple[str, bytes]:
-        asked.update(project_id=project_id, media_id=media_id)
+    async def read_clip(
+        _page: Any, *, project_id: str, media_id: str, workflow_id: str | None = None
+    ) -> tuple[str, bytes]:
+        asked.update(project_id=project_id, media_id=media_id, workflow_id=workflow_id or "")
         return WF_OURS, b"\0\0\0\0ftypmp42"
 
     monkeypatch.setattr(migrated_recover, "read_clip", read_clip)
@@ -4585,7 +4587,7 @@ async def test_a_finished_clip_with_no_url_is_read_from_its_own_route(
     path = await MigratedComposer().download(FakePage(), record, save)
 
     assert path == tmp_path / f"{MEDIA_OURS}.mp4"
-    assert asked == {"project_id": PROJ_UUID, "media_id": MEDIA_OURS}
+    assert asked == {"project_id": PROJ_UUID, "media_id": MEDIA_OURS, "workflow_id": WF_OURS}
     assert saved[MEDIA_OURS][4:8] == b"ftyp"
 
 
@@ -4605,7 +4607,9 @@ async def test_a_billed_clip_that_cannot_be_read_says_recover_it_never_re_run(
     from gflow_cli.api.transports.batchexecute import GenerationRecord
     from gflow_cli.api.transports.migrated_composer import MigratedComposer
 
-    async def read_clip(_page: Any, *, project_id: str, media_id: str) -> tuple[str, bytes]:
+    async def read_clip(
+        _page: Any, *, project_id: str, media_id: str, workflow_id: str | None = None
+    ) -> tuple[str, bytes]:
         raise failure
 
     monkeypatch.setattr(migrated_recover, "read_clip", read_clip)

@@ -120,8 +120,12 @@ class MediaMixin:
 
         for attempt in range(1, _CLIP_READ_ATTEMPTS + 1):
             try:
+                # The run's own workflow: an extended clip also lists its older versions (#1352).
                 _, body = await migrated_recover.read_clip(
-                    page, project_id=record.project_id, media_id=record.media_id
+                    page,
+                    project_id=record.project_id,
+                    media_id=record.media_id,
+                    workflow_id=record.workflow_id,
                 )
                 return body
             except (GFlowError, PlaywrightError, TimeoutError) as exc:

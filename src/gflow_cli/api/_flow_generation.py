@@ -27,6 +27,7 @@ from gflow_cli.api.dto import (
     GenerationCheckpoint,
     GenerationCheckpointObserver,
 )
+from gflow_cli.api.image import MODEL_LABELS
 from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.recaptcha import TokenMinter
 from gflow_cli.api.transports._common import (
@@ -44,6 +45,7 @@ from gflow_cli.errors import (
     ContentPolicyError,
     FlowApiError,
     FlowHostMigratedError,
+    ModelQuotaReachedError,
     NetworkError,
     TransportTimeoutError,
     WireFormatError,
@@ -189,12 +191,17 @@ class GenerationSurface(WorkspaceSurface):
         finally:
             self._checkin_page(page)
 
-    async def download(self, name_or_url: str, out_path: Path) -> Path:
+    async def download(
+        self, name_or_url: str, out_path: Path, *, check_final_host: bool = False
+    ) -> Path:
         """Download an asset (image or video) to `out_path`. Returns out_path.
 
         Retries 5xx (transient CDN hiccups) via the tenacity layer. 429 from
         Google's CDN on signed URLs is rare-to-impossible in practice but the
         retry predicate handles it uniformly if it ever happens.
+
+        ``check_final_host`` refuses a response whose redirects ended off Google's
+        download hosts (SSRF guard, as in :meth:`download_image`).
         """
         url = (
             name_or_url
@@ -212,6 +219,8 @@ class GenerationSurface(WorkspaceSurface):
                 self._checkin_page(page)
 
         resp = await self._run_with_retry(attempt, route=route)
+        if check_final_host:
+            _validate_fife_final_url(str(resp.url))
         # Strip query string before logging — signed CDN URLs carry
         # bearer-style tokens (Signature=, Expires=) that must not
         # leak via str(exc) or log lines. See docs/SECURITY.md.
@@ -553,6 +562,9 @@ class GenerationSurface(WorkspaceSurface):
                 request=req_with_token,
                 **extra_kw,
             )
+        except ModelQuotaReachedError as exc:
+            exc.with_model(MODEL_LABELS.get(req.model, req.model.value))
+            raise
         except (NetworkError, TransportTimeoutError, *retryable_engine_errors()) as exc:
             if page_owned:
                 raise

@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import re
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -55,6 +56,7 @@ from gflow_cli.api.transports.batchexecute import (
     parse_frames,
     rpc_errors,
 )
+from gflow_cli.api.video import is_media_uuid
 from gflow_cli.data.redaction import scrub_secrets
 from gflow_cli.errors import (
     BrowserSessionClosedError,
@@ -115,7 +117,7 @@ VOICE_SHOWN_WAIT_S = 5.0
 _POLL_S = 0.25
 _REREAD_S = 8.0
 
-_CHARACTERS, _VOICES = 5, 3
+_MEDIA, _CHARACTERS, _VOICES = 2, 5, 3
 _CHARACTER_AT = "migrated.character"
 _CREATE_REPLY_LOST = "migrated.character_create_reply_lost"
 _CHARACTER_ROUTE = re.compile(
@@ -127,6 +129,8 @@ _CHARACTER_ROUTE = re.compile(
 class ProjectRead:
     characters: tuple[Character, ...]
     voices: tuple[Voice, ...]
+    #: Media UUID -> its authorized HTTPS URL, from slot 2 (#1940).
+    media_urls: dict[str, str] = dc_field(default_factory=dict[str, str])
 
 
 def _drift(payload: object, what: str, rpcid: str = PROJECT_READ_RPC) -> WireFormatError:
@@ -248,6 +252,19 @@ def _matches_project(payload: object, project_id: str) -> bool:
     return not projects or project_id in projects
 
 
+def _media_urls(media_items: object) -> dict[str, str]:
+    """Slot 2 media records ``[media id, project id, wf id, _, _, [ts, ..., url, ...]]`` (#1940)."""
+    out: dict[str, str] = {}
+    for raw in _list(media_items) or []:
+        rec = _list(raw) or []
+        media_id = _str(rec[0]) if rec else None
+        detail = (_list(rec[5]) if len(rec) > 5 else None) or []
+        url = _str(detail[5]) if len(detail) > 5 else None
+        if media_id and url and is_media_uuid(media_id) and url.startswith("https://"):
+            out[media_id] = url
+    return out
+
+
 def parse_project_read(payload: object, *, project_id: str | None = None) -> ProjectRead:
     """Parse a decoded ``Zzl0ze`` reply into characters and live voices.
 
@@ -267,7 +284,11 @@ def parse_project_read(payload: object, *, project_id: str | None = None) -> Pro
         and (project_id is None or char.project_id == project_id)
     )
     voices = tuple(v for e in _list(top[_VOICES]) or [] if (v := _voice(e)) is not None)
-    return ProjectRead(characters=characters, voices=voices)
+    return ProjectRead(
+        characters=characters,
+        voices=voices,
+        media_urls=_media_urls(top[_MEDIA]),
+    )
 
 
 async def read_project(

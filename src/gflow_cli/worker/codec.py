@@ -245,24 +245,35 @@ def build_image_request(payload: dict[str, Any]) -> GenerateImageRequest:
     )
 
 
-def retirement_warnings(task: QueueTask) -> dict[str, Any]:
-    """#1375: ``{"warnings": [...]}`` for a video task on a model Flow is retiring, else ``{}``.
+def _result_check_warnings(task: QueueTask) -> list[dict[str, Any]]:
+    """#1534: saved-file checks written into the task's completion checkpoint."""
+    checkpoint: object = task.checkpoint
+    found = (
+        cast("dict[str, object]", checkpoint).get("result_warnings")
+        if isinstance(checkpoint, dict)
+        else None
+    )
+    if not isinstance(found, list):
+        return []
+    return [cast("dict[str, Any]", w) for w in cast("list[object]", found) if isinstance(w, dict)]
 
-    Read from the queued payload's ``model``, the value the worker generated with, so the MCP
-    ``wait=true`` reply and ``tasks/get`` say the same thing.
-    """
+
+def retirement_warnings(task: QueueTask) -> dict[str, Any]:
+    """``{"warnings": [...]}`` for retiring video models (#1375) and image checks (#1534)."""
+    warnings: list[dict[str, Any]] = []
     alias = task.payload.get("model") if task.task_type in _VIDEO_TASK_TYPES else None
-    if not isinstance(alias, str):  # absent, or a hand-edited row; the reply must still go out
-        return {}
-    try:
-        model = VideoModel.from_cli(alias) if alias else None
-    except ValueError:  # a row an older gflow queued; the reply must still go out
-        return {}
-    when = retires_on(model) if model else None
-    if model is None or when is None:
-        return {}
-    warning = {"type": "model_retiring", "model": model.value, "retires_on": when.isoformat()}
-    return {"warnings": [warning]}
+    if isinstance(alias, str) and alias:
+        try:
+            model = VideoModel.from_cli(alias)
+        except ValueError:
+            model = None
+        when = retires_on(model) if model else None
+        if model is not None and when is not None:
+            warnings.append(
+                {"type": "model_retiring", "model": model.value, "retires_on": when.isoformat()}
+            )
+    warnings.extend(_result_check_warnings(task))
+    return {"warnings": warnings} if warnings else {}
 
 
 def build_video_request(payload: dict[str, Any]) -> GenerateVideoRequest:

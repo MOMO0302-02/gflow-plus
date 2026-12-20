@@ -5,15 +5,48 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import unicodedata
 import weakref
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 
+from gflow_cli.errors import UiSelectorDriftError
+
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from playwright.async_api import Page
 
 log = structlog.get_logger(__name__)
+
+#: Read a ProseMirror prompt box's own text without touching attached mention/media chips.
+#: Queries live DOM so ancestor-scoped chip selectors stay intact and preserves block/`<br>`
+#: newlines (#1939/#1958).
+PROMPT_TEXT_JS = r"""([sel, chips]) => {
+  const box = document.querySelector(sel);
+  if (!box) return { found: false, text: null };
+  const skip = chips ? new Set(box.querySelectorAll(chips)) : null;
+  const blocks = new Set([
+    "P", "DIV", "LI", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6",
+  ]);
+  const lines = [];
+  let cur = "";
+  const flush = () => { if (cur !== "") { lines.push(cur); cur = ""; } };
+  const walk = (node) => {
+    if (skip && skip.has(node)) return;
+    if (node.nodeType === 3) { cur += node.nodeValue || ""; return; }
+    if (node.nodeType !== 1) return;
+    if (node.tagName === "BR") { lines.push(cur); cur = ""; return; }
+    const isBlock = blocks.has(node.tagName);
+    if (isBlock) flush();
+    for (const child of node.childNodes) walk(child);
+    if (isBlock) flush();
+  };
+  for (const child of box.childNodes) walk(child);
+  flush();
+  return { found: true, text: lines.join("\n") };
+}"""
 
 #: The close control of Flow's bonus-credit promo, which renders over the projects page
 #: after it settles (#1557). Never its claim or no-thanks buttons: either answers for
@@ -164,3 +197,92 @@ async def dismiss_late_overlays(page: Page) -> bool:
         except Exception as e:  # noqa: BLE001 - best-effort; click/gate still verifies state
             log.warning("migrated.overlay_dismiss_failed", selector=selector, error=str(e)[:200])
     return dismissed
+
+
+async def _read_prompt_state(
+    page: Page, selector: str, *, chip_selectors: str = ""
+) -> tuple[str, str | None]:
+    """Return ``("ok", text)``, ``("missing", None)``, or ``("unavailable", None)``."""
+    evaluate: Any = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return "unavailable", None
+    try:
+        raw: Any = await cast("Any", evaluate)(PROMPT_TEXT_JS, [selector, chip_selectors])
+    except TypeError:
+        return "unavailable", None
+    if isinstance(raw, dict) and "found" in raw:
+        data = cast("dict[str, Any]", raw)
+        if data["found"] is False:
+            return "missing", None
+        text: Any = data.get("text")
+        if data["found"] is True and isinstance(text, str):
+            return "ok", text
+    return "unavailable", None
+
+
+async def read_prompt_text(page: Page, selector: str, *, chip_selectors: str = "") -> str | None:
+    """Return raw text held by *selector* (chips excluded), or ``None`` when unreadable."""
+    state, text = await _read_prompt_state(page, selector, chip_selectors=chip_selectors)
+    return text if state == "ok" else None
+
+
+def normalize_prompt(text: str | None) -> str:
+    """Collapse whitespace and drop invisible format characters (zero-width spaces, joiners)."""
+    visible = "".join(c for c in (text or "") if unicodedata.category(c) != "Cf")
+    return " ".join(visible.split())
+
+
+def _prompt_drift(selector: str, state: str, held: str | None) -> UiSelectorDriftError:
+    where = (
+        "was not found in DOM" if state == "missing" else f"holds {normalize_prompt(held)[:80]!r}"
+    )
+    return UiSelectorDriftError(
+        detail=(
+            f"migrated host: prompt box ({selector}) {where} instead of "
+            "the requested prompt (host=migrated)"
+        ),
+    )
+
+
+async def insert_prompt_text(
+    page: Page,
+    prompt: str,
+    *,
+    selector: str,
+    chip_selectors: str = "",
+    caret_to_end_js: str | None = None,
+    refocus: Callable[[], Awaitable[None]] | None = None,
+    replace: bool = False,
+) -> None:
+    """Insert *prompt* and retype it once if a late overlay stole keyboard focus (#1939/#1958)."""
+    before = await read_prompt_text(page, selector, chip_selectors=chip_selectors)
+    expected = normalize_prompt(prompt if replace else f"{before or ''}{prompt}")
+    await page.keyboard.insert_text(prompt)
+    state, after = await _read_prompt_state(page, selector, chip_selectors=chip_selectors)
+    if state == "unavailable" or (state == "ok" and normalize_prompt(after) == expected):
+        return
+    if state == "missing" or (not replace and normalize_prompt(after) != normalize_prompt(before)):
+        raise _prompt_drift(selector, state, after)
+
+    dismissed = await dismiss_late_overlays(page)
+    if refocus is not None:
+        await refocus()
+    else:
+        await page.locator(selector).first.click(timeout=5000)
+    if replace:
+        await page.keyboard.press("ControlOrMeta+a")
+        await page.keyboard.press("Backspace")
+    if caret_to_end_js is not None:
+        await page.evaluate(caret_to_end_js, selector)
+    await page.keyboard.insert_text(prompt)
+
+    state, after = await _read_prompt_state(page, selector, chip_selectors=chip_selectors)
+    if state == "unavailable" or (state == "ok" and normalize_prompt(after) == expected):
+        log.info(
+            "migrated.prompt_typing_recovered",
+            selector=selector,
+            overlay_dismissed=dismissed,
+            issue_ref="#1939",
+        )
+        return
+    raise _prompt_drift(selector, state, after)

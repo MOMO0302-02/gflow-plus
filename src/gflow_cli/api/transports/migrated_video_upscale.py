@@ -46,6 +46,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 log = structlog.get_logger(__name__)
 
 _DEFAULT_TIMEOUT_S = 120.0
+_CAPTURE_POLL_INTERVAL_S: float = 1.0
 #: 4K video upscale on Flow Ultra measured ~97 s for a 4 s clip; longer 10-15 s clips need headroom.
 _4K_TIMEOUT_S = 360.0
 #: Flow renders the 270p GIF client-side, and the delay varies: measured 2026-10-07 the blob
@@ -235,7 +236,7 @@ async def _await_capture(
     while loop.time() < deadline:
         if failed.done():
             await failed  # re-raises the export refusal / unreadable reply
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(_CAPTURE_POLL_INTERVAL_S)
         b64_data: str | None = await page.evaluate("() => window._gflowCapturedBase64")
         if b64_data:
             return b64_data

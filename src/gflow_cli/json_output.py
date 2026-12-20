@@ -150,6 +150,7 @@ def image_result(
     images: list[GeneratedImage],
     saved_paths: list[Path],
     ref_count: int | None = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Complete result for a single-prompt ``image t2i`` / ``image i2i`` run.
 
@@ -184,6 +185,8 @@ def image_result(
     }
     if ref_count is not None:
         payload["ref_count"] = ref_count
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 

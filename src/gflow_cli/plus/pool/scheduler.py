@@ -95,6 +95,40 @@ class FailoverDecision:
     mark_credits_zero: bool = False
 
 
+def _classify_account_refusal(token: str, settings: PlusSettings) -> FailoverDecision | None:
+    """Classify uncharged account-level refusals (lock, quota, access, rate, credits, auth)."""
+    if any(k in token for k in _LOCK_ERROR_TOKENS):
+        return FailoverDecision(retry_other_profile=True, cooldown_s=0.0, cooldown_reason=None)
+    if "model-quota-reached" in token or "per_model_daily_quota_reached" in token:
+        return FailoverDecision(
+            retry_other_profile=True,
+            cooldown_s=settings.rate_limit_cooldown_s,
+            cooldown_reason="model_quota_reached",
+        )
+    if "model-access-denied" in token or "model_access_denied" in token:
+        return FailoverDecision(retry_other_profile=True, cooldown_s=0.0, cooldown_reason=None)
+    if any(k in token for k in _RATE_LIMIT_TOKENS) or has_http_status(token, 429):
+        return FailoverDecision(
+            retry_other_profile=True,
+            cooldown_s=settings.rate_limit_cooldown_s,
+            cooldown_reason="rate_limited",
+        )
+    if any(k in token for k in _CREDIT_ERROR_TOKENS):
+        return FailoverDecision(
+            retry_other_profile=True,
+            cooldown_s=settings.rate_limit_cooldown_s,
+            cooldown_reason="insufficient_credits",
+            mark_credits_zero="insufficient" in token,
+        )
+    if any(k in token for k in _AUTH_ERROR_TOKENS):
+        return FailoverDecision(
+            retry_other_profile=True,
+            cooldown_s=settings.auth_error_cooldown_s,
+            cooldown_reason="auth_required",
+        )
+    return None
+
+
 def classify_failover(
     outcome: ExecutionOutcome,
     settings: PlusSettings,
@@ -120,27 +154,8 @@ def classify_failover(
     if "credit-cap-exceeded" in token or "creditcapexceeded" in token:
         return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
-    if any(k in token for k in _LOCK_ERROR_TOKENS):
-        return FailoverDecision(retry_other_profile=True, cooldown_s=0.0, cooldown_reason=None)
-    if any(k in token for k in _RATE_LIMIT_TOKENS) or has_http_status(token, 429):
-        return FailoverDecision(
-            retry_other_profile=True,
-            cooldown_s=settings.rate_limit_cooldown_s,
-            cooldown_reason="rate_limited",
-        )
-    if any(k in token for k in _CREDIT_ERROR_TOKENS):
-        return FailoverDecision(
-            retry_other_profile=True,
-            cooldown_s=settings.rate_limit_cooldown_s,
-            cooldown_reason="insufficient_credits",
-            mark_credits_zero="insufficient" in token,
-        )
-    if any(k in token for k in _AUTH_ERROR_TOKENS):
-        return FailoverDecision(
-            retry_other_profile=True,
-            cooldown_s=settings.auth_error_cooldown_s,
-            cooldown_reason="auth_required",
-        )
+    if (account_decision := _classify_account_refusal(token, settings)) is not None:
+        return account_decision
     # The upload transport distinguishes an unanswered request from a blocked chooser or
     # a response with no media ID. Only the first is treated as a transient upload failure.
     sent_upload_timed_out = (
@@ -198,7 +213,88 @@ def _match_preferred(
     return next((item.profile for item in candidates if item.profile == preferred), None)
 
 
-class _LaneScheduler:
+class _LaneRoutingMixin:
+    """Proxy resolution, egress grouping, and sticky-project routing for lanes."""
+
+    _settings: PlusSettings
+    _store: PlusStateStore
+    _list_profiles: Callable[[], list[profile_store.ProfileMeta]]
+    _clock: Callable[[], float]
+
+    def resolve_profile_proxy(
+        self,
+        profile: str,
+        *,
+        account_state: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Return effective normalized proxy URL for ``profile`` (DB > env map > global)."""
+        st = account_state if account_state is not None else self._store.get_account_state(profile)
+        raw_db = st.get("proxy")
+        if isinstance(raw_db, str) and raw_db.strip():
+            return validate_browser_proxy_url(raw_db)
+        env_map = self._settings.parsed_profile_proxies()
+        if profile in env_map:
+            return env_map[profile]
+        return get_settings().browser_proxy
+
+    def egress_group(
+        self,
+        profile: str,
+        *,
+        account_state: dict[str, Any] | None = None,
+    ) -> str:
+        """Canonical egress group key shared by profiles leaving via the same IP/proxy."""
+        return self.resolve_profile_proxy(profile, account_state=account_state) or "direct"
+
+    def get_sticky_project(self, profile: str) -> str | None:
+        """Return the active non-expired, non-saturated sticky Flow project ID for ``profile``."""
+        if not self._settings.sticky_project or self._settings.sticky_project_ttl_s <= 0:
+            return None
+        st = self._store.get_account_state(profile)
+        pid = st.get("sticky_project_id")
+        updated = st.get("sticky_project_updated_at")
+        uses = int(st.get("sticky_project_uses") or 0)
+        if not isinstance(pid, str) or not pid.strip():
+            return None
+        if (
+            self._settings.sticky_project_max_uses > 0
+            and uses >= self._settings.sticky_project_max_uses
+        ):
+            return None
+        if isinstance(updated, (int, float)):
+            if (self._clock() - float(updated)) > self._settings.sticky_project_ttl_s:
+                return None
+        return pid.strip()
+
+    def _validate_profile_name(self, profile: str, *, allow_stored: bool = False) -> str:
+        """Ensure ``profile`` names a real discovered profile (or stored state when allowed)."""
+        cleaned = profile.strip()
+        if not cleaned:
+            msg = "profile name must not be empty"
+            raise ValueError(msg)
+        known = {meta.name for meta in self._list_profiles()}
+        if allow_stored:
+            known |= set(self._store.list_account_states())
+        if cleaned not in known:
+            available = ", ".join(sorted(known)) or "(none)"
+            msg = f"Unknown profile {cleaned!r} (available: {available})"
+            raise ValueError(msg)
+        return cleaned
+
+    def set_sticky_project(self, profile: str, project_id: str) -> None:
+        """Persist ``project_id`` as ``profile``'s sticky project."""
+        name = self._validate_profile_name(profile)
+        if not self._settings.sticky_project or not project_id.strip():
+            return
+        self._store.upsert_account_state(
+            name,
+            sticky_project_id=project_id.strip(),
+            sticky_project_updated_at=self._clock(),
+            sticky_project_uses=0,
+        )
+
+
+class _LaneScheduler(_LaneRoutingMixin):
     """Reserve execution lanes and pace browser starts and submissions."""
 
     def __init__(
@@ -282,31 +378,6 @@ class _LaneScheduler:
         else:
             self._busy_profiles.discard(profile)
             self._notify_state_changed()
-
-    def resolve_profile_proxy(
-        self,
-        profile: str,
-        *,
-        account_state: dict[str, Any] | None = None,
-    ) -> str | None:
-        """Return effective normalized proxy URL for ``profile`` (DB > env map > global)."""
-        st = account_state if account_state is not None else self._store.get_account_state(profile)
-        raw_db = st.get("proxy")
-        if isinstance(raw_db, str) and raw_db.strip():
-            return validate_browser_proxy_url(raw_db)
-        env_map = self._settings.parsed_profile_proxies()
-        if profile in env_map:
-            return env_map[profile]
-        return get_settings().browser_proxy
-
-    def egress_group(
-        self,
-        profile: str,
-        *,
-        account_state: dict[str, Any] | None = None,
-    ) -> str:
-        """Canonical egress group key shared by profiles leaving via the same IP/proxy."""
-        return self.resolve_profile_proxy(profile, account_state=account_state) or "direct"
 
     def _eligible_profiles(self) -> list[profile_store.ProfileMeta]:
         allow = self._settings.allowlist()
@@ -501,9 +572,8 @@ class _LaneScheduler:
           periodic breather pause every ``egress_breather_every`` videos.
         """
         if not self._auto_gear_enabled():
-            if (
-                self._settings.egress_min_interval_s <= 0
-                and (kind != "image" or self._settings.image_egress_min_interval_s <= 0)
+            if self._settings.egress_min_interval_s <= 0 and (
+                kind != "image" or self._settings.image_egress_min_interval_s <= 0
             ):
                 return 0.0
         lock = self._egress_pacing_locks.get(egress_key)
@@ -691,53 +761,6 @@ class _LaneScheduler:
                 egress_key, backoff_multiplier=decayed, consecutive_successes=0
             )
         return decayed
-
-    def get_sticky_project(self, profile: str) -> str | None:
-        """Return the active non-expired, non-saturated sticky Flow project ID for ``profile``."""
-        if not self._settings.sticky_project or self._settings.sticky_project_ttl_s <= 0:
-            return None
-        st = self._store.get_account_state(profile)
-        pid = st.get("sticky_project_id")
-        updated = st.get("sticky_project_updated_at")
-        uses = int(st.get("sticky_project_uses") or 0)
-        if not isinstance(pid, str) or not pid.strip():
-            return None
-        if (
-            self._settings.sticky_project_max_uses > 0
-            and uses >= self._settings.sticky_project_max_uses
-        ):
-            return None
-        if isinstance(updated, (int, float)):
-            if (self._clock() - float(updated)) > self._settings.sticky_project_ttl_s:
-                return None
-        return pid.strip()
-
-    def _validate_profile_name(self, profile: str, *, allow_stored: bool = False) -> str:
-        """Ensure ``profile`` names a real discovered profile (or stored state when allowed)."""
-        cleaned = profile.strip()
-        if not cleaned:
-            msg = "profile name must not be empty"
-            raise ValueError(msg)
-        known = {meta.name for meta in self._list_profiles()}
-        if allow_stored:
-            known |= set(self._store.list_account_states())
-        if cleaned not in known:
-            available = ", ".join(sorted(known)) or "(none)"
-            msg = f"Unknown profile {cleaned!r} (available: {available})"
-            raise ValueError(msg)
-        return cleaned
-
-    def set_sticky_project(self, profile: str, project_id: str) -> None:
-        """Persist ``project_id`` as ``profile``'s sticky project."""
-        name = self._validate_profile_name(profile)
-        if not self._settings.sticky_project or not project_id.strip():
-            return
-        self._store.upsert_account_state(
-            name,
-            sticky_project_id=project_id.strip(),
-            sticky_project_updated_at=self._clock(),
-            sticky_project_uses=0,
-        )
 
     async def wait_stagger(self) -> float:
         """Stagger browser launches across profiles to avoid Windows focus theft."""

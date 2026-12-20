@@ -49,7 +49,7 @@ def test_target_resolution_rejects_1k() -> None:
         TargetResolution.from_cli("1k")
 
 
-@pytest.mark.parametrize("bad", ["8k", "", "  ", "hd", "2"])
+@pytest.mark.parametrize("bad", ["16k", "", "  ", "hd", "2"])
 def test_target_resolution_rejects_unknown(bad: str) -> None:
     with pytest.raises(ValueError, match="resolution"):
         TargetResolution.from_cli(bad)

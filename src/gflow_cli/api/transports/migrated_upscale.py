@@ -17,16 +17,19 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports._common import raise_if_known_landing
+from gflow_cli.api.transports._mc_common import url_rpcids
+from gflow_cli.api.transports._mc_refusal import UNUSUAL_ACTIVITY_REASON
 from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
 from gflow_cli.api.transports.migrated_composer import MIGRATED_PROJECT_URL
 from gflow_cli.errors import (
     TransportTimeoutError,
     UiSelectorDriftError,
     UpscaleUnavailableError,
+    WafRejectionError,
     WireFormatError,
     nothing_submitted,
 )
-from gflow_cli.paths import extension_from_magic
+from gflow_cli.paths import extension_from_magic, image_dimensions
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Awaitable, Callable
@@ -36,6 +39,11 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 log = structlog.get_logger(__name__)
 
 UPSCALE_RPCID = "SPrCad"
+#: What the download menu's 2K/4K/8K click may send: ``LcEY2c`` since 2026-12-12 (#559), whose
+#: reply is a media record. Its image reaches gflow through the page's blob; a refusal does not.
+_UI_UPSCALE_RPCIDS = (UPSCALE_RPCID, "LcEY2c")
+IMAGE_UPSCALE_WRONG_SIZE = "batchexecute:SPrCad:size"
+_MIN_LONG_EDGE: dict[str, int] = {"2K": 2000, "4K": 3000, "8K": 6000}
 _DEFAULT_TIMEOUT_S = 90.0
 _MENU_TIMEOUT_MS = 5_000
 _ITEM_SETTLE_MS = 1_500
@@ -202,11 +210,43 @@ async def open_tile_download_menu(
     await click_download_button(page, media_id=media_id, prefix=prefix, route=route)
 
 
+def upscale_cost_note(scale: str) -> str:
+    """Plain-language credit note for upscale error remediation."""
+    if scale in ("4K", "8K"):
+        return f"{scale} upscaling may spend credits — check Flow before retrying"
+    return "2K upscaling spends no credits, so retrying is safe"
+
+
+def upscale_failure_outcome(scale: str) -> dict[str, Any]:
+    """4K/8K upscales may spend credits, so failures after send cannot auto-retry."""
+    if scale in ("4K", "8K"):
+        return {"charged": "maybe", "next_action": "reconcile"}
+    return {"charged": "no", "next_action": "retry"}
+
+
+def check_upscaled_image_size(data: bytes, scale: str) -> None:
+    """Reject an upscaled image whose long edge is below ``scale``'s floor (#1894, #2151)."""
+    size = image_dimensions(data)
+    if size is not None and max(size) >= _MIN_LONG_EDGE[scale]:
+        return
+    outcome = upscale_failure_outcome(scale)
+    err = WireFormatError(
+        detail=f"Flow returned a {size or 'unreadable'} image for a {scale} upscale",
+        route=IMAGE_UPSCALE_WRONG_SIZE,
+        charged=outcome.get("charged"),
+    )
+    if "next_action" in outcome:
+        err.next_action = outcome["next_action"]
+    if scale in ("4K", "8K"):
+        err.retryable = False
+    raise err
+
+
 def _unavailable_error(target_resolution: TargetResolution) -> UpscaleUnavailableError:
-    if target_resolution is TargetResolution.RES_4K:
+    if target_resolution in (TargetResolution.RES_4K, TargetResolution.RES_8K):
         return UpscaleUnavailableError(
             detail=(
-                "4K upscale requires a Flow Ultra subscription. "
+                f"{target_resolution.label} upscale requires a Flow Ultra subscription. "
                 "Your account supports up to 2K (use --scale 2k)."
             ),
             route="upsampleImage",
@@ -223,14 +263,36 @@ def _unavailable_error(target_resolution: TargetResolution) -> UpscaleUnavailabl
     )
 
 
-def _sprcad_b64(text: str) -> str | None:
-    """The upscaled image's base64 in an ``SPrCad`` reply; raises on an RPC refusal."""
+def _sprcad_b64(text: str, scale: str = "2K") -> str | None:
+    """The image's base64 in an ``SPrCad`` reply; raises on either upscale RPC's refusal."""
     for err in rpc_errors(text):
-        if err.rpcid == UPSCALE_RPCID:
-            raise WireFormatError(
-                detail=f"SPrCad RPC refused: code={err.code} reasons={err.reasons}",
+        if err.rpcid in _UI_UPSCALE_RPCIDS:
+            outcome = upscale_failure_outcome(scale)
+            if UNUSUAL_ACTIVITY_REASON in err.reasons:
+                raise WafRejectionError(
+                    detail=(
+                        f"Flow refused the {scale} upscale: "
+                        f"{UNUSUAL_ACTIVITY_REASON} (gRPC {err.code})"
+                    ),
+                    route=f"batchexecute:{err.rpcid}",
+                    charged=outcome.get("charged", "no"),
+                    next_action="reconcile" if scale in ("4K", "8K") else "wait",
+                    remediation_hint=(
+                        f"Flow's bot check flagged unusual activity on the {scale} upscale; "
+                        f"{upscale_cost_note(scale)}."
+                    ),
+                )
+            wf = WireFormatError(
+                detail=f"{err.rpcid} RPC refused: code={err.code} reasons={err.reasons}",
                 route="image_upscale",
+                remediation_hint=f"Flow refused the {scale} upscale; {upscale_cost_note(scale)}.",
+                charged=outcome.get("charged"),
             )
+            if "next_action" in outcome:
+                wf.next_action = outcome["next_action"]
+            if scale in ("4K", "8K"):
+                wf.retryable = False
+            raise wf
     for rpcid, payload in parse_frames(text):
         if rpcid != UPSCALE_RPCID or not isinstance(payload, list):
             continue
@@ -240,15 +302,18 @@ def _sprcad_b64(text: str) -> str | None:
     return None
 
 
-def _sprcad_listener(found_b64: asyncio.Future[str]) -> Callable[[Response], Awaitable[None]]:
-    """A response listener that settles ``found_b64`` from the first ``SPrCad`` reply.
+def _sprcad_listener(
+    found_b64: asyncio.Future[str], scale: str = "2K"
+) -> Callable[[Response], Awaitable[None]]:
+    """A response listener that settles ``found_b64`` from an upscale reply: image or refusal.
 
     An unreadable body is skipped, not a failure: Chrome evicted it on 6 of 12 measured
     upscales, and the page's own blob still carried the image (#1027).
     """
 
     async def on_response(response: Response) -> None:
-        if "batchexecute" not in response.url or UPSCALE_RPCID not in response.url:
+        url = response.url
+        if "batchexecute" not in url or not set(url_rpcids(url)) & set(_UI_UPSCALE_RPCIDS):
             return
         try:
             text = await response.text()
@@ -256,8 +321,8 @@ def _sprcad_listener(found_b64: asyncio.Future[str]) -> Callable[[Response], Awa
             log.debug("migrated_upscale.body_unreadable", error=str(exc))
             return
         try:
-            b64_val = _sprcad_b64(text)
-        except WireFormatError as exc:
+            b64_val = _sprcad_b64(text, scale)
+        except (WireFormatError, WafRejectionError) as exc:
             settle_exception(found_b64, exc)
             return
         if b64_val and not found_b64.done():
@@ -318,21 +383,31 @@ async def restore_capture_hooks(page: Page) -> None:
         pass
 
 
-async def _await_image(page: Page, found_b64: asyncio.Future[str], timeout_s: float) -> str:
-    """The ``SPrCad`` reply's image, or the page's blob of it when Chrome lost the body."""
+async def _await_image(
+    page: Page, found_b64: asyncio.Future[str], timeout_s: float, scale: str = "2K"
+) -> str:
+    """An ``SPrCad`` reply's image, or the page's blob of the download."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while loop.time() < deadline:
         if found_b64.done():
-            return await found_b64  # re-raises an SPrCad refusal
+            return await found_b64  # re-raises an upscale refusal
         captured: str | None = await page.evaluate("() => window._gflowCapturedBase64")
         if captured:
             return captured
         await asyncio.sleep(min(0.5, max(deadline - loop.time(), 0)))
-    raise TransportTimeoutError(
-        detail=f"Timed out after {timeout_s}s waiting for {UPSCALE_RPCID} response from Flow",
+    outcome = upscale_failure_outcome(scale)
+    err = TransportTimeoutError(
+        detail=f"Timed out after {timeout_s}s waiting for the upscaled image from Flow",
         route="image_upscale",
+        remediation_hint=f"Flow had not returned the {scale} image; {upscale_cost_note(scale)}.",
+        charged=outcome.get("charged"),
     )
+    if "next_action" in outcome:
+        err.next_action = outcome["next_action"]
+    if scale in ("4K", "8K"):
+        err.retryable = False
+    raise err
 
 
 def settle_exception(future: asyncio.Future[Any], exc: BaseException) -> None:
@@ -372,20 +447,20 @@ async def upscale_image_migrated(
             route="image_upscale",
         )
 
-        scale_label = "4K" if target_resolution is TargetResolution.RES_4K else "2K"
+        scale_label = target_resolution.label
         btn_target = await find_download_menu_item(
-            page, scale_label, route="image_upscale", accepted=("2K", "4K")
+            page, scale_label, route="image_upscale", accepted=("2K", "4K", "8K")
         )
         if await is_menu_item_disabled(btn_target):
             raise _unavailable_error(target_resolution)
 
     found_b64: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    on_response = _sprcad_listener(found_b64)
+    on_response = _sprcad_listener(found_b64, scale_label)
     page.on("response", on_response)
     try:
         await install_capture_hooks(page, "image")
         await btn_target.click()
-        b64_data = await _await_image(page, found_b64, timeout_s)
+        b64_data = await _await_image(page, found_b64, timeout_s, scale_label)
     finally:
         page.remove_listener("response", on_response)
         if not found_b64.done():
@@ -407,6 +482,7 @@ async def upscale_image_migrated(
             detail="upscaled output is not a valid PNG/JPEG",
             route="upsampleImage",
         )
+    check_upscaled_image_size(image_bytes, scale_label)
 
     log.info(
         "migrated_upscale.completed",

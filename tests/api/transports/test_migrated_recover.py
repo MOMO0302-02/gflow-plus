@@ -37,6 +37,14 @@ MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 92  # 100 bytes, valid magic
 _XSSI = ")]}'\n\n"
 
 
+@pytest.fixture(autouse=True)
+def _no_listing_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fakes deliver every frame during `goto`, so skip the real-clock listing grace (#1352)."""
+    from gflow_cli.api.transports import migrated_recover
+
+    monkeypatch.setattr(migrated_recover, "_LISTING_GRACE_S", 0.0)
+
+
 def _as29s_frame(
     *,
     media_id: str = MEDIA_ID,

@@ -297,9 +297,11 @@ async def test_clip_bytes_retries_once_after_transient_read_clip_failure(
     monkeypatch.setattr(mc_media, "_CLIP_READ_RETRY_DELAY_S", 0.0, raising=False)
     calls = 0
 
-    async def flaky_read_clip(_page: Any, *, project_id: str, media_id: str) -> tuple[str, bytes]:
+    async def flaky_read_clip(
+        _page: Any, *, project_id: str, media_id: str, workflow_id: str | None = None
+    ) -> tuple[str, bytes]:
         nonlocal calls
-        del project_id, media_id
+        del project_id, media_id, workflow_id
         calls += 1
         if calls == 1:
             raise migrated_recover.WireFormatError(detail="slow as29s")
@@ -317,8 +319,10 @@ async def test_clip_bytes_retries_once_after_transient_read_clip_failure(
     assert data.startswith(b"\x00\x00\x00\x18ftyp")
     assert calls == 2
 
-    async def always_fail(_page: Any, *, project_id: str, media_id: str) -> tuple[str, bytes]:
-        del project_id, media_id
+    async def always_fail(
+        _page: Any, *, project_id: str, media_id: str, workflow_id: str | None = None
+    ) -> tuple[str, bytes]:
+        del project_id, media_id, workflow_id
         raise migrated_recover.WireFormatError(detail="still missing")
 
     monkeypatch.setattr(migrated_recover, "read_clip", always_fail)
@@ -437,13 +441,17 @@ async def test_upload_maseq_waf_and_safety_reasons_and_wait_jobs_bool_coercion(
     waf_reply = _batchexecute_rpc_error_frame("maseQ", 7, "PUBLIC_ERROR_UNUSUAL_ACTIVITY")
     with pytest.raises(WafRejectionError):
         await composer._upload_via_toolbar(  # noqa: SLF001
-            _UploadPage(waf_reply), _UUID_PROJ, img_path  # type: ignore[arg-type]
+            _UploadPage(waf_reply),
+            _UUID_PROJ,
+            img_path,  # type: ignore[arg-type]
         )
 
     empty_reply = ")]}'\n[]"
     with pytest.raises(MediaUploadRejectedError, match="answered 200 without a media id"):
         await composer._upload_via_toolbar(  # noqa: SLF001
-            _UploadPage(empty_reply), _UUID_PROJ, img_path  # type: ignore[arg-type]
+            _UploadPage(empty_reply),
+            _UUID_PROJ,
+            img_path,  # type: ignore[arg-type]
         )
 
     # gflow_plus_wait_jobs accepts bool include_jobs=True / False
@@ -460,11 +468,15 @@ async def test_upload_maseq_waf_and_safety_reasons_and_wait_jobs_bool_coercion(
     )
     manager.store.create_jobs([job])
     res_true = await mcp_plus.gflow_plus_wait_jobs(
-        batch_id="b-wait", timeout_seconds=0.1, include_jobs=True  # type: ignore[arg-type]
+        batch_id="b-wait",
+        timeout_seconds=0.1,
+        include_jobs=True,  # type: ignore[arg-type]
     )
     assert len(res_true["jobs"]) == 1
     res_false = await mcp_plus.gflow_plus_wait_jobs(
-        batch_id="b-wait", timeout_seconds=0.1, include_jobs=False  # type: ignore[arg-type]
+        batch_id="b-wait",
+        timeout_seconds=0.1,
+        include_jobs=False,  # type: ignore[arg-type]
     )
     assert res_false["jobs"] == []
 

@@ -17,6 +17,8 @@ __all__ = [
     "CHARGED_VALUES",
     "CONTENT_SAFETY_REASONS",
     "EXIT_CODE_MAP",
+    "MODEL_ACCESS_DENIED_REASON",
+    "MODEL_QUOTA_REASON_PREFIX",
     "NEXT_ACTION_VALUES",
     "RETRYABLE_ERRORS",
     "RETRY_ACTIONS",
@@ -51,12 +53,15 @@ __all__ = [
     "MediaUploadRejectedError",
     "ReferenceNotFoundError",
     "MentionIndexUnavailableError",
+    "ModelAccessDeniedError",
     "ModelModeIncompatibilityError",
+    "ModelQuotaReachedError",
     "MediaDownloadError",
     "NetworkError",
     "OwnerEvidence",
     "ProblemDetails",
     "ProfileAccessError",
+    "ProviderCreditsError",
     "QueueSchemaError",
     "RateLimitError",
     "RecaptchaError",
@@ -81,6 +86,7 @@ __all__ = [
     "exit_code_for",
     "is_retryable",
     "legacy_exit_code_for",
+    "model_quota_reason",
     "outcome_members",
     "nothing_submitted",
 ]
@@ -1808,9 +1814,16 @@ class SyncPartialError(GFlowError):
         self.summary = summary
 
 
+from gflow_cli._errors_extra import (  # noqa: E402
+    MODEL_ACCESS_DENIED_REASON,
+    MODEL_QUOTA_REASON_PREFIX,
+    ModelAccessDeniedError,
+    ModelQuotaReachedError,
+    ProviderCreditsError,
+    model_quota_reason,
+)
+
 # EXIT_CODE_MAP — most-specific class FIRST per isinstance walk semantics.
-# Subclasses inherit their parent's exit code if they don't have their own
-# entry. New entries MUST go BEFORE their parent class in this dict.
 EXIT_CODE_MAP: dict[type[GFlowError], int] = {
     ChainPartialError: 21,
     FrameExtractionError: 20,
@@ -1859,42 +1872,14 @@ EXIT_CODE_MAP: dict[type[GFlowError], int] = {
     # Direct GFlowError subclass; exit 38 distinguishes account chooser stall
     # from generic errors (1) without parsing stderr.
     FlowAccountChooserError: 38,
-    # FlowAccessUnavailableError: Flow rendered its unavailable screen — this
-    # account has no Flow entitlement. Exit 39 rather than 3/8 (auth) because a
-    # re-login cannot fix it, and rather than 23 because nothing drifted: the
-    # app loaded and routed to a component built for exactly this state.
     FlowAccessUnavailableError: 39,
-    # UiModeUnavailableError (issue #299): a command's required arm (--ui-mode /
-    # inferred) couldn't be reached after a best-effort switch. Direct GFlowError
-    # subclass — retryable policy abort, distinct from FlowAgentUiError (25).
     UiModeUnavailableError: 28,
-    # MediaAttributionError (issue #281): generated media could not be
-    # reliably attributed (agentic DOM-scrape ambiguity, or a downstream
-    # already-recorded check). Direct GFlowError subclass; exit 26 lets
-    # scripts distinguish "wrong/ambiguous media" from a generic error (1).
     MediaAttributionError: 26,
-    # MediaUploadRejectedError (issue #287): Flow's upload endpoint refused the
-    # input file (uploadImage 4xx). Direct GFlowError subclass; exit 27 lets
-    # scripts branch on "re-encode the input image" vs generic error (1).
+    ModelQuotaReachedError: 47,
     MediaUploadRejectedError: 27,
-    # ReferenceNotFoundError (#493 recon): a reference name identified an asset the
-    # project picker does not offer. Direct GFlowError subclass; exit 32 lets scripts
-    # distinguish "that name is not in the picker" from a UI drift error (23),
-    # which is what this previously masqueraded as via a raw TimeoutError.
     ReferenceNotFoundError: 32,
-    # MentionIndexUnavailableError: an @mention was present but the catalog
-    # source needed to resolve it (character or media) failed to load.
-    # Direct GFlowError subclass; exit 29 lets scripts distinguish "the
-    # catalog is unreachable" from an unknown-mention ConfigurationError (11).
     MentionIndexUnavailableError: 29,
-    # QueueSchemaError (Task C2): a worker-queue payload's schema_version is
-    # unknown, or its fields fail validation against the typed request DTOs.
-    # Direct GFlowError subclass; exit 30 lets scripts distinguish "the queue
-    # row is malformed/from an incompatible version" from generic error (1).
     QueueSchemaError: 30,
-    # SyncPartialError (#543): `gflow data sync --names` wrote some projects
-    # but not all. Direct GFlowError subclass; exit 34 lets scripts distinguish
-    # "partially synced, just re-run" from generic error (1).
     SyncPartialError: 34,
     ConfigurationError: 11,
     AuthExpiredError: 3,

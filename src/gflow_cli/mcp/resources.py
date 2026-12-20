@@ -49,8 +49,9 @@ async def mcp_guide() -> str:
 # gflow-cli MCP Agent Guide (no-spend mode)
 
 This server runs in NO-SPEND mode: the credit-spending tools ({plus_list},
-`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`) are NOT registered and any
-call to them fails as an unknown tool. Do not attempt generation or paid upscaling; tell the
+`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`, `gflow_generate_audio`)
+are NOT registered and any call to them fails as an unknown tool. Do not attempt generation
+(including provider-billed sound generation) or paid upscaling; tell the
 user to restart the server without --no-spend / GFLOW_MCP_NO_SPEND to enable it.
 
 Available tools:
@@ -76,6 +77,9 @@ List available gflow prompt tools (name, title, description, category).
 ### gflow_list_models
 List the models `model` accepts, with aliases, reference caps, durations and `retires_on`
 (the date Flow retires a video model, or null). Prefer a model whose `retires_on` is null.
+
+### gflow_upscale_image
+Use `2k` within the image quota. No-spend mode refuses `4k` and `8k` before opening a browser.
 
 ## Important Rules
 1. **Use tools, not shell commands.** Do NOT run `gflow ...` via the terminal.

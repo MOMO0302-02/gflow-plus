@@ -193,8 +193,9 @@ class OperationsRepo(RepositoryBase):
         self,
         profile_name: str,
         flow_media_id: str,
-        mode: OperationKind,
+        mode: OperationKind | None = None,
     ) -> OperationRecord | None:
+        mode_val = mode.value if mode is not None else None
         row = self._store.conn.execute(
             """
             SELECT o.id, o.profile_name, o.flow_project_id, o.command, o.mode,
@@ -207,12 +208,12 @@ class OperationsRepo(RepositoryBase):
             JOIN assets a ON a.id = oa.asset_id
             WHERE o.profile_name = ?
               AND a.flow_media_id = ?
-              AND o.mode = ?
+              AND (? IS NULL OR o.mode = ?)
               AND oa.role = ?
             ORDER BY o.started_at DESC
             LIMIT 1
             """,
-            (profile_name, flow_media_id, mode.value, OperationAssetRole.OUTPUT.value),
+            (profile_name, flow_media_id, mode_val, mode_val, OperationAssetRole.OUTPUT.value),
         ).fetchone()
         if row is None:
             return None

@@ -509,6 +509,14 @@ class Settings(BaseSettings):
             "prompt-tools LLM key. Override via GFLOW_CLI_GEMINI_TTS_API_KEY."
         ),
     )
+    elevenlabs_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="ELEVENLABS_API_KEY",
+        description=(
+            "ElevenLabs API key for `gflow audio generate` sound generation. Read from "
+            "ELEVENLABS_API_KEY under that exact name; never logged or printed."
+        ),
+    )
     llm_model: str | None = Field(
         default=None,
         description=(
@@ -817,6 +825,16 @@ class Settings(BaseSettings):
         le=65535,
         validation_alias=AliasChoices("GFLOW_CLI_DAEMON_PORT", "GFLOW_DAEMON_PORT"),
         description="Port for the FastAPI daemon server. Default is 8000.",
+    )
+
+    # --- MCP --------------------------------------------------------------
+    mcp_no_spend: str = Field(
+        default="",
+        validation_alias="GFLOW_MCP_NO_SPEND",
+        description=(
+            "No-spend MCP server (#496). Read through mcp.server.no_spend_active(), so a "
+            ".env file enables it like the process environment (#1700)."
+        ),
     )
 
     # --- derived path helpers --------------------------------------------

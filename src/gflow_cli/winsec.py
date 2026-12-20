@@ -1,4 +1,4 @@
-"""Windows DACL hardening for secret-bearing directories (issue #472).
+"""Windows DACL hardening for secret-bearing directories and files (#472, #1437, #1559).
 
 POSIX mode bits (0700/0600) cover Unix; on Windows ``chmod`` is a no-op, so a
 profile created under a world-readable ``GFLOW_CLI_HOME`` inherits that
@@ -11,13 +11,19 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
+import threading
+from functools import cache
 from typing import TYPE_CHECKING
 
 import structlog
 
+from gflow_cli import _win_owner_only
+
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 logger = structlog.get_logger(__name__)
@@ -28,6 +34,9 @@ ACL_MARKER = ".gflow_acl_v1"
 
 _SID_RE = re.compile(rb"S-1-\d+(?:-\d+)+")
 
+#: A process without a console (an MCP server started by a GUI) would flash a window.
+_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def _system32(executable: str) -> str:
     """Absolute path under System32 — a security control must not depend on a
@@ -36,18 +45,15 @@ def _system32(executable: str) -> str:
     return os.path.join(root, "System32", executable)
 
 
+@cache
 def _current_user_sid() -> str:
-    """The current user's SID from ``whoami /user``.
-
-    Parsed from RAW BYTES: console tools emit the OEM codepage, so a
-    non-ASCII account name would break text-mode decoding — while the SID
-    cell itself is always ASCII.
-    """
+    """The current user's SID from ``whoami /user`` (cached process-wide)."""
     out = subprocess.run(  # noqa: S603 - fixed System32 binary, argv list, no shell
         [_system32("whoami.exe"), "/user"],
         check=True,
         capture_output=True,
         timeout=10,
+        creationflags=_NO_WINDOW,
     )
     match = _SID_RE.search(out.stdout)
     if match is None:
@@ -56,15 +62,27 @@ def _current_user_sid() -> str:
     return match.group(0).decode("ascii")
 
 
+def create_owner_only_file(path: str) -> None:
+    """Create an empty *path* whose DACL grants only the current user, from the first instant.
+
+    When the creation handle supplies a file identity, the new file is cached as
+    hardened so :func:`harden_files_once` skips ``icacls`` for it (#1559/#2093).
+    """
+    if sys.platform != "win32":
+        raise OSError("create_owner_only_file is Windows only")
+    try:
+        sid = _current_user_sid()
+    except (subprocess.SubprocessError, ValueError) as exc:
+        raise OSError(f"current user SID unavailable: {type(exc).__name__}") from exc
+    created = _win_owner_only.create(path, sid)
+    if created is not None and created.st_ino and stat.S_ISREG(created.st_mode):
+        with _file_acl_lock:
+            _store_file_acl(path, _file_identity(created), True)
+
+
 def restrict_dir_to_current_user(path: Path) -> bool:
     """Best-effort Windows DACL hardening: strip inherited ACEs and grant only
     the current user, recursively (issue #472).
-
-    Two steps, verified empirically: applying the inheritance-flagged grant
-    directly to files via ``/t`` leaves them WITHOUT effective access
-    (PermissionError on read). Harden the top dir, then ``/reset`` children so
-    they INHERIT the single owner-only ACE. Never raises — a hardening
-    failure must not break the caller. Returns True only when applied.
     """
     if sys.platform != "win32":
         return False
@@ -76,12 +94,14 @@ def restrict_dir_to_current_user(path: Path) -> bool:
             check=True,
             capture_output=True,
             timeout=60,
+            creationflags=_NO_WINDOW,
         )
         subprocess.run(  # noqa: S603 - fixed System32 binary, argv list, no shell
             [icacls, str(path / "*"), "/reset", "/t", "/q"],
             check=True,
             capture_output=True,
-            timeout=120,  # /t rewrites every file in a Chromium profile
+            timeout=120,
+            creationflags=_NO_WINDOW,
         )
     except Exception as exc:  # noqa: BLE001 — best-effort, caller must proceed
         stderr = getattr(exc, "stderr", b"") or b""
@@ -99,13 +119,7 @@ def restrict_dir_to_current_user(path: Path) -> bool:
 
 
 def ensure_profile_hardened(path: Path) -> bool:
-    """Marker-gated hardening sweep — also covers profiles created before
-    #472 shipped (they stay world-readable until some command opens them).
-
-    One ``stat`` when already hardened; otherwise applies the DACL and drops
-    ``ACL_MARKER`` inside the directory. Returns True only when hardening was
-    applied in this call.
-    """
+    """Marker-gated hardening sweep — covers profiles created before #472 shipped."""
     if sys.platform != "win32" or not path.is_dir():
         return False
     marker = path / ACL_MARKER
@@ -118,3 +132,122 @@ def ensure_profile_hardened(path: Path) -> bool:
     except OSError:
         logger.warning("auth_profile_acl_marker_failed")
     return True
+
+
+_FileIdentity = tuple[int, int, int]  # (st_dev, st_ino, birth_ns)
+_MAX_FILE_ACL_CACHE = 256
+_file_acl_lock = threading.Lock()
+_file_acl_cache: dict[str, tuple[_FileIdentity, bool]] = {}
+
+
+def _store_file_acl(path: str, identity: _FileIdentity, ok: bool) -> None:
+    """Insert or refresh *path* in ``_file_acl_cache`` (caller holds ``_file_acl_lock``)."""
+    _file_acl_cache.pop(path, None)
+    _file_acl_cache[path] = (identity, ok)
+    while len(_file_acl_cache) > _MAX_FILE_ACL_CACHE:
+        _file_acl_cache.pop(next(iter(_file_acl_cache)))
+
+
+def _file_identity(st: os.stat_result) -> _FileIdentity:
+    birth_ns = int(getattr(st, "st_birthtime_ns", st.st_ctime_ns))
+    return (st.st_dev, st.st_ino, birth_ns)
+
+
+def _regular_file_identity(path: str) -> _FileIdentity | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning("file_acl_failed", error=type(exc).__name__)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return _file_identity(st)
+
+
+def _apply_file_acl(path: str, sid: str) -> bool | None:
+    try:
+        subprocess.run(  # noqa: S603 - fixed System32 binary, argv list, no shell
+            [_system32("icacls.exe"), path, "/inheritance:r", "/grant:r", f"*{sid}:F", "/q"],
+            check=True,
+            capture_output=True,
+            timeout=10,
+            creationflags=_NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if not os.path.lexists(path):
+            return None
+        logger.warning(
+            "file_acl_failed",
+            error=type(exc).__name__,
+            returncode=getattr(exc, "returncode", None),
+        )
+        return False
+    return True
+
+
+def _partition_pending_files(
+    paths: Iterable[str],
+) -> tuple[list[tuple[str, _FileIdentity]], bool]:
+    """Return uncached regular files in *paths* and whether cached entries succeeded."""
+    all_ok = True
+    pending: list[tuple[str, _FileIdentity]] = []
+    seen_paths: set[str] = set()
+    seen_ids: set[_FileIdentity] = set()
+    for path in paths:
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        identity = _regular_file_identity(path)
+        if identity is None or (identity[1] != 0 and identity in seen_ids):
+            continue
+        if identity[1] != 0:
+            seen_ids.add(identity)
+        with _file_acl_lock:
+            cached = _file_acl_cache.get(path)
+            if cached is not None and cached[0] == identity:
+                _file_acl_cache.pop(path)
+                _file_acl_cache[path] = cached
+        if cached is not None and cached[0] == identity:
+            all_ok = all_ok and cached[1]
+            continue
+        pending.append((path, identity))
+    return pending, all_ok
+
+
+def harden_files_once(paths: Iterable[str]) -> bool:
+    """Grant only the current user on each existing regular file in *paths*.
+
+    Files made by :func:`create_owner_only_file` are already in the cache, so a
+    database open that creates its sidecars starts no ``icacls`` (#2093).
+    """
+    if sys.platform != "win32":
+        return False
+
+    pending, all_ok = _partition_pending_files(paths)
+    if not pending:
+        return all_ok
+
+    try:
+        sid = _current_user_sid()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "file_acl_failed",
+            error=type(exc).__name__,
+            returncode=getattr(exc, "returncode", None),
+        )
+        with _file_acl_lock:
+            for path, identity in pending:
+                _store_file_acl(path, identity, False)
+        return False
+
+    for path, identity in pending:
+        outcome = _apply_file_acl(path, sid)
+        if outcome is None:
+            continue
+        with _file_acl_lock:
+            _store_file_acl(path, identity, outcome)
+        all_ok = all_ok and outcome
+
+    return all_ok

@@ -27,6 +27,16 @@ _FAKE_WHOAMI_BYTES = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_winsec_caches() -> Any:
+    """Prevent fake SIDs or ACL entries from leaking across tests in this worker."""
+    winsec._current_user_sid.cache_clear()
+    winsec._file_acl_cache.clear()
+    yield
+    winsec._current_user_sid.cache_clear()
+    winsec._file_acl_cache.clear()
+
+
 def _fake_run_factory(calls: list[list[str]], *, icacls_fails: bool = False) -> Any:
     def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         calls.append(argv)
