@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from gflow_cli.plus.pool.models import JobKind, JobStatus, PoolJob
+
+_T = TypeVar("_T")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS plus_jobs (
@@ -35,7 +37,8 @@ CREATE TABLE IF NOT EXISTS plus_jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     owner TEXT,
-    superseded_by TEXT
+    superseded_by TEXT,
+    skip_if_exists INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch ON plus_jobs(batch_id);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_status ON plus_jobs(status);
@@ -94,6 +97,11 @@ _EGRESS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open ``db_path`` read-only via an encoded ``file:`` URI (safe for ``#``/``?``/``%``)."""
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
 
 
 @contextmanager
@@ -230,6 +238,108 @@ class _JobStatusOps(_StoreBase):
             )
             return cur.rowcount == 1
 
+    def create_retry_jobs_atomic(
+        self,
+        new_jobs: Sequence[PoolJob],
+        replacements: Mapping[str, str],
+    ) -> list[PoolJob]:
+        """Atomically supersede originals and insert only claimed replacement jobs."""
+        if not new_jobs:
+            return []
+        now = utc_now_iso()
+        by_new_id = {job.job_id: job for job in new_jobs}
+        claimed: list[PoolJob] = []
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            for orig_id, new_id in replacements.items():
+                cur = con.execute(
+                    "UPDATE plus_jobs SET superseded_by = ?, updated_at = ? "
+                    "WHERE job_id = ? AND superseded_by IS NULL",
+                    (new_id, now, orig_id),
+                )
+                if cur.rowcount == 1 and (job := by_new_id.get(new_id)) is not None:
+                    con.execute(_INSERT_JOB_SQL, _job_to_insert_row(job, now))
+                    claimed.append(job)
+        return claimed
+
+    def claim_queued_to_running(self, job_id: str, profile: str) -> bool:
+        """Atomically move a queued job to running; False if cancelled or already started."""
+        with self._connect() as con:
+            cur = con.execute(
+                "UPDATE plus_jobs SET status = 'running', assigned_profile = ?, updated_at = ? "
+                "WHERE job_id = ? AND status = 'queued'",
+                (profile, utc_now_iso(), job_id),
+            )
+            return cur.rowcount == 1
+
+    def apply_account_success_tx(
+        self,
+        profile: str,
+        *,
+        now: float,
+        deduct_credits: int | None = None,
+        sticky_project_id: str | None = None,
+        skipped_existing: bool = False,
+    ) -> None:
+        """Atomically record a profile success without clobbering an active cooldown."""
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT credits, cooldown_until, sticky_project_id, sticky_project_uses "
+                "FROM plus_account_state WHERE profile = ?",
+                (profile,),
+            ).fetchone()
+            updated_credits: int | None = None
+            updated_checked_at: float | None = None
+            clear_cd = True
+            sticky_uses: int | None = None
+            if row is not None:
+                if deduct_credits is not None and isinstance(row["credits"], int):
+                    updated_credits = max(0, row["credits"] - max(0, deduct_credits))
+                    updated_checked_at = now
+                cd_until = row["cooldown_until"]
+                clear_cd = cd_until is None or float(cd_until) <= now
+                if sticky_project_id:
+                    prev_pid = row["sticky_project_id"]
+                    prev_uses = int(row["sticky_project_uses"] or 0)
+                    if skipped_existing:
+                        sticky_uses = prev_uses if prev_pid == sticky_project_id else 0
+                    else:
+                        sticky_uses = (prev_uses + 1) if prev_pid == sticky_project_id else 1
+            elif sticky_project_id:
+                sticky_uses = 0 if skipped_existing else 1
+            _upsert_account_row_in_tx(
+                con,
+                profile=profile,
+                credits=updated_credits,
+                credits_checked_at=updated_checked_at,
+                last_used_at=now,
+                last_error="",
+                clear_cooldown=clear_cd,
+                sticky_project_id=sticky_project_id,
+                sticky_project_updated_at=now if sticky_project_id else None,
+                sticky_project_uses=sticky_uses,
+            )
+
+    def apply_egress_update_tx(
+        self,
+        egress_key: str,
+        compute: Callable[[dict[str, Any]], tuple[_T, dict[str, Any]]],
+    ) -> _T:
+        """Read-modify-write one ``plus_egress_state`` row inside ``BEGIN IMMEDIATE``.
+
+        ``compute(eg_st)`` returns ``(result, updates_dict)``.
+        """
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,)
+            ).fetchone()
+            eg_st = dict(row) if row is not None else {}
+            result, updates = compute(eg_st)
+            _upsert_egress_row_in_tx(con, egress_key, **updates)
+            return result
+
     def cancel_queued_job(self, job_id: str) -> bool:
         """Mark a still-queued job cancelled without overwriting the rest of its row."""
         with self._connect() as con:
@@ -354,6 +464,10 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 )
             if "superseded_by" not in columns:
                 con.execute("ALTER TABLE plus_jobs ADD COLUMN superseded_by TEXT")
+            if "skip_if_exists" not in columns:
+                con.execute(
+                    "ALTER TABLE plus_jobs ADD COLUMN skip_if_exists INTEGER NOT NULL DEFAULT 1"
+                )
             acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_account_state)")}
             if "disabled" not in acc_cols:
                 con.execute(
@@ -433,64 +547,24 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         sticky_project_uses: int | None = None,
         clear_sticky_project: bool = False,
     ) -> None:
-        # One statement, so an update never reads a row another process is about to change:
-        # a field left as None keeps the stored value; clear_* flags null their fields.
-        disabled_val = None if disabled is None else (1 if disabled else 0)
-        proxy_val = None if clear_proxy else proxy
-        proj_val = None if clear_sticky_project else sticky_project_id
-        proj_ts_val = None if clear_sticky_project else sticky_project_updated_at
-        proj_uses_val = 0 if clear_sticky_project else sticky_project_uses
         with self._connect() as con:
-            con.execute(
-                """
-                INSERT INTO plus_account_state (
-                    profile, credits, credits_checked_at, cooldown_until,
-                    cooldown_reason, last_error, last_used_at, disabled, proxy,
-                    sticky_project_id, sticky_project_updated_at, sticky_project_uses
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, COALESCE(?, 0))
-                ON CONFLICT(profile) DO UPDATE SET
-                    credits = COALESCE(excluded.credits, credits),
-                    credits_checked_at = COALESCE(excluded.credits_checked_at, credits_checked_at),
-                    cooldown_until = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
-                    cooldown_reason = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
-                    last_error = COALESCE(excluded.last_error, last_error),
-                    last_used_at = COALESCE(excluded.last_used_at, last_used_at),
-                    disabled = COALESCE(?, disabled),
-                    proxy = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.proxy, proxy) END,
-                    sticky_project_id = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.sticky_project_id, sticky_project_id) END,
-                    sticky_project_updated_at = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(
-                            excluded.sticky_project_updated_at, sticky_project_updated_at
-                        ) END,
-                    sticky_project_uses = CASE WHEN ? THEN 0
-                        ELSE COALESCE(?, sticky_project_uses) END
-                """,
-                (
-                    profile,
-                    credits,
-                    credits_checked_at,
-                    None if clear_cooldown else cooldown_until,
-                    None if clear_cooldown else cooldown_reason,
-                    last_error,
-                    last_used_at,
-                    disabled_val,
-                    proxy_val,
-                    proj_val,
-                    proj_ts_val,
-                    proj_uses_val,
-                    clear_cooldown,
-                    clear_cooldown,
-                    disabled_val,
-                    clear_proxy,
-                    clear_sticky_project,
-                    clear_sticky_project,
-                    clear_sticky_project,
-                    proj_uses_val,
-                ),
+            _upsert_account_row_in_tx(
+                con,
+                profile=profile,
+                credits=credits,
+                credits_checked_at=credits_checked_at,
+                cooldown_until=cooldown_until,
+                cooldown_reason=cooldown_reason,
+                last_error=last_error,
+                last_used_at=last_used_at,
+                clear_cooldown=clear_cooldown,
+                disabled=disabled,
+                proxy=proxy,
+                clear_proxy=clear_proxy,
+                sticky_project_id=sticky_project_id,
+                sticky_project_updated_at=sticky_project_updated_at,
+                sticky_project_uses=sticky_project_uses,
+                clear_sticky_project=clear_sticky_project,
             )
 
     def clear_all_cooldowns(self) -> int:
@@ -567,78 +641,26 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         gear_reason: str | None = None,
         clear_gear: bool = False,
     ) -> None:
-        cap_val = None if clear_current_cap else current_cap
-        gear_val = None if clear_gear else speed_gear
-        gear_clean_val = 0 if clear_gear else gear_clean_successes
-        waf_json_val = "[]" if clear_gear else waf_events_json
-        gear_reason_val = None if clear_gear else gear_reason
         with self._connect() as con:
-            con.execute(
-                """
-                INSERT INTO plus_egress_state (
-                    egress_key, cooldown_until, cooldown_reason, last_used_at, last_profile,
-                    backoff_multiplier, consecutive_successes, videos_since_breather,
-                    current_cap, adaptive_clean_successes,
-                    speed_gear, gear_clean_successes, waf_events_json, gear_reason
-                ) VALUES (
-                    ?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0),
-                    ?, COALESCE(?, 0),
-                    ?, COALESCE(?, 0), COALESCE(?, '[]'), ?
-                )
-                ON CONFLICT(egress_key) DO UPDATE SET
-                    cooldown_until = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
-                    cooldown_reason = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
-                    last_used_at = COALESCE(excluded.last_used_at, last_used_at),
-                    last_profile = COALESCE(excluded.last_profile, last_profile),
-                    backoff_multiplier = COALESCE(?, backoff_multiplier),
-                    consecutive_successes = COALESCE(?, consecutive_successes),
-                    videos_since_breather = COALESCE(?, videos_since_breather),
-                    current_cap = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(?, current_cap) END,
-                    adaptive_clean_successes = COALESCE(?, adaptive_clean_successes),
-                    speed_gear = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(?, speed_gear) END,
-                    gear_clean_successes = CASE WHEN ? THEN 0
-                        ELSE COALESCE(?, gear_clean_successes) END,
-                    waf_events_json = CASE WHEN ? THEN '[]'
-                        ELSE COALESCE(?, waf_events_json) END,
-                    gear_reason = CASE WHEN ? THEN NULL
-                        ELSE COALESCE(?, gear_reason) END
-                """,
-                (
-                    egress_key,
-                    None if clear_cooldown else cooldown_until,
-                    None if clear_cooldown else cooldown_reason,
-                    last_used_at,
-                    last_profile,
-                    backoff_multiplier,
-                    consecutive_successes,
-                    videos_since_breather,
-                    cap_val,
-                    adaptive_clean_successes,
-                    gear_val,
-                    gear_clean_val,
-                    waf_json_val,
-                    gear_reason_val,
-                    clear_cooldown,
-                    clear_cooldown,
-                    backoff_multiplier,
-                    consecutive_successes,
-                    videos_since_breather,
-                    clear_current_cap,
-                    cap_val,
-                    adaptive_clean_successes,
-                    clear_gear,
-                    gear_val,
-                    clear_gear,
-                    gear_clean_val,
-                    clear_gear,
-                    waf_json_val,
-                    clear_gear,
-                    gear_reason_val,
-                ),
+            _upsert_egress_row_in_tx(
+                con,
+                egress_key,
+                cooldown_until=cooldown_until,
+                cooldown_reason=cooldown_reason,
+                last_used_at=last_used_at,
+                last_profile=last_profile,
+                backoff_multiplier=backoff_multiplier,
+                consecutive_successes=consecutive_successes,
+                videos_since_breather=videos_since_breather,
+                current_cap=current_cap,
+                adaptive_clean_successes=adaptive_clean_successes,
+                clear_current_cap=clear_current_cap,
+                clear_cooldown=clear_cooldown,
+                speed_gear=speed_gear,
+                gear_clean_successes=gear_clean_successes,
+                waf_events_json=waf_events_json,
+                gear_reason=gear_reason,
+                clear_gear=clear_gear,
             )
 
     def prune_account_states(self, valid_profiles: Collection[str]) -> list[str]:
@@ -662,44 +684,9 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         if not jobs:
             return
         now = utc_now_iso()
-        rows: list[tuple[Any, ...]] = []
-        for job in jobs:
-            job.created_at = job.created_at or now
-            job.updated_at = job.updated_at or now
-            rows.append(
-                (
-                    job.job_id,
-                    job.batch_id,
-                    job.label,
-                    job.kind,
-                    job.task_type,
-                    job.status,
-                    job.preferred_profile,
-                    job.assigned_profile,
-                    json.dumps(job.payload, ensure_ascii=False),
-                    json.dumps(job.result, ensure_ascii=False) if job.result is not None else None,
-                    json.dumps(job.error, ensure_ascii=False) if job.error is not None else None,
-                    1 if job.may_have_spent else 0,
-                    json.dumps(job.attempts, ensure_ascii=False),
-                    json.dumps(job.depends_on, ensure_ascii=False),
-                    job.created_at,
-                    job.updated_at,
-                    job.owner,
-                    job.superseded_by,
-                )
-            )
+        rows = [_job_to_insert_row(job, now) for job in jobs]
         with self._connect() as con:
-            con.executemany(
-                """
-                INSERT INTO plus_jobs (
-                    job_id, batch_id, label, kind, task_type, status,
-                    preferred_profile, assigned_profile, payload_json,
-                    result_json, error_json, may_have_spent, attempts_json,
-                    depends_on_json, created_at, updated_at, owner, superseded_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
+            con.executemany(_INSERT_JOB_SQL, rows)
 
     def create_job(self, job: PoolJob) -> PoolJob:
         self.create_jobs([job])
@@ -931,8 +918,10 @@ def _row_to_job(row: sqlite3.Row) -> PoolJob:
     raw_kind = str(row["kind"])
     kind: JobKind = cast("JobKind", raw_kind) if raw_kind in _VALID_KINDS else "video"
     status: JobStatus = row["status"]
-    raw_deps = row["depends_on_json"] if "depends_on_json" in row.keys() else None
-    superseded = row["superseded_by"] if "superseded_by" in row.keys() else None
+    keys = row.keys()
+    raw_deps = row["depends_on_json"] if "depends_on_json" in keys else None
+    superseded = row["superseded_by"] if "superseded_by" in keys else None
+    raw_skip = row["skip_if_exists"] if "skip_if_exists" in keys else 1
     return PoolJob(
         job_id=str(row["job_id"]),
         batch_id=row["batch_id"],
@@ -952,4 +941,214 @@ def _row_to_job(row: sqlite3.Row) -> PoolJob:
         updated_at=str(row["updated_at"]),
         owner=row["owner"],
         superseded_by=str(superseded) if superseded else None,
+        skip_if_exists=bool(raw_skip),
+    )
+
+
+_INSERT_JOB_SQL = """
+INSERT INTO plus_jobs (
+    job_id, batch_id, label, kind, task_type, status,
+    preferred_profile, assigned_profile, payload_json,
+    result_json, error_json, may_have_spent, attempts_json,
+    depends_on_json, created_at, updated_at, owner, superseded_by,
+    skip_if_exists
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _job_to_insert_row(job: PoolJob, now: str) -> tuple[Any, ...]:
+    job.created_at = job.created_at or now
+    job.updated_at = job.updated_at or now
+    return (
+        job.job_id,
+        job.batch_id,
+        job.label,
+        job.kind,
+        job.task_type,
+        job.status,
+        job.preferred_profile,
+        job.assigned_profile,
+        json.dumps(job.payload, ensure_ascii=False),
+        json.dumps(job.result, ensure_ascii=False) if job.result is not None else None,
+        json.dumps(job.error, ensure_ascii=False) if job.error is not None else None,
+        1 if job.may_have_spent else 0,
+        json.dumps(job.attempts, ensure_ascii=False),
+        json.dumps(job.depends_on, ensure_ascii=False),
+        job.created_at,
+        job.updated_at,
+        job.owner,
+        job.superseded_by,
+        1 if job.skip_if_exists else 0,
+    )
+
+
+def _upsert_account_row_in_tx(
+    con: sqlite3.Connection,
+    *,
+    profile: str,
+    credits: int | None = None,
+    credits_checked_at: float | None = None,
+    cooldown_until: float | None = None,
+    cooldown_reason: str | None = None,
+    last_error: str | None = None,
+    last_used_at: float | None = None,
+    clear_cooldown: bool = False,
+    disabled: bool | None = None,
+    proxy: str | None = None,
+    clear_proxy: bool = False,
+    sticky_project_id: str | None = None,
+    sticky_project_updated_at: float | None = None,
+    sticky_project_uses: int | None = None,
+    clear_sticky_project: bool = False,
+) -> None:
+    disabled_val = None if disabled is None else (1 if disabled else 0)
+    proxy_val = None if clear_proxy else proxy
+    proj_val = None if clear_sticky_project else sticky_project_id
+    proj_ts_val = None if clear_sticky_project else sticky_project_updated_at
+    proj_uses_val = 0 if clear_sticky_project else sticky_project_uses
+    con.execute(
+        """
+        INSERT INTO plus_account_state (
+            profile, credits, credits_checked_at, cooldown_until,
+            cooldown_reason, last_error, last_used_at, disabled, proxy,
+            sticky_project_id, sticky_project_updated_at, sticky_project_uses
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, COALESCE(?, 0))
+        ON CONFLICT(profile) DO UPDATE SET
+            credits = COALESCE(excluded.credits, credits),
+            credits_checked_at = COALESCE(excluded.credits_checked_at, credits_checked_at),
+            cooldown_until = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
+            cooldown_reason = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
+            last_error = COALESCE(excluded.last_error, last_error),
+            last_used_at = COALESCE(excluded.last_used_at, last_used_at),
+            disabled = COALESCE(?, disabled),
+            proxy = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.proxy, proxy) END,
+            sticky_project_id = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.sticky_project_id, sticky_project_id) END,
+            sticky_project_updated_at = CASE WHEN ? THEN NULL
+                ELSE COALESCE(
+                    excluded.sticky_project_updated_at, sticky_project_updated_at
+                ) END,
+            sticky_project_uses = CASE WHEN ? THEN 0
+                ELSE COALESCE(?, sticky_project_uses) END
+        """,
+        (
+            profile,
+            credits,
+            credits_checked_at,
+            None if clear_cooldown else cooldown_until,
+            None if clear_cooldown else cooldown_reason,
+            last_error,
+            last_used_at,
+            disabled_val,
+            proxy_val,
+            proj_val,
+            proj_ts_val,
+            proj_uses_val,
+            clear_cooldown,
+            clear_cooldown,
+            disabled_val,
+            clear_proxy,
+            clear_sticky_project,
+            clear_sticky_project,
+            clear_sticky_project,
+            proj_uses_val,
+        ),
+    )
+
+
+def _upsert_egress_row_in_tx(
+    con: sqlite3.Connection,
+    egress_key: str,
+    *,
+    cooldown_until: float | None = None,
+    cooldown_reason: str | None = None,
+    last_used_at: float | None = None,
+    last_profile: str | None = None,
+    backoff_multiplier: float | None = None,
+    consecutive_successes: int | None = None,
+    videos_since_breather: int | None = None,
+    current_cap: int | None = None,
+    adaptive_clean_successes: int | None = None,
+    clear_current_cap: bool = False,
+    clear_cooldown: bool = False,
+    speed_gear: int | None = None,
+    gear_clean_successes: int | None = None,
+    waf_events_json: str | None = None,
+    gear_reason: str | None = None,
+    clear_gear: bool = False,
+) -> None:
+    cap_val = None if clear_current_cap else current_cap
+    gear_val = None if clear_gear else speed_gear
+    gear_clean_val = 0 if clear_gear else gear_clean_successes
+    waf_json_val = "[]" if clear_gear else waf_events_json
+    gear_reason_val = None if clear_gear else gear_reason
+    con.execute(
+        """
+        INSERT INTO plus_egress_state (
+            egress_key, cooldown_until, cooldown_reason, last_used_at, last_profile,
+            backoff_multiplier, consecutive_successes, videos_since_breather,
+            current_cap, adaptive_clean_successes,
+            speed_gear, gear_clean_successes, waf_events_json, gear_reason
+        ) VALUES (
+            ?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0),
+            ?, COALESCE(?, 0),
+            ?, COALESCE(?, 0), COALESCE(?, '[]'), ?
+        )
+        ON CONFLICT(egress_key) DO UPDATE SET
+            cooldown_until = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
+            cooldown_reason = CASE WHEN ? THEN NULL
+                ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
+            last_used_at = COALESCE(excluded.last_used_at, last_used_at),
+            last_profile = COALESCE(excluded.last_profile, last_profile),
+            backoff_multiplier = COALESCE(?, backoff_multiplier),
+            consecutive_successes = COALESCE(?, consecutive_successes),
+            videos_since_breather = COALESCE(?, videos_since_breather),
+            current_cap = CASE WHEN ? THEN NULL
+                ELSE COALESCE(?, current_cap) END,
+            adaptive_clean_successes = COALESCE(?, adaptive_clean_successes),
+            speed_gear = CASE WHEN ? THEN NULL
+                ELSE COALESCE(?, speed_gear) END,
+            gear_clean_successes = CASE WHEN ? THEN 0
+                ELSE COALESCE(?, gear_clean_successes) END,
+            waf_events_json = CASE WHEN ? THEN '[]'
+                ELSE COALESCE(?, waf_events_json) END,
+            gear_reason = CASE WHEN ? THEN NULL
+                ELSE COALESCE(?, gear_reason) END
+        """,
+        (
+            egress_key,
+            None if clear_cooldown else cooldown_until,
+            None if clear_cooldown else cooldown_reason,
+            last_used_at,
+            last_profile,
+            backoff_multiplier,
+            consecutive_successes,
+            videos_since_breather,
+            cap_val,
+            adaptive_clean_successes,
+            gear_val,
+            gear_clean_val,
+            waf_json_val,
+            gear_reason_val,
+            clear_cooldown,
+            clear_cooldown,
+            backoff_multiplier,
+            consecutive_successes,
+            videos_since_breather,
+            clear_current_cap,
+            cap_val,
+            adaptive_clean_successes,
+            clear_gear,
+            gear_val,
+            clear_gear,
+            gear_clean_val,
+            clear_gear,
+            waf_json_val,
+            clear_gear,
+            gear_reason_val,
+        ),
     )
