@@ -446,4 +446,118 @@ def test_materialize_payload_respects_downstream_preferred_profile(tmp_path: Pat
 async def test_dependent_job_honors_skip_if_exists_false(tmp_path: Path) -> None:
     out = tmp_path / "already.png"
     out.write_bytes(b"existing")
-    _, scheduler = _make_sto
+    _, scheduler = _make_store_and_scheduler(tmp_path)
+    mgr = PoolJobManager(scheduler=scheduler)
+    up = await mgr.submit_job(
+        kind="image",
+        task_type="t2i",
+        payload={"prompt": "up"},
+        start_background=False,
+    )
+    up.status = "succeeded"
+    up.assigned_profile = "acctA"
+    up.result = {"output_paths": [str(out)]}
+    mgr.store.save_job(up)
+
+    down = await mgr.submit_job(
+        kind="image",
+        task_type="i2i",
+        payload={"prompt": "down", "ref_paths": ["job:" + up.job_id], "output_file": str(out)},
+        depends_on=[up.job_id],
+        skip_if_exists=False,
+        start_background=False,
+    )
+    assert down.skip_if_exists is False
+    ready = await mgr._resolve_dependencies_for_run(down)  # pyright: ignore[reportPrivateUsage]
+    assert ready is True
+
+
+@pytest.mark.asyncio
+async def test_character_list_and_show_validate_project_and_batch_upscale_flag() -> None:
+    r_list = await mcp_tools.gflow_character_list(project="../bad")
+    assert r_list["status"] == "error"
+    r_show = await mcp_tools.gflow_character_show(project="../bad", entity_id="e1")
+    assert r_show["status"] == "error"
+
+    assert mcp_plus._is_video_batch_item({"kind": "upscale", "scale": "1080p"}) is True  # pyright: ignore[reportPrivateUsage]
+    assert mcp_plus._is_video_batch_item({"kind": "upscale", "scale": "2k"}) is False  # pyright: ignore[reportPrivateUsage]
+
+
+def test_media_trash_resolved_lock_profile_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(media_trash_tools, "resolve_profile", lambda _p: "real-default")
+    assert media_trash_tools._resolved_lock_profile(None) == "real-default"  # pyright: ignore[reportPrivateUsage]
+
+
+# --- Phase 3 upgrades: shared stealth watcher + safe readonly SQLite URI ----
+
+
+@pytest.mark.asyncio
+async def test_taskbar_stealth_guard_shares_single_off_loop_watcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from gflow_cli.plus import win_stealth
+
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    monkeypatch.setattr(win_stealth, "is_stealth_enabled", lambda: True)
+    monkeypatch.setattr(
+        win_stealth,
+        "hide_offscreen_chrome_windows",
+        lambda: seen_threads.append(threading.get_ident()) or 0,
+    )
+
+    loop = asyncio.get_running_loop()
+    async with win_stealth.taskbar_stealth_guard(poll_interval_s=0.05):
+        watcher = win_stealth._WATCHERS[loop]  # pyright: ignore[reportPrivateUsage]
+        task1 = watcher.task
+        assert watcher.refcount == 1
+        assert task1 is not None
+        async with win_stealth.taskbar_stealth_guard(poll_interval_s=0.05):
+            assert watcher.refcount == 2
+            assert watcher.task is task1
+            await asyncio.sleep(0.08)
+        assert watcher.refcount == 1
+        assert not task1.done()
+    assert watcher.refcount == 0
+    assert watcher.task is None
+    assert task1.done()
+    assert seen_threads and all(tid != loop_thread for tid in seen_threads)
+
+
+def test_open_readonly_sqlite_handles_hash_and_percent_in_path(tmp_path: Path) -> None:
+    from gflow_cli.plus.pool.state_store import open_readonly_sqlite
+
+    special = tmp_path / "dir#1%20"
+    special.mkdir()
+    db = special / "test.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (v INTEGER)")
+    con.execute("INSERT INTO t VALUES (42)")
+    con.commit()
+    con.close()
+
+    ro = open_readonly_sqlite(db, timeout=2.0)
+    try:
+        assert ro.execute("SELECT v FROM t").fetchone()[0] == 42
+    finally:
+        ro.close()
+
+
+def test_win_stealth_caches_win64_ctypes_signatures() -> None:
+    import ctypes
+    import sys
+
+    from gflow_cli.plus import win_stealth
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only ctypes check")
+    apis1 = win_stealth._get_win32_apis()  # pyright: ignore[reportPrivateUsage]
+    apis2 = win_stealth._get_win32_apis()  # pyright: ignore[reportPrivateUsage]
+    assert apis1 is apis2
+    user32, _kernel32 = apis1
+    assert user32.GetWindowLongPtrW.restype is ctypes.c_ssize_t
+    assert user32.SetWindowLongPtrW.restype is ctypes.c_ssize_t
+    assert user32.GetWindow.restype is not None

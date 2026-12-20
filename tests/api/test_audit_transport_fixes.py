@@ -377,4 +377,73 @@ class TestPhase3Upgrades:
         resp.url = (
             "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=Zzl0ze"
         )
-        resp.text = AsyncMock(side_effect=AssertionError("mu
+        resp.text = AsyncMock(side_effect=AssertionError("must not read unrelated body"))
+        await handler(resp)
+        resp.text.assert_not_awaited()
+        assert not failed.done()
+
+    @pytest.mark.asyncio
+    async def test_post_json_passes_timeout_only_when_specified(self) -> None:
+        client = FlowApiClient(Path("D:/tmp/fake-timeout-profile"))
+        calls: list[dict[str, Any]] = []
+
+        async def _fake_post(_url: str, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            resp = MagicMock()
+            resp.status = 200
+            resp.text = AsyncMock(return_value='{"ok": true}')
+            return resp
+
+        page = MagicMock()
+        page.request.post = _fake_post
+        client._page = page
+        client._page_queue = None
+
+        await client._post_json("https://labs.google/fx/api/trpc/x", {"a": 1})
+        await client._post_json("https://labs.google/fx/api/trpc/x", {"a": 1}, timeout=120_000)
+
+        assert "timeout" not in calls[0]
+        assert calls[1]["timeout"] == 120_000
+
+    @pytest.mark.asyncio
+    async def test_open_tile_download_menu_sets_explicit_timeouts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gotos: list[dict[str, Any]] = []
+        reloads: list[dict[str, Any]] = []
+
+        class _Page:
+            url = "https://flow.google.com/project/11111111-1111-1111-1111-111111111111"
+
+            async def goto(self, _url: str, **kwargs: Any) -> None:
+                gotos.append(kwargs)
+
+            async def reload(self, **kwargs: Any) -> None:
+                reloads.append(kwargs)
+
+            async def wait_for_timeout(self, _ms: float) -> None:
+                return None
+
+        tile = MagicMock()
+        tile.click = AsyncMock()
+        waits = iter([None, tile])
+
+        async def _fake_wait(*_args: Any, **_kwargs: Any) -> Any:
+            return next(waits)
+
+        monkeypatch.setattr(migrated_upscale, "wait_for_or_none", _fake_wait)
+        monkeypatch.setattr(migrated_upscale, "raise_if_known_landing", AsyncMock())
+        monkeypatch.setattr(migrated_upscale, "click_download_button", AsyncMock())
+
+        await migrated_upscale.open_tile_download_menu(
+            _Page(),  # type: ignore[arg-type]
+            project_id="11111111-1111-1111-1111-111111111111",
+            media_id="22222222-2222-2222-2222-222222222222",
+            tile_selector="img",
+            tile_timeout_ms=20_000,
+            kind="image",
+            prefix="test",
+            route="image_upscale",
+        )
+        assert gotos[0]["timeout"] == 45_000
+        assert reloads[0]["timeout"] == 45_000

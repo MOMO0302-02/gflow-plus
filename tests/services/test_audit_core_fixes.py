@@ -426,4 +426,137 @@ def test_cli_tools_run_preserves_brackets(monkeypatch: pytest.MonkeyPatch) -> No
         original="a", expanded="[bold]literal[/bold] text", was_expanded=True
     )
     monkeypatch.setattr("gflow_cli.cli_tools.apply_tool", lambda *args, **kwargs: fake_result)
-    monkeypatch.s
+    monkeypatch.setattr(
+        "gflow_cli.cli_tools.get_tool",
+        lambda name: SimpleNamespace(name=name),
+    )
+    runner = CliRunner()
+    res = runner.invoke(tools_group, ["run", "fake", "a"])
+    assert res.exit_code == 0
+    assert "[bold]literal[/bold] text" in res.output
+
+
+def test_cli_serve_forwards_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    seen: dict[str, str | None] = {}
+
+    def fake_main_http(*, host: str, port: int) -> None:
+        seen["profile"] = os.environ.get("GFLOW_CLI_PROFILE")
+
+    monkeypatch.delenv("GFLOW_CLI_PROFILE", raising=False)
+    monkeypatch.setattr("gflow_cli.mcp.server.main_http", fake_main_http)
+    runner = CliRunner()
+    try:
+        res = runner.invoke(cli_main, ["serve", "--profile", "worker-a"])
+    finally:
+        os.environ.pop("GFLOW_CLI_PROFILE", None)
+    assert res.exit_code == 0
+    assert seen["profile"] == "worker-a"
+
+
+@pytest.mark.asyncio
+async def test_real_chrome_missing_binary_raises_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(real_chrome, "find_chrome_executable", lambda: None)
+    strategy = real_chrome.RealChromeStrategy()
+    with pytest.raises(ConfigurationError, match="Google Chrome not found"):
+        await strategy._login_subprocess(tmp_path, headless=False)
+
+
+def test_resolve_seed_image_excludes_superseded_files(tmp_path: Path) -> None:
+    import hashlib
+
+    from gflow_cli.data.models import AssetRecord, LocalFileRecord
+
+    db_path = tmp_path / "gflow.db"
+    img = tmp_path / "seed.png"
+    img.write_bytes(b"seed-bytes")
+    digest = hashlib.sha256(b"seed-bytes").hexdigest()
+
+    with DataStore.open(db_path) as store:
+        repo = DataRepository(store)
+        repo.upsert_profile("default", tmp_path / "p")
+        repo.upsert_asset(
+            AssetRecord.minimal_image(
+                id="asset-1",
+                profile_name="default",
+                flow_project_id="proj-1",
+                flow_media_id="media-1",
+            )
+        )
+        repo.upsert_local_file(
+            LocalFileRecord(
+                id="lf-old",
+                profile_name="default",
+                asset_id="asset-1",
+                path=img,
+                media_type="image/png",
+                bytes=10,
+                sha256=digest,
+                superseded_at="2026-12-01T00:00:00.000Z",
+            )
+        )
+        assert repo.resolve_seed_image_by_path("default", img) is None
+        assert repo.resolve_seed_image_by_file("default", img, digest) is None
+
+        repo.upsert_local_file(
+            LocalFileRecord(
+                id="lf-new",
+                profile_name="default",
+                asset_id="asset-1",
+                path=img,
+                media_type="image/png",
+                bytes=10,
+                sha256=digest,
+                superseded_at=None,
+            )
+        )
+        assert repo.resolve_seed_image_by_path("default", img) is not None
+        assert repo.resolve_seed_image_by_file("default", img, digest) is not None
+
+
+def test_file_sha256_streams_without_read_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from gflow_cli.data._recorder_core import _file_sha256
+
+    target = tmp_path / "clip.mp4"
+    target.write_bytes(b"hello-world")
+    expected = hashlib.sha256(b"hello-world").hexdigest()
+
+    def boom(self: Path) -> bytes:
+        raise AssertionError("read_bytes should not be called")
+
+    monkeypatch.setattr(Path, "read_bytes", boom)
+    assert _file_sha256(target) == expected
+
+
+def test_inspect_videos_counts_packets_without_decode() -> None:
+    from gflow_cli.services.video_assembly import _inspect_videos
+
+    fake_stream = SimpleNamespace(width=64, height=48, average_rate=24, base_rate=24)
+    fake_packets = [SimpleNamespace(dts=0), SimpleNamespace(dts=1), SimpleNamespace(dts=None)]
+
+    class _FakeContainer:
+        streams = SimpleNamespace(video=[fake_stream])
+
+        def __enter__(self) -> _FakeContainer:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def demux(self, _stream: object) -> list[SimpleNamespace]:
+            return fake_packets
+
+        def decode(self, _stream: object) -> list[object]:
+            raise AssertionError("decode should not be called during inspect")
+
+    fake_av = SimpleNamespace(open=lambda _p: _FakeContainer())
+    layout = _inspect_videos([Path("a.mp4")], fake_av)
+    assert layout.frame_counts == [2]
+    assert layout.total_frames == 2
