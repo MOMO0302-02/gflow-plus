@@ -506,6 +506,7 @@ def test_prepare_execution_payload_strips_preferred_project_id_on_failover(tmp_p
     assert failover_payload["project_id"] == _UUID_PROJ_B
     assert failover_payload.get("_sticky_project_injected") is True
 
+
 async def _launch_headless_chromium(pw: Any) -> Any:
     """Launch bundled headless Chromium, or installed Chrome when the cache is absent."""
     from playwright.async_api import Error as PlaywrightError
@@ -700,4 +701,3 @@ async def test_dismiss_late_overlays_handles_promo_and_home_walkthrough_real_dom
             assert await page.evaluate("() => window.__nextClicked") is False
         finally:
             await browser.close()
-
