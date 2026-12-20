@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-20
+
+### 中文更新说明
+
+#### 安全性与依赖
+- **排除已撤回的 `av==18.1.0`**：在 `pyproject.toml` 所有 `av` 依赖中限定 `av>=12,<19,!=18.1.0` 并重锁至 `av==18.1.1`（`#1631`），消除 PyAV 18.1.0 双重释放内存风险，同时避免跳入未经验证的 19.x 音频编码行为变化。
+
+#### 可靠性与性能修复
+- **图片放大 `LcEY2c` 拒答快速失败**（`#559`/`#1995`）：监听 `SPrCad` 与 `LcEY2c` 两个下载菜单 RPC，收到 `PUBLIC_ERROR_UNUSUAL_ACTIVITY` 立即抛出 `WafRejectionError`（2K 标记 `charged="no"`/`next_action="wait"`，4K/8K 标记 `charged="maybe"`/`next_action="reconcile"`），不再干等 90 秒超时；同步补充 `docs/FLOW_WIRE_RPCS.md`。
+- **续接视频恢复精准选中当前版本**（`#1352`/`#1770`）：`batchexecute.current_workflow` 抽出共用，`MediaMixin.clip_bytes` 向 `migrated_recover.read_clip` 透传目标 `workflow_id`，`migrated_recover` 结合 `Zzl0ze` 列表与 5 秒宽限期挑选续接后的当前版本，拒绝误存旧版本片段。
+- **输入框焦点被弹窗抢走自动恢复**（`#1958`）与**合并 `batchexecute` RPC 匹配**（`#1990`）：`insert_prompt_text` 发现首次键入落空后自动关掉晚到弹窗并重新聚焦重填；`url_rpcids` 正确匹配批量 `rpcids=a,ogiZ0b,b`。
+- **跨盘原子落地与 Windows 占用覆写**（`#2058`）：`paths._publish` 遇跨文件系统 `EXDEV` 先在目标目录写入 `.gflow-*.tmp` 再原子替换；`_replace` 在 Windows 目标文件被播放器占用时安全回退覆写并清理源文件。
+- **数据库并发迁移、N+1 查询与恢复结算**（`#1982`/`#2056`）：`DataStore.apply_migrations` 在 `IMMEDIATE` 写锁内重新读取已执行迁移并校验新版本；`_hydrate_asset_lookups` 改为单条批量查询 `local_files`；`record_local_file` 恢复成功后同步将资产置为成功并把 `STARTED` 操作结算为 `SUCCEEDED`。
+- **零花钱模式加固、日志崩溃修复与模型短别名**（`#1688`/`#1700`/`#1676`/`#1379`）：`GFLOW_MCP_NO_SPEND` 支持从 `.env` 读取并在 `gflow_upscale_image` 中拦截付费的 `4k`/`8k`（放行免费 `2k`）；修复 `LogFormat.TEXT` 下 `log.exception` 触发 `TypeError` 且保持不泄漏局部变量；短别名 `omni` / `flash` 指向 `Omni 1.2 Flash`。
+- **代码体积与离线测试提速**：拆分 `_mc_submit_observe.py`、`migrated_composer.py`、`plus/pool/scheduler.py` 的超长函数与类，实现 `scripts/ci/check_size.py` 0 违规；提取 `migrated_video_upscale._CAPTURE_POLL_INTERVAL_S` 缩短离线测试耗时。
+
+### English Release Notes
+
+#### Security & Dependencies
+- **Exclude yanked `av==18.1.0`**: constrained all `av` dependency entries to `av>=12,<19,!=18.1.0` and updated `uv.lock` to `av==18.1.1` (`#1631`).
+
+#### Reliability, Performance & Hygiene
+- **Fast-fail `LcEY2c` image upscale refusals** (`#559`/`#1995`): watch both `SPrCad` and `LcEY2c` replies, raising `WafRejectionError` on `PUBLIC_ERROR_UNUSUAL_ACTIVITY` or `WireFormatError` on non-WAF refusals instead of waiting 90s; documented `LcEY2c` in `docs/FLOW_WIRE_RPCS.md`.
+- **Extended clip current-version recovery** (`#1352`/`#1770`): shared `batchexecute.current_workflow`, passed `workflow_id` from `MediaMixin.clip_bytes` to `migrated_recover.read_clip`, and selected the current extended version via `Zzl0ze` with a 5s listing grace instead of saving an older `as29s` record.
+- **Prompt focus recovery & batched RPC URLs** (`#1958`/`#1990`): `insert_prompt_text` recovers when a late overlay steals keyboard focus; `url_rpcids` matches batched comma-separated `rpcids` queries.
+- **Atomic cross-device file publish & Windows held-file overwrite** (`#2058`): `paths._publish` stages `.gflow-*.tmp` beside the target on `EXDEV`, and `_replace` handles Windows held-open destinations.
+- **Data layer concurrency, batching & settlement** (`#1982`/`#2056`): `DataStore.apply_migrations` re-reads applied migrations inside the `IMMEDIATE` write lock; `_hydrate_asset_lookups` eliminates N+1 `local_files` queries; `record_local_file` settles asset status and `STARTED` operations.
+- **No-spend `.env` + 2K-only upscale guard, TEXT exception logging & Omni aliases** (`#1688`/`#1700`/`#1676`/`#1379`): `Settings.mcp_no_spend` honors `.env`, `gflow_upscale_image` refuses paid `4k`/`8k` in no-spend mode, `LogFormat.TEXT` uses `plain_traceback` without crashing or leaking locals, and short aliases `omni`/`flash` resolve to `Omni 1.2 Flash`.
+- **Size gate 0 violations & faster offline tests**: refactored `_mc_submit_observe.py`, `migrated_composer.py`, and `plus/pool/scheduler.py` to clear all `check_size.py` violations, and made `migrated_video_upscale._CAPTURE_POLL_INTERVAL_S` patchable in tests (`#2156`).
+
+## [1.14.0] - 2026-12-20
+
+### 中文更新说明
+
+#### 新增
+- **图片 8K 放大与下载尺寸下限校验**（移植自上游 `v0.120.0` `#2129`/`#2151`）：
+  - `TargetResolution.RES_8K`、`gflow image upscale --scale 8k`、`gflow_upscale_image` 与 `gflow_plus_submit_upscale` 支持 8K 放大（Ultra 专属，可能消耗积分，失败后标记为 `charged="maybe"`、`retryable=False`、`next_action="reconcile"` 不自动重试）。
+  - 下载菜单路由强制校验返回图片长边下限（2K >= 2000px、4K >= 3000px、8K >= 6000px），防止误把缩略图当成放大图保存。
+- **音频与音效生成**（移植自上游 `#1848`/`#2139`/`#2144`）：
+  - 新增 `gflow audio generate PLAN`、MCP 工具 `gflow_generate_audio`（受 `--no-spend` 控制）与 `gflow auth login --music`。
+  - 支持三种来源：`openverse`（免费 CC0/CC BY 音效库，无需密钥）、`flow-music`（Google Flow Music，需 `--allow-public-clips`）和 `elevenlabs`（需 `ELEVENLABS_API_KEY`）。
+  - `manifest.json` 逐条原子写入记录溯源、费用与 `.part` 恢复状态；校验计划输出目录拒绝 UNC/设备网络路径。
+
+#### 稳定性与安全修复（移植自上游 `v0.107.0`–`v0.120.0`）
+- 新增 `ModelQuotaReachedError`（退出码 47，`charged="no"`，`next_action="wait"`）、`ModelAccessDeniedError`（退出码 11）与 `ProviderCreditsError`（退出码 37），并在 `gflow-plus` 多账号调度器 `classify_failover` 中自动切号重试（模型日额度仅冷却触发账号，模型无权限 0 秒切号）。
+- `SubmitWatch` 升级为 `close_before_click(*, direct_command=...)`，拦截误发提交防双计费，同时忽略 `bOKtO` 与经典 WebChannel `GET`。
+- 修复 `r2v` 连续上传间 `+` 按钮重挂载等待（`#2157`）、`body_without_prompt` 避免提示词误判模型键（`#1596`）、折叠侧边栏 `left_panel_open` 展开重命名输入框（`#2179`）。
+- `ogiZ0b` 图片 URL 统一转为 `=s0` 原图（`#2104`），角色参考图在 Labs 401/404 时回退 `Zzl0ze` `=s0` 并校验重定向域名与文件魔数（`#1940`）。
+- 支持 `nzlxg` 零余额帧解析（`#1632`）、成图质量告警 `saved_images_warnings`（`#1534`，不污染 `--json` 标准输出）、字幕 CJK 字体自动回退（`#1535`）。
+- Windows 原生 `CreateFileW` 所有者专属数据库与 sidecar ACL 缓存跳过重复 `icacls`（`#1559`/`#2093`）；MCP 工具拒绝 UNC/设备/NT 命名空间网络路径（`#2118`/`#2150`）。
+
+### English Release Notes
+
+#### Added
+- **8K image upscale & download-menu minimum size guard** (ported from upstream `v0.120.0` `#2129`/`#2151`):
+  - Added `TargetResolution.RES_8K` and `8k` support to `gflow image upscale`, `gflow_upscale_image`, and `gflow_plus_submit_upscale` (Ultra-only, treated as `charged="maybe"`, `retryable=False`, `next_action="reconcile"` on post-send failure).
+  - Enforced long-edge floors (`2K >= 2000px`, `4K >= 3000px`, `8K >= 6000px`) on the migrated download-menu route.
+- **Audio & soundtrack generation** (ported from upstream `#1848`/`#2139`/`#2144`):
+  - Added `gflow audio generate PLAN`, MCP tool `gflow_generate_audio` (gated by `--no-spend`), and `gflow auth login --music`.
+  - Supports `openverse` (free CC0/CC BY library, no key), `flow-music` (Google Flow Music, requires `--allow-public-clips`), and `elevenlabs` (requires `ELEVENLABS_API_KEY`).
+  - Atomic per-cue `manifest.json` provenance tracking with `.part` recovery and network-path refusal for plan output directories.
+
+#### Fixed & Hardened (ported from upstream `v0.107.0`–`v0.120.0`)
+- Added `ModelQuotaReachedError` (exit 47), `ModelAccessDeniedError` (exit 11), and `ProviderCreditsError` (exit 37) with `gflow-plus` `classify_failover` cross-account retry support.
+- Upgraded `SubmitWatch.close_before_click` to prevent double submits while ignoring `bOKtO` and classic WebChannel `GET`.
+- Ported remounted `+` trigger wait (`#2157`), `body_without_prompt` (`#1596`), collapsed sidenav `left_panel_open` expansion (`#2179`), `=s0` full-size image URL normalization (`#2104`), character `Zzl0ze` fallback (`#1940`), zero-balance `nzlxg` frames (`#1632`), `saved_images_warnings` (`#1534`, emitted at debug level to preserve clean `--json` stdout), CJK caption font fallback (`#1535`), Windows native owner-only DB/sidecar ACL caching (`#1559`/`#2093`), and MCP UNC/device path guards (`#2118`/`#2150`).
+
 ## [1.13.1] - 2026-12-16
 
 ### 中文更新说明
