@@ -13,12 +13,13 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
 
 from gflow_cli.config import get_settings
-from gflow_cli.data.models import AssetKind, AssetLookup, LocalFileRecord
+from gflow_cli.data.models import AssetKind, AssetLookup, LocalFileRecord, OperationStatus
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import ConfigurationError, DataStoreError
@@ -85,7 +86,8 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
     """
     settings = get_settings()
     with DataStore.open(settings.resolved_db_path()) as store:
-        DataRepository(store).upsert_local_file(
+        repo = DataRepository(store)
+        repo.upsert_local_file(
             LocalFileRecord(
                 id=str(uuid.uuid4()),
                 profile_name=asset.profile_name,
@@ -96,6 +98,17 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             )
         )
+        # Flow returned the whole clip, so settle the catalog asset/operation status (#2056).
+        repo.update_asset_status(
+            asset.profile_name, asset.flow_media_id, "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        )
+        operation = repo.get_operation_for_output_asset(
+            asset.profile_name, asset.flow_media_id, None
+        )
+        if operation is not None and operation.status is OperationStatus.STARTED:
+            repo.update_operation_status(
+                operation.id, OperationStatus.SUCCEEDED, datetime.now(UTC).isoformat(), None, None
+            )
 
 
 async def download_media(
