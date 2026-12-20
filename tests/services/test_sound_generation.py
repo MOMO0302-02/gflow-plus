@@ -943,4 +943,199 @@ def test_a_forced_rerun_after_a_lost_final_record_keeps_the_published_sound_with
 
 
 def test_a_lost_pending_part_with_the_kept_sounds_bytes_is_not_taken_for_published(
-    tmp_path: Path, monk
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())  # door.mp3, 20 credits
+    real_replace = os.replace
+
+    def die_before_the_rename(source: Path, target: Path) -> None:
+        if Path(target).suffix == ".mp3":
+            raise RuntimeError("process killed")
+        real_replace(source, target)
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", die_before_the_rename)
+    with pytest.raises(RuntimeError):  # the same bytes again, charged 25
+        generate_sounds(plan, generator=FakeGenerator(overcharge=5), force=True)
+    monkeypatch.undo()
+    (part,) = _parts(plan)
+    part.unlink()  # the rename never happened, but the file holds equal bytes
+
+    generator = FakeGenerator()
+    generate_sounds(plan, generator=generator)
+
+    assert generator.made == []
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == {"amount": 20, "unit": "credits"}
+    (attempt,) = door["failed_attempts"]
+    assert attempt["cost"] == {"amount": 25, "unit": "credits"}
+
+
+def test_a_forced_run_whose_pending_write_fails_leaves_the_existing_sound_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    generate_sounds(plan, generator=FakeGenerator())
+    existing = tmp_path / "sounds" / "door.mp3"
+    existing.write_bytes(b"the sound the user kept")
+    real_replace = os.replace
+    failed = False
+
+    def refuse_the_pending_write(source: Path, target: Path) -> None:
+        nonlocal failed
+        if Path(target).name == "manifest.json" and not failed:
+            failed = True
+            raise PermissionError("manifest locked")
+        real_replace(source, target)
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", refuse_the_pending_write)
+    report = generate_sounds(plan, generator=FakeGenerator(), force=True)
+    assert isinstance(report.halted, ConfigurationError)
+    assert report.halted.charged == "yes"
+    assert existing.read_bytes() == b"the sound the user kept"
+    (part,) = _parts(plan)
+    assert part.read_bytes() == b"audio:door"
+
+
+def test_a_run_killed_before_the_rename_has_its_pending_part_published_by_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    real_replace = os.replace
+
+    def die_before_the_rename(source: Path, target: Path) -> None:
+        if Path(target).suffix == ".mp3":
+            raise RuntimeError("process killed")
+        real_replace(source, target)
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", die_before_the_rename)
+    with pytest.raises(RuntimeError):
+        generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    assert len(_parts(plan)) == 1
+    _assert_repaired_without_a_request(plan)
+
+
+def test_a_pending_part_that_still_cannot_be_renamed_stays_recorded_and_is_not_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    real_replace = os.replace
+
+    def refuse_the_rename(source: Path, target: Path) -> None:
+        if Path(target).suffix == ".mp3":
+            raise PermissionError("door.mp3 is open in a media player")
+        real_replace(source, target)
+
+    def die_before_the_rename(source: Path, target: Path) -> None:
+        if Path(target).suffix == ".mp3":
+            raise RuntimeError("process killed")
+        real_replace(source, target)
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", die_before_the_rename)
+    with pytest.raises(RuntimeError):
+        generate_sounds(plan, generator=FakeGenerator())
+    [part] = _parts(plan)
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", refuse_the_rename)
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator, force=True)
+    assert generator.made == []
+    assert report.halted is not None
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "pending"
+    assert [a["part"] for a in door["failed_attempts"]] == [str(part)]
+    monkeypatch.undo()
+    _assert_repaired_without_a_request(plan)
+
+
+def test_resuming_a_pending_attempt_keeps_its_provenance_when_an_older_match_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    _refuse_mp3_renames(monkeypatch)
+    generate_sounds(plan, generator=FakeGenerator())
+    generate_sounds(plan, generator=FakeGenerator(overcharge=5), force=True)
+    attempts = _manifest(plan)["sounds"]["door"]["failed_attempts"]
+    first, pending = attempts
+    Path(first["part"]).unlink()
+    record = _manifest(plan)
+    record["sounds"]["door"]["status"] = "pending"
+    (tmp_path / "sounds" / "manifest.json").write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.undo()
+
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator)
+
+    assert generator.made == []
+    assert report.spent == 0
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["status"] == "kept"
+    assert door["cost"] == pending["cost"] == {"amount": 25, "unit": "credits"}
+    assert [attempt["part"] for attempt in door["failed_attempts"]] == [first["part"]]
+
+    generate_sounds(plan, generator=FakeGenerator())  # the older equal-bytes attempt stays one
+    door = _manifest(plan)["sounds"]["door"]
+    assert door["cost"] == {"amount": 25, "unit": "credits"}
+    assert [attempt["part"] for attempt in door["failed_attempts"]] == [first["part"]]
+
+
+def _kill_before_the_rename(plan: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    real_replace = os.replace
+
+    def die_before_the_rename(source: Path, target: Path) -> None:
+        if Path(target).suffix == ".mp3":
+            raise RuntimeError("process killed")
+        real_replace(source, target)
+
+    monkeypatch.setattr("gflow_cli.services.sound_generation.os.replace", die_before_the_rename)
+    with pytest.raises(RuntimeError):
+        generate_sounds(plan, generator=FakeGenerator())
+    monkeypatch.undo()
+    [part] = _parts(plan)
+    return part
+
+
+def test_a_dry_run_reports_a_pending_sound_as_kept_and_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    part = _kill_before_the_rename(plan, monkeypatch)
+    generator = FakeGenerator()
+    report = generate_sounds(plan, generator=generator, dry_run=True)
+    assert generator.made == []
+    assert _parts(plan) == [part]
+    assert not (tmp_path / "sounds" / "door.mp3").exists()
+    assert [o.status for o in report.outcomes] == ["kept"]
+    assert report.expected_cost == 0
+
+
+def test_a_pending_record_naming_a_sibling_sound_moves_nothing(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    sounds = tmp_path / "sounds"
+    sounds.mkdir()
+    sibling = sounds / "window.mp3"
+    sibling.write_bytes(b"window")
+    digest = hashlib.sha256(b"window").hexdigest()
+    record = {"id": "door", "file": "door.mp3", "status": "pending"}
+    record["failed_attempts"] = [{"part": str(sibling), "sha256": digest}]  # type: ignore[assignment]
+    manifest = {"plan": "sounds.toml", "sounds": {"door": record}}
+    (sounds / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    generate_sounds(plan, generator=FakeGenerator())
+    assert sibling.read_bytes() == b"window"
+    assert (sounds / "door.mp3").read_bytes() == b"audio:door"
+
+
+def test_a_pending_record_naming_a_folder_elsewhere_moves_nothing(tmp_path: Path) -> None:
+    plan = _write_plan(tmp_path, ("door", 2))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "sounds").mkdir()
+    record = {"id": "door", "file": "door.mp3", "status": "pending"}
+    record["failed_attempts"] = [{"part": str(elsewhere)}]  # type: ignore[assignment]
+    manifest = {"plan": "sounds.toml", "sounds": {"door": record}}
+    (tmp_path / "sounds" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    report = generate_sounds(plan, generator=FakeGenerator())
+    assert elsewhere.is_dir()
+    assert report.halted is None
+    assert _manifest(plan)["sounds"]["door"]["status"] == "made"
