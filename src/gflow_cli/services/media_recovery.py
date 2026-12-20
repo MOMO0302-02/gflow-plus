@@ -87,6 +87,8 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
     settings = get_settings()
     with DataStore.open(settings.resolved_db_path()) as store:
         repo = DataRepository(store)
+        with path.open("rb") as file_handle:
+            digest = hashlib.file_digest(file_handle, "sha256").hexdigest()
         repo.upsert_local_file(
             LocalFileRecord(
                 id=str(uuid.uuid4()),
@@ -95,7 +97,7 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
                 path=path,
                 media_type="video/mp4",
                 bytes=size,
-                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                sha256=digest,
             )
         )
         # Flow returned the whole clip, so settle the catalog asset/operation status (#2056).

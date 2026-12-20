@@ -221,9 +221,10 @@ async def _dispatch_mutation(
     action: str,
     wire_reads: bool,
     headless: bool,
+    browser_proxy: str | None = None,
 ) -> dict[str, Any]:
     wire_res: dict[str, Any] | None = None
-    if wire_reads:
+    if wire_reads and not browser_proxy:
         try:
             fn = flow_wire.direct_trash_media if archived else flow_wire.direct_restore_media
             wire_res = await fn(profile_dir, media_id, project_id)
@@ -277,6 +278,7 @@ async def set_archived_media_service(
         action=action,
         wire_reads=settings.wire_reads,
         headless=settings.headless,
+        browser_proxy=settings.browser_proxy,
     )
 
     res_archived = wire_res.get("archived")

@@ -499,7 +499,9 @@
       "content-type": "text/plain;charset=UTF-8",
       "origin": "https://labs.google"
      },
-     "options": {},
+     "options": {
+      "timeout": 120000
+     },
      "url": "https://aisandbox-pa.googleapis.com/v1/flow/upsampleImage",
      "verb": "POST"
     }
@@ -995,7 +997,7 @@
   "_mint_recaptcha_token": "async (self, action: 'str') -> 'str'",
   "_patch_json": "async (self, url: 'str', body: 'JsonObject', *, route_name: 'str | None' = None) -> 'Any'",
   "_persistent_context_kwargs": "sync (self) -> 'JsonObject'",
-  "_post_json": "async (self, url: 'str', body: 'JsonObject', *, content_type: 'str' = 'text/plain;charset=UTF-8', route_name: 'str | None' = None, billed: 'bool' = False) -> 'Any'",
+  "_post_json": "async (self, url: 'str', body: 'JsonObject', *, content_type: 'str' = 'text/plain;charset=UTF-8', route_name: 'str | None' = None, billed: 'bool' = False, timeout: 'float | None' = None) -> 'Any'",
   "_preread_flow_session_cookies": "async (self) -> 'None'",
   "_resolve_account_locale": "async (self, page: 'Any', *, settle: 'bool' = True) -> 'tuple[str | None, str | None]'",
   "_run_with_retry": "async (self, attempt: 'Any', *, route: 'str', billed: 'bool' = False) -> 'Any'",

@@ -68,6 +68,7 @@ _LICENCE = (
     "(no Google ownership claim; user responsible for lawful use and third-party rights)"
 )
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+_MAX_AUDIO_BYTES = 100 * 1024 * 1024  # cap unbounded public audio download in RAM
 _PUBLIC_CLIPS_HINT = (
     "Pass --allow-public-clips on the CLI or allow_public_clips=true over MCP to acknowledge "
     "that Flow Music clips are reachable by public URL."
@@ -344,19 +345,42 @@ class FlowMusicSoundGenerator:
         with httpx.Client(
             follow_redirects=False, timeout=_HTTP_TIMEOUT, transport=self.transport
         ) as plain:
-            reply = _send(
-                lambda: plain.get(audio_url),
-                action="downloading Flow Music audio",
-                charged_on_error="yes",
-            )
-        _check_status(reply, charged="yes")
-        if not reply.content:
+
+            def _stream() -> bytes:
+                with plain.stream("GET", audio_url) as reply:
+                    _check_status(reply, charged="yes")
+                    body = bytearray()
+                    for chunk in reply.iter_bytes():
+                        body += chunk
+                        if len(body) > _MAX_AUDIO_BYTES:
+                            raise ConfigurationError(
+                                "Flow Music audio download exceeded the maximum allowed size.",
+                                charged="yes",
+                                remediation_hint="Download the clip from www.flowmusic.app.",
+                            )
+                return bytes(body)
+
+            try:
+                content = _stream()
+            except httpx.TimeoutException as exc:
+                raise TransportTimeoutError(
+                    "Flow Music timed out while downloading Flow Music audio.",
+                    charged="no" if isinstance(exc, httpx.ConnectTimeout) else "yes",
+                    remediation_hint="Check your connection and retry.",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise NetworkError(
+                    "Flow Music network error while downloading Flow Music audio.",
+                    charged="no" if isinstance(exc, httpx.ConnectError) else "yes",
+                    remediation_hint="Check connectivity to www.flowmusic.app and retry.",
+                ) from exc
+        if not content:
             raise ConfigurationError(
                 "Flow Music audio download returned empty bytes.",
                 charged="yes",
                 remediation_hint="Download the clip from www.flowmusic.app or retry.",
             )
-        return reply.content
+        return content
 
 
 @contextmanager
@@ -402,7 +426,11 @@ def _lines_until(reply: httpx.Response, deadline: float) -> Generator[str]:
         *lines, buffer = _SSE_NEWLINE.split(buffer + chunk)
         yield from lines
         if time.monotonic() >= deadline:
-            return
+            raise TransportTimeoutError(
+                "Flow Music event stream timed out.",
+                charged="maybe",
+                remediation_hint="Check www.flowmusic.app before retrying.",
+            )
     if buffer:
         yield buffer
 

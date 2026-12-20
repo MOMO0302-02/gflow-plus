@@ -7,7 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
-from gflow_cli.errors import ConfigurationError
+from gflow_cli.errors import ConfigurationError, SecurityError
 from gflow_cli.profile_lease import (
     _lock_nonblocking,  # pyright: ignore[reportPrivateUsage]
     _unlock,  # pyright: ignore[reportPrivateUsage]
@@ -24,8 +24,19 @@ def run_lock(manifest_path: Path, owner: str, *, label: str = "Movie run") -> Ge
     """
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = manifest_path.with_name(f".{manifest_path.stem}.lock")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    if lock_path.is_symlink():
+        raise SecurityError(
+            f"Refusing to follow a symlinked lock path: {lock_path}",
+            remediation_hint="Remove the symlink at the lock path and retry.",
+        )
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
     try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            # Windows msvcrt.locking requires the locked byte to exist.
+            os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
         try:
             _lock_nonblocking(fd)
         except OSError:

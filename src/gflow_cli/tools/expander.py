@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import time
 import urllib.error
 import urllib.parse
@@ -406,10 +407,11 @@ class PromptExpander:
             except OSError as e:
                 log.warning("prompt_expander_multimodal_read_error", path=path, error=str(e))
                 continue
+            mime_type = mimetypes.guess_type(path)[0] or "image/jpeg"
             parts.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                    "image_url": {"url": f"data:{mime_type};base64,{encoded}"},
                 }
             )
 

@@ -288,7 +288,7 @@ def _download(client: httpx.Client, clip: _Clip) -> bytes:
     try:
         with client.stream("GET", clip.url) as response:
             _check_status(response, file=True)
-            if not response.headers.get("content-type", "").startswith("audio/"):
+            if not response.headers.get("content-type", "").lower().startswith("audio/"):
                 raise _not_audio()
             body = bytearray()
             for chunk in response.iter_bytes():

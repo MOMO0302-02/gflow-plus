@@ -83,7 +83,7 @@ class ElevenLabsSoundGenerator:
                 remediation_hint="Check connectivity to api.elevenlabs.io and run the plan again.",
             ) from exc
         _check_status(response)
-        if not response.content or not response.headers.get("content-type", "").startswith(
+        if not response.content or not response.headers.get("content-type", "").lower().startswith(
             "audio/"
         ):
             raise ConfigurationError(

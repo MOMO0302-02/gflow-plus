@@ -131,34 +131,43 @@ def _fit_with_ffmpeg(
         src = root / "source.audio"
         dst = root / "fitted.mp3"
         src.write_bytes(raw_audio)
-        proc = subprocess.run(  # noqa: S603 - fixed argv, ffmpeg resolved via shutil.which
-            [
-                ffmpeg,
-                "-y",
-                "-v",
-                "error",
-                # looping, or reporting the encoded length on stdout instead
-                *(("-stream_loop", "-1") if loop else ("-progress", "pipe:1")),
-                "-i",
-                str(src),
-                "-t",
-                f"{target_seconds:.3f}",
-                "-vn",
-                "-ar",
-                str(_SAMPLE_RATE),
-                "-ac",
-                "2",
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                str(dst),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(  # noqa: S603 - fixed argv, ffmpeg resolved via shutil.which
+                [
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    # looping, or reporting the encoded length on stdout instead
+                    *(("-stream_loop", "-1") if loop else ("-progress", "pipe:1")),
+                    "-i",
+                    str(src),
+                    "-t",
+                    f"{target_seconds:.3f}",
+                    "-vn",
+                    "-ar",
+                    str(_SAMPLE_RATE),
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
+                    str(dst),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ConfigurationError(
+                "ffmpeg timed out while trimming/encoding the audio.",
+                charged="yes",
+                remediation_hint="Install `gflow-cli[chain]` or retry with a shorter target.",
+            ) from exc
         if proc.returncode != 0 or not dst.is_file():
             raise ConfigurationError(
                 f"ffmpeg could not trim/encode the audio (exit {proc.returncode}).",
