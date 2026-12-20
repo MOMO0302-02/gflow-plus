@@ -160,6 +160,12 @@ async def _verify_migrated(profile: Path, mp: pytest.MonkeyPatch) -> None:
     await _verify_migrated_host_fallback(profile, source="test")
 
 
+async def _flow_music_login(profile: Path, mp: pytest.MonkeyPatch) -> None:
+    from gflow_cli.auth import flow_music
+
+    await flow_music.login_flow_music(profile.name.removeprefix("profile_"), browser="internal")
+
+
 async def _cookie_read(profile: Path, mp: pytest.MonkeyPatch) -> None:
     from gflow_cli.auth import cookies
 
@@ -171,6 +177,7 @@ SITES = {
     "api/client.py": _client,
     "api/transports/ui_automation.py": _ui_automation,
     "auth/internal_chromium.py": _internal_login,
+    "auth/flow_music.py": _flow_music_login,
     "auth/real_chrome.py": _chrome_owned_login,
     "auth/renew.py": _renew,
     "auth/verification.py#session": _verify_session,
@@ -192,6 +199,7 @@ async def test_every_launch_site_carries_the_proxy(
     fake = _recording_playwright(seen)
     monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", fake)
     monkeypatch.setattr("gflow_cli.api.transports.ui_automation.async_playwright", fake)
+    monkeypatch.setattr("playwright.async_api.async_playwright", fake)
     monkeypatch.setattr("gflow_cli.browser_manager.channel_for_profile", lambda _p: None)
     monkeypatch.setattr(
         "gflow_cli.browser_manager.ensure_profile_engine_compatible", lambda _p, _c: None
