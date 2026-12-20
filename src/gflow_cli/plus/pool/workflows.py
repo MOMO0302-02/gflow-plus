@@ -276,7 +276,9 @@ def _materialize_frame_refs(
         if reusable is not None:
             media_id, display_name, proj_id, local_path, sha, up_profile = reusable
             same_project = not explicit_project or str(explicit_project) == proj_id
-            same_profile = not inferred_profile or inferred_profile == up_profile
+            same_profile = (not job.preferred_profile or job.preferred_profile == up_profile) and (
+                not inferred_profile or inferred_profile == up_profile
+            )
             if same_project and same_profile:
                 ref_prefix = "start_image_ref" if key == "start_image" else "end_image_ref"
                 payload.pop(key, None)
@@ -348,6 +350,7 @@ def _try_reuse_in_project_image_refs(
     key: str,
     explicit_project: object,
     inferred_profile: str | None,
+    preferred_profile: str | None = None,
 ) -> tuple[bool, str | None]:
     """Bind all-upstream ``ref_paths`` in-place when they share one project & profile."""
     if not entries or not all(is_job_ref(e) for e in entries):
@@ -363,6 +366,7 @@ def _try_reuse_in_project_image_refs(
         or len(profs) != 1
         or (explicit_project and str(explicit_project) not in projs)
         or (inferred_profile and inferred_profile not in profs)
+        or (preferred_profile and preferred_profile not in profs)
     ):
         return False, None
     proj_id = next(iter(projs))
@@ -421,6 +425,7 @@ def materialize_payload(
                 key=key,
                 explicit_project=payload.get("project_id"),
                 inferred_profile=inferred_profile,
+                preferred_profile=job.preferred_profile,
             )
             if reused:
                 inferred_profile = img_prof

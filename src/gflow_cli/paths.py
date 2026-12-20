@@ -140,7 +140,9 @@ def extend_output_path(output_dir: Path, *, media_id: str) -> Path:
     that clip; the tag is the one ``_unique_display_name`` gives a re-uploaded file (#792).
     shortcut: checks the local file only, so a cloud ``storage_uri`` key is still reused.
     """
-    path = output_dir / "videos" / date.today().isoformat() / f"{media_id}_extend.mp4"
+    path = (
+        output_dir / "videos" / date.today().isoformat() / f"{validate_job_id(media_id)}_extend.mp4"
+    )
     return path.with_name(f"{path.stem}-{uuid4().hex[:8]}.mp4") if path.exists() else path
 
 

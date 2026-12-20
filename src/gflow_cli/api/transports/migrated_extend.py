@@ -32,6 +32,7 @@ import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api.transports._common import raise_if_known_landing
+from gflow_cli.api.transports._mc_common import BATCHEXECUTE_GLOB
 from gflow_cli.api.transports.batchexecute import current_workflow, find_record, parse_frames
 from gflow_cli.api.transports.migrated_composer import (
     LISTING_RPC,
@@ -418,6 +419,7 @@ async def _source_clip(page: Page, *, project_id: str, media_id: str) -> SourceC
         await page.goto(
             MIGRATED_CLIP_URL.format(project_id=project_id, media_id=media_id),
             wait_until="domcontentloaded",
+            timeout=45_000,
         )
         return await asyncio.wait_for(found, LISTING_BUDGET_S)
     except TimeoutError as exc:
@@ -501,7 +503,12 @@ def _released_rpc(rpcids: list[str], *, is_submit: bool) -> str | None:
 
 
 def _route_guard(
-    *, media_id: str, workflow_id: str, aspect: str | None, facts: dict[str, str | None]
+    *,
+    media_id: str,
+    workflow_id: str,
+    aspect: str | None,
+    facts: dict[str, str | None],
+    on_refused: Callable[[GFlowError], None] | None = None,
 ) -> Callable[[Any, Any], Awaitable[None]]:
     """The ``page.route`` handler: abort a wrong request, release a right one."""
     released_submits = 0
@@ -524,6 +531,8 @@ def _route_guard(
             log.warning(
                 "migrated_extend.request_refused", rpcs=rpcids, error=type(verdict).__name__
             )
+            if on_refused is not None:
+                on_refused(verdict)
             return
         if is_submit:
             released_submits += 1
@@ -543,13 +552,17 @@ def _started_handler(
 
     def started(info: VideoStarted) -> None:
         if info.workflow_id == workflow_id:
-            raise WireFormatError(
+            err = WireFormatError(
                 detail=(
                     f"migrated host: Flow's {EXTEND_SUBMIT_RPC} reply names the source clip's "
                     "own workflow, not a new generation — Flow may still have billed it"
                 ),
                 route=f"batchexecute:{EXTEND_SUBMIT_RPC}",
+                charged="maybe",
             )
+            err.next_action = "reconcile"
+            err.retryable = False
+            raise err
         if not facts:
             log.warning("migrated_extend.no_submit_facts", workflow_id=info.workflow_id)
         if on_started is not None:
@@ -589,19 +602,28 @@ async def run_extend(  # noqa: PLR0913
         await page.keyboard.insert_text(prompt)
 
     facts: dict[str, str | None] = {}
+    route_error: asyncio.Future[GFlowError] = asyncio.get_running_loop().create_future()
+
+    def on_refused(verdict: GFlowError) -> None:
+        if not route_error.done():
+            verdict.charged, verdict.next_action, verdict.retryable = "no", "retry", True
+            route_error.set_result(verdict)
 
     def check(rpcid: str, body: str) -> GFlowError | None:
         return batch_request_problem(
             [rpcid], body, media_id=media_id, workflow_id=workflow_id, aspect=aspect
         )
 
-    guard = _route_guard(media_id=media_id, workflow_id=workflow_id, aspect=aspect, facts=facts)
+    guard = _route_guard(
+        media_id=media_id,
+        workflow_id=workflow_id,
+        aspect=aspect,
+        facts=facts,
+        on_refused=on_refused,
+    )
     started = _started_handler(workflow_id=workflow_id, facts=facts, on_started=on_started)
 
-    def is_batchexecute(url: str) -> bool:
-        return "batchexecute" in url
-
-    await page.route(is_batchexecute, guard)
+    await page.route(BATCHEXECUTE_GLOB, guard)
     try:
         record = await composer.submit_and_observe(
             page,
@@ -611,10 +633,11 @@ async def run_extend(  # noqa: PLR0913
             submit_rpcs=(EXTEND_SUBMIT_RPC,),
             submit_selector=EXTEND_SUBMIT,
             request_check=check,
+            route_error=route_error,
         )
     finally:
         try:
-            await page.unroute(is_batchexecute, guard)
+            await page.unroute(BATCHEXECUTE_GLOB, guard)
         except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
             log.debug("migrated_extend.unroute_failed", error=type(exc).__name__)
     url = str(page.url)

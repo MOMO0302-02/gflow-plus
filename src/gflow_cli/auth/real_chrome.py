@@ -18,6 +18,7 @@ from gflow_cli.errors import (
     AuthBrowserRejectedError,
     AuthLoginTimeoutError,
     AuthMissingError,
+    ConfigurationError,
     IdentityRecheckPendingError,
     ProfileLockedError,
     SecurityError,
@@ -422,8 +423,9 @@ class RealChromeStrategy(AuthStrategy):
                 "Google Chrome not found on system. "
                 "Please install Chrome or use '--browser internal'."
             )
-            raise RuntimeError(
+            raise ConfigurationError(
                 msg,
+                remediation_hint="Install Google Chrome or pass '--browser internal'.",
             )
 
         chrome_args = _build_chrome_args(

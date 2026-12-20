@@ -200,7 +200,8 @@ def _recorded_upload(
         resolved = path.resolve()
         if resolved.stat().st_size > MAX_IMAGE_BYTES:
             return None  # validate_image_file refuses it at upload; do not hash it first
-        sha256 = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        with resolved.open("rb") as file_handle:
+            sha256 = hashlib.file_digest(file_handle, "sha256").hexdigest()
         repo = recorder.repository
         # shortcut: only the newest record of this file is checked; a copy uploaded to
         # this project before a newer one elsewhere is uploaded again. Fine for the

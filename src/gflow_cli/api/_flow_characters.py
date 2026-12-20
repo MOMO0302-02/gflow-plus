@@ -647,8 +647,32 @@ class CharacterSurface(MediaEditSurface):
                 route="generateCharacterImage",
             )
 
-        workflow_id: str = cast(str, wf["name"])
-        media_id: str = cast(str, wf["metadata"]["primaryMediaId"])
+        raw_wf_id = wf.get("name")
+        raw_meta = wf.get("metadata")
+        raw_media_id = (
+            cast("JsonObject", raw_meta).get("primaryMediaId")
+            if isinstance(raw_meta, dict)
+            else None
+        )
+        if (
+            not isinstance(raw_wf_id, str)
+            or not raw_wf_id
+            or not isinstance(raw_media_id, str)
+            or not raw_media_id
+        ):
+            err = WireFormatError(
+                detail=(
+                    f"generateCharacterImage returned a workflow missing name or "
+                    f"metadata.primaryMediaId; keys={sorted(wf)}"
+                ),
+                route="generateCharacterImage",
+                charged="yes",
+            )
+            err.retryable = False
+            err.next_action = "reconcile"
+            raise err
+        workflow_id: str = raw_wf_id
+        media_id: str = raw_media_id
 
         # ------------------------------------------------------------------
         # Download the generated image INSIDE the client boundary.

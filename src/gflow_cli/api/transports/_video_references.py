@@ -38,7 +38,12 @@ from gflow_cli.api.transports._video_common import (
     screenshot_clause,
 )
 from gflow_cli.api.transports._video_picker_project import PickerProjectMixin
-from gflow_cli.errors import MediaUploadRejectedError, ReferenceNotFoundError, TransportTimeoutError
+from gflow_cli.errors import (
+    MediaUploadRejectedError,
+    ReferenceNotFoundError,
+    TransportTimeoutError,
+    nothing_submitted,
+)
 from gflow_cli.file_integrity import matches_recorded_file
 
 if TYPE_CHECKING:
@@ -191,6 +196,14 @@ class ReferenceAttachMixin(PickerProjectMixin):
                 await asyncio.sleep(0.5)
             if not uploaded:
                 log.warning("ui_automation_video.upload_incomplete", target=log_label)
+                with nothing_submitted():
+                    raise TransportTimeoutError(
+                        detail=(
+                            f"uploadImage response did not arrive within {timeout_s:.0f}s "
+                            f"for {log_label}; aborted before adding an empty slot."
+                        ),
+                        route=UPLOAD_IMAGE_ROUTE,
+                    )
             else:
                 # Fail loud on a rejected upload instead of committing an empty
                 # slot that silently falls back to T2V (#125). Typed (#287) so

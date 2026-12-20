@@ -171,6 +171,7 @@ class PoolJob:
     updated_at: str = ""
     owner: str | None = None
     superseded_by: str | None = None
+    skip_if_exists: bool = True
 
     def to_public_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {

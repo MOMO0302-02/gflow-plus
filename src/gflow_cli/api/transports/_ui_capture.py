@@ -283,12 +283,15 @@ class BatchCaptureMixin(GenerationSettingsMixin):
         two halves so the listener is attached synchronously before
         ``_send_prompt`` issues the click.
         """
-        captured, _detach = UiAutomationTransport._attach_batch_response_listener(page)
-        return await UiAutomationTransport._await_captured(
-            captured,
-            timeout_s,
-            poll_interval_s=poll_interval_s,
-        )
+        captured, detach = UiAutomationTransport._attach_batch_response_listener(page)
+        try:
+            return await UiAutomationTransport._await_captured(
+                captured,
+                timeout_s,
+                poll_interval_s=poll_interval_s,
+            )
+        finally:
+            detach()
 
     # ------------------------------------------------------------------
     # Internal helpers — image download (unit 3.8)

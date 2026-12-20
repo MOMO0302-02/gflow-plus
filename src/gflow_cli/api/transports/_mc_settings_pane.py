@@ -734,6 +734,16 @@ class SettingsPaneMixin(EditorGateMixin):
                 ),
             )
         await items.nth(hits[0]).click(timeout=4000)
+        confirmed = await _wait_image_model_bound(page, pane, matcher)
+        if not confirmed:
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: picked video model {offered[hits[0]]!r} "
+                    f"(requested {model.value!r}) but the picker did not confirm it "
+                    "(host=migrated)"
+                ),
+                charged="no",
+            )
         log.info("migrated.model_selected", model=offered[hits[0]], requested=model.value)
 
     async def _select_image_aspect(self, page: Page, pane: Any, aspect: ImageAspect) -> None:
@@ -838,6 +848,15 @@ class SettingsPaneMixin(EditorGateMixin):
             )
         await items.nth(hits[0]).click(timeout=4000)
         confirmed = await _wait_image_model_bound(page, pane, matcher)
+        if not confirmed:
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: picked image model {offered[hits[0]]!r} "
+                    f"(requested {model.value!r}) but the picker did not confirm it "
+                    "(host=migrated)"
+                ),
+                charged="no",
+            )
         log.info(
             "migrated.image_model_selected",
             model=offered[hits[0]],

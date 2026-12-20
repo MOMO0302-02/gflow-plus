@@ -24,6 +24,8 @@ import contextlib
 import ctypes
 import os
 import sys
+import threading
+import weakref
 from collections.abc import AsyncGenerator
 from ctypes import wintypes
 from typing import Any
@@ -153,22 +155,59 @@ def _read_chrome_window(user32: Any, kernel32: Any, hwnd: int) -> tuple[int, int
     return int(hwnd), owner, left, top
 
 
+_WIN32_LOCK = threading.Lock()
+_win32_apis: tuple[Any, Any] | None = None
+
+
+def _get_win32_apis() -> tuple[Any, Any]:
+    """Configure and cache ``(user32, kernel32)`` ctypes signatures once (Win64-safe)."""
+    global _win32_apis
+    if _win32_apis is not None:
+        return _win32_apis
+    with _WIN32_LOCK:
+        if _win32_apis is not None:
+            return _win32_apis
+        # Windows-only ctypes members are unknown to a type checker on Linux and macOS.
+        windll: Any = getattr(ctypes, "windll")  # noqa: B009
+        user32: Any = windll.user32
+        kernel32: Any = windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.FlashWindowEx.argtypes = [ctypes.POINTER(_FLASHWINFO)]
+        user32.FlashWindowEx.restype = wintypes.BOOL
+        _win32_apis = (user32, kernel32)
+        return _win32_apis
+
+
 def _win32_hide_offscreen_chrome() -> int:
-    # Windows-only ctypes members are unknown to a type checker on Linux and macOS.
-    windll: Any = getattr(ctypes, "windll")  # noqa: B009
-    user32: Any = windll.user32
-    kernel32: Any = windll.kernel32
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+    user32, kernel32 = _get_win32_apis()
     hidden_count = 0
     chrome_windows: list[tuple[int, int, int, int]] = []
     offscreen_owners: set[int] = set()
@@ -215,28 +254,63 @@ def _win32_hide_offscreen_chrome() -> int:
     return hidden_count
 
 
+class _StealthWatcher:
+    """One ref-counted background taskbar watcher per asyncio event loop."""
+
+    def __init__(self) -> None:
+        self.refcount = 0
+        self.poll_interval_s = 0.25
+        self.task: asyncio.Task[None] | None = None
+        self.stop = asyncio.Event()
+
+    async def _watch(self) -> None:
+        while not self.stop.is_set():
+            await asyncio.to_thread(hide_offscreen_chrome_windows)
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=self.poll_interval_s)
+            except TimeoutError:
+                continue
+
+    def acquire(self, poll_interval_s: float) -> None:
+        self.refcount += 1
+        if self.refcount == 1:
+            self.poll_interval_s = poll_interval_s
+            self.stop = asyncio.Event()
+            self.task = asyncio.create_task(self._watch(), name="gflow-plus-win-stealth")
+        else:
+            self.poll_interval_s = min(self.poll_interval_s, poll_interval_s)
+
+    async def release(self) -> None:
+        self.refcount = max(0, self.refcount - 1)
+        if self.refcount > 0:
+            return
+        self.stop.set()
+        task, self.task = self.task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+_WATCHERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _StealthWatcher] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 @contextlib.asynccontextmanager
 async def taskbar_stealth_guard(*, poll_interval_s: float = 0.25) -> AsyncGenerator[None, None]:
-    """Background watcher that hides newly launched off-screen Chrome windows."""
+    """Ref-counted shared background watcher that hides newly launched off-screen Chrome windows."""
     if not is_stealth_enabled():
         yield
         return
 
-    stop = asyncio.Event()
-
-    async def _watch() -> None:
-        while not stop.is_set():
-            hide_offscreen_chrome_windows()
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=poll_interval_s)
-            except TimeoutError:
-                continue
-
-    task = asyncio.create_task(_watch(), name="gflow-plus-win-stealth")
+    loop = asyncio.get_running_loop()
+    watcher = _WATCHERS.get(loop)
+    if watcher is None:
+        watcher = _StealthWatcher()
+        _WATCHERS[loop] = watcher
+    watcher.acquire(poll_interval_s)
     try:
         yield
     finally:
-        stop.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await watcher.release()

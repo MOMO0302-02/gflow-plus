@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.2] - 2026-12-20
+
+### 中文更新说明
+
+#### 计费安全与并发可靠性修复
+- **多账号池原子化与防误扣费**：取消与启动（`claim_queued_to_running`）、并发重复重试（`create_retry_jobs_atomic`）及出口档位/冷却更新改为单事务 `BEGIN IMMEDIATE` 原子操作；提交后非 `GFlowError` 异常不再误标 `charged="no"`，而是如实标记 `indeterminate`/`charged="maybe"`；移除孤儿任务无校验的 `len(rows)==1` 误认领兜底；修复浏览器冷启动并发双开与热浏览器被替换冲突；防止跨号重试/依赖复用混入他号 `project_id` 或引用。
+- **Flow 传输层与安全加固**：修复异步生图 `Future` 重复结算与经典 `ogiZ0b` 慢请求误抢旁路图片；`agentic` 生图基线抓取提前至发 prompt 前；补齐提交后超时/失败的 `charged="maybe"`/`next_action="reconcile"`/`retryable=False` 语义与已扣费视频下载恢复提示；模型切换回读未确认立即停发；`uploadImage` 超时不再盲点“添加到提示词”；补齐 `try...finally` 监听清理、批量 `url_rpcids` 匹配、JS `AbortController` 超时、双装捕获钩子递归保护、`Retry-After` 钳位及跨事件循环锁隔离；补齐单任务参考图、`manifest_path`、`gflow_instructions_add/apply` 的 UNC/SMB 网络路径拦截。
+- **核心服务、数据层与认证修复**：`history_prompts=redacted` 不再把哈希填进 `@` 提及名；`_verify_migrated_host_fallback` 补齐 `ProfileLease` 并改用严格域名比较；SQLite `busy_timeout` 移到 `journal_mode=WAL` 之前、只读 URI 改为 `as_uri()`；修复重复上传同一 `flow_media_id` 撞唯一索引崩溃；`gflow serve --profile` 正确透传账号；`_audio_fit.py` 指定 UTF-8 并拦截子进程超时防扣费后编码崩溃；`flow_music.py` 下载加 100 MB 上限且超期报错改为超时；补齐 `data/redaction.py` 密钥脱敏、`paths.py` ID 校验及 `video_captions.py` 奇数尺寸取偶。
+
+#### 性能与工程优化
+- **Windows 后台守护与只读 SQLite 统一**：`win_stealth.py` 改为按事件循环引用计数的 `asyncio.to_thread` 单例守卫并补齐 Win64 `ctypes` 签名；抽出共享 `open_readonly_sqlite`（`as_uri()` + `?mode=ro`）替换 `plus/pool/` 下 8 处裸 URI。
+- **传输层与视频处理提速**：`migrated_video_upscale.py` 先按 `url_rpcids` 过滤再读响应体；`batchexecute.py:_walk_lists()` 改为惰性生成器；`migrated_extend.py` 路由收窄至 `BATCHEXECUTE_GLOB`；`_mc_video_ref.py`/`migrated_existing_refs.py` 固定 `sleep` 改为条件轮询；`_post_json` 支持可选 `timeout`（同步 `upsampleImage` 设 120s）并为裸 `goto`/`reload` 补 45s 超时；3 处 `read_bytes()` 哈希改为 `hashlib.file_digest` 流式计算；`video_assembly.py` 改为 `demux` 计包消除整片双倍解码；`resolve_seed_image_by_*` 排除已替代记录。
+- **CI 与测试配置**：`.github/workflows/ci.yml` 16 处裸 `uv run` 改为 `uv run --no-sync`；`pyproject.toml` 补上 `asyncio_default_fixture_loop_scope = "function"` 消除告警。
+
+### English Release Notes
+
+#### Billing Safety & Concurrency Fixes
+- **Atomic pool transitions & safe failure accounting**: made cancel-vs-start (`claim_queued_to_running`), concurrent retries (`create_retry_jobs_atomic`), and egress/account cooldown updates atomic `BEGIN IMMEDIATE` transactions; non-`GFlowError` post-submit exceptions now report `indeterminate`/`charged="maybe"` instead of `charged="no"`; removed unverified `len(rows)==1` orphan fallback; added per-profile browser init locks and blocked replacing leased warm slots; prevented foreign `project_id`/ref leaks across auto-routed retries and dependent jobs.
+- **Transport & security hardening**: guarded async image `Future` settlements and tracked `ogiz0b_request_seen`; captured `agentic` baseline before `send_prompt()`; stamped post-submit timeouts/failures across `agentic`, `experimental/*`, `migrated_upscale`, `migrated_video_upscale`, `migrated_extend`, and `agent_only_composer` with `reconcile`/`retryable=False` (and `charged="yes"` recovery hints on billed video downloads); required model read-back confirmation before spend; refused blind "Add to Prompt" clicks after `uploadImage` timeout; wrapped listener cleanup in `try...finally`; added batched `url_rpcids` matching, JS `AbortController` timeouts, double-install hook guards, `Retry-After` clamping, per-loop locks, and UNC/SMB network-path guards across single-job inputs, `manifest_path`, and `gflow_instructions_add/apply`.
+- **Core services, data & auth fixes**: kept real names on `ResolvedMention` under `history_prompts=redacted`; wrapped `_verify_migrated_host_fallback` in `ProfileLease` with exact `(scheme, netloc)` comparison; moved SQLite `PRAGMA busy_timeout` before `WAL` and used `as_uri()`; reused existing asset IDs in `record_upload_image`; forwarded `--profile` in `gflow serve`; added UTF-8 + timeout handling in `_audio_fit.py`, 100 MB cap + `TransportTimeoutError` in `flow_music.py`, expanded `data/redaction.py`, `validate_job_id` in `extend_output_path`, and even dimensions in `video_captions.py`.
+
+#### Performance & Hygiene Upgrades
+- **Windows stealth watcher & shared read-only SQLite opener**: replaced per-job synchronous `EnumWindows` loops with a single ref-counted `asyncio.to_thread` watcher and Win64 `ctypes` signatures; added `open_readonly_sqlite` (`as_uri()` + `?mode=ro`) across `plus/pool/`.
+- **Transport & media efficiency**: filtered `_export_refusal_listener` by `url_rpcids` before reading response bodies; converted `_walk_lists()` to a lazy generator; narrowed `migrated_extend.py` route matching to `BATCHEXECUTE_GLOB`; replaced fixed mention sleeps with condition polls; added optional `timeout` on `_post_json` (`120_000` for sync `upsampleImage`) and explicit `45_000` on bare `goto`/`reload`; switched 3 SHA-256 sites to `hashlib.file_digest`; eliminated double full-video decode in `video_assembly.py`; excluded superseded rows in `resolve_seed_image_by_*`.
+- **CI & pytest config**: switched 16 bare `uv run` steps in `.github/workflows/ci.yml` to `uv run --no-sync` and set `asyncio_default_fixture_loop_scope = "function"` in `pyproject.toml`.
+
 ## [1.14.1] - 2026-12-20
 
 ### 中文更新说明

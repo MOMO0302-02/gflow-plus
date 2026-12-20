@@ -37,6 +37,7 @@ from gflow_cli.errors import GFlowError, QueueSchemaError, TransportTimeoutError
 from gflow_cli.plus.config import get_plus_settings
 from gflow_cli.plus.pool.browser_pool import get_warm_browser_pool
 from gflow_cli.plus.pool.models import ChargedState, ExecutionOutcome
+from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 from gflow_cli.plus.pool.workflows import is_job_ref, payload_has_job_refs
 from gflow_cli.plus.win_stealth import taskbar_stealth_guard
 from gflow_cli.worker import codec
@@ -132,7 +133,7 @@ def lookup_media_owner(
     resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
     if not resolved_db.is_file():
         return None, None
-    con = sqlite3.connect(f"file:{resolved_db.as_posix()}?mode=ro", uri=True)
+    con = open_readonly_sqlite(resolved_db)
     try:
         row = con.execute(
             """
@@ -165,7 +166,7 @@ def lookup_media_local_path(
     resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
     if not resolved_db.is_file():
         return None
-    con = sqlite3.connect(f"file:{resolved_db.as_posix()}?mode=ro", uri=True)
+    con = open_readonly_sqlite(resolved_db)
     try:
         rows = con.execute(
             """
@@ -494,18 +495,15 @@ async def execute_via_worker(
         out_dir: Path,
         settings: Any = None,
     ) -> Any:
-        effective = settings
-        if proxy:
-            base = settings if settings is not None else get_settings()
-            if getattr(base, "browser_proxy", None) != proxy:
-                effective = base.model_copy(update={"browser_proxy": proxy})
-        return browser_pool.checkout(
+        return _checkout_worker_client(
+            browser_pool,
             profile,
+            proxy=proxy,
             profile_dir=profile_dir,
             headless=headless,
             transport=transport,
             out_dir=out_dir,
-            settings=effective,
+            settings=settings,
         )
 
     worker = FlowWorker(
@@ -554,6 +552,8 @@ async def execute_via_worker(
             error_detail=exc.detail or str(exc),
             charged=charged,
         )
+    except Exception as exc:  # noqa: BLE001 — fail closed on unexpected post-submit errors
+        return _unexpected_worker_outcome(profile, claimed, worker, resolved_task_id, exc)
     finally:
         worker.close()
 
@@ -566,6 +566,54 @@ async def execute_via_worker(
             charged="maybe",
         )
     return _outcome_from_task(final, profile=profile, db_path=db_path)
+
+
+def _checkout_worker_client(
+    browser_pool: Any,
+    profile: str,
+    *,
+    proxy: str | None,
+    profile_dir: Path,
+    headless: bool,
+    transport: str | None,
+    out_dir: Path,
+    settings: Any = None,
+) -> Any:
+    effective = settings
+    if proxy:
+        base = settings if settings is not None else get_settings()
+        if getattr(base, "browser_proxy", None) != proxy:
+            effective = base.model_copy(update={"browser_proxy": proxy})
+    return browser_pool.checkout(
+        profile,
+        profile_dir=profile_dir,
+        headless=headless,
+        transport=transport,
+        out_dir=out_dir,
+        settings=effective,
+    )
+
+
+def _unexpected_worker_outcome(
+    profile: str,
+    claimed: QueueTask | None,
+    worker: FlowWorker,
+    resolved_task_id: str,
+    exc: Exception,
+) -> ExecutionOutcome:
+    post_submit = False
+    if claimed is not None:
+        try:
+            post_submit = not _still_presubmit(worker.repo.read_checkpoint(resolved_task_id))
+        except Exception:  # noqa: BLE001 — unreadable checkpoint must assume possible spend
+            post_submit = True
+    return ExecutionOutcome(
+        status="indeterminate" if post_submit else "failed",
+        profile=profile,
+        error_type=type(exc).__name__,
+        error_detail=str(exc),
+        charged="maybe" if post_submit else "no",
+    )
 
 
 async def _run_edit_on_client(
@@ -727,6 +775,15 @@ async def _execute_media_edit(
             error_type=exc.problem_type,
             error_detail=exc.detail or str(exc),
             charged=charged,
+        )
+    except Exception as exc:  # noqa: BLE001 — fail closed if edit raised after billing started
+        return ExecutionOutcome(
+            status="indeterminate" if started_billed else "failed",
+            profile=profile,
+            media_id=media_id,
+            error_type=type(exc).__name__,
+            error_detail=str(exc),
+            charged="maybe" if started_billed else "no",
         )
 
 
@@ -901,7 +958,7 @@ def _resolve_catalog_metadata(media_id: str | None, *, db_path: Path) -> dict[st
     """Read ``flow_project_id``, ``display_name``, and ``quoted_credits`` from ``gflow.db``."""
     if not media_id or not db_path.exists():
         return {}
-    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    con = open_readonly_sqlite(db_path)
     meta: dict[str, Any] = {}
     try:
         row = con.execute(
@@ -944,7 +1001,7 @@ def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
         return (str(existing),)
     if not task.flow_media_id or not db_path.exists():
         return ()
-    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    con = open_readonly_sqlite(db_path)
     try:
         rows = con.execute(
             """

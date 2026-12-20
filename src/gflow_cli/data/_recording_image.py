@@ -71,7 +71,8 @@ class ImageRecordingMixin(RecorderCore):
             ),
         )
 
-        asset_id = _new_id()
+        existing_asset = repo.get_asset_by_flow_media_id(profile_name, asset.name)
+        asset_id = existing_asset.id if existing_asset is not None else _new_id()
         media_type = mimetypes.guess_type(image_path.name)[0]
         repo.upsert_asset(
             AssetRecord(

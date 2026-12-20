@@ -149,7 +149,7 @@ async def test_migrated_submit_refuses_a_missing_or_changed_second_quote(
     page = object()
     with pytest.raises(CreditCapExceededError) as caught:
         await migrated_composer._refresh_credit_quote(page, 10, 8)
-    assert caught.value.quoted is None
+    assert caught.value.quoted == fresh
     read.assert_awaited_once_with(page, 10)
 
 

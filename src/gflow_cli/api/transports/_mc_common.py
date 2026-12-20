@@ -17,6 +17,7 @@ from urllib.parse import unquote_plus, urlsplit
 from uuid import uuid4
 
 import structlog
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from gflow_cli.api._engine import engine_timeout_errors, retryable_engine_errors
@@ -1112,8 +1113,10 @@ async def _project_snapshot(
             )
         return await field.input_value(), tiles
     finally:
-        await probe.close()
-        await page.bring_to_front()  # the composer's typing and `@` picker need focus
+        with contextlib.suppress(PlaywrightError):
+            await probe.close()
+        with contextlib.suppress(PlaywrightError):
+            await page.bring_to_front()  # the composer's typing and `@` picker need focus
 
 
 def _first_uuid(text: str) -> str | None:
@@ -1817,14 +1820,16 @@ class SubmitWatch:
             if str(getattr(request, "method", "POST")).upper() != "GET":
                 self._agent_sent = True
             return
-        if (
-            not self._batch_sent
-            and "batchexecute" in url
-            and (rpcid := (url_rpcid(url) or body_rpcid(request_body(request)))) in self._rpcs
-        ):
-            self._seen = True
-            # Classic pages also fetch records via bOKtO; withhold `no`, never refuse click.
-            self._batch_sent = rpcid != DIRECT_COMMAND_SUBMIT_RPC
+        if not self._batch_sent and "batchexecute" in url:
+            url_ids = url_rpcids(url)
+            if not url_ids:
+                b_id = body_rpcid(request_body(request))
+                url_ids = (b_id,) if b_id else ()
+            matched = [r for r in url_ids if r in self._rpcs]
+            if matched:
+                self._seen = True
+                # Classic pages also fetch records via bOKtO; withhold `no`, never refuse click.
+                self._batch_sent = any(r != DIRECT_COMMAND_SUBMIT_RPC for r in matched)
 
     def agent_sent(self) -> bool:
         """True when a non-GET send left over the agent WebChannel."""

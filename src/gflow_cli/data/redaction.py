@@ -89,6 +89,10 @@ _SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # generic "120+ token chars" rule would also erase Flow media ids, which recovery
     # messages must name. Last, so it cannot cut a Bearer token or an address in two.
     (re.compile(r"0cAF[A-Za-z0-9_-]{100,}"), _REDACTED_TOKEN),
+    # Third-party API keys that may appear in error prose or headers.
+    (re.compile(r"(?<![\w-])xi-api-key\s*[:=]\s*\S+", re.IGNORECASE), "<redacted:secret>"),
+    (re.compile(r"(?<![\w-])AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"), _REDACTED_TOKEN),
+    (re.compile(r"(?<![\w-])sk-[A-Za-z0-9_-]{20,}"), _REDACTED_TOKEN),
 )
 # Any whitespace-delimited token carrying signed-query material — covers full
 # URLs and bare "path?X-Goog-Signature=..." fragments alike.
@@ -132,9 +136,28 @@ def redact_metadata(value: Any) -> Any:
             # its clientContext carries one, and while it is not a credential it
             # is account-correlatable and would otherwise survive verbatim into
             # any logged body or diagnostics bundle.
-            if lowered in {"token", "recaptchatoken", "sessionid", "session_id"}:
+            if lowered in {
+                "token",
+                "recaptchatoken",
+                "sessionid",
+                "session_id",
+                "access_token",
+                "refresh_token",
+            }:
                 out[key] = _REDACTED_TOKEN
-            elif lowered in {"authorization", "cookie", "set-cookie"}:
+            elif lowered in {
+                "authorization",
+                "cookie",
+                "set-cookie",
+                "api_key",
+                "apikey",
+                "x-api-key",
+                "x-goog-api-key",
+                "xi-api-key",
+                "secret",
+                "password",
+                "client_secret",
+            }:
                 out[key] = "<redacted:secret>"
             elif lowered in SENSITIVE_URL_KEYS and isinstance(item, str):
                 out[key] = _REDACTED_URL

@@ -115,11 +115,17 @@ class OperationsRepo(RepositoryBase):
             " AND (:profile IS NULL OR profile_name = :profile)",
             {"profile": profile},
         ).fetchall()
-        stale_ids = [
-            str(r["id"])
-            for r in rows
-            if _coerce_utc(datetime.fromisoformat(str(r["started_at"]))) < cutoff
-        ]
+        stale_ids: list[str] = []
+        for r in rows:
+            raw_started = r["started_at"]
+            if not isinstance(raw_started, str):
+                continue
+            try:
+                started = _coerce_utc(datetime.fromisoformat(raw_started))
+            except ValueError:
+                continue
+            if started < cutoff:
+                stale_ids.append(str(r["id"]))
         if dry_run or not stale_ids:
             return len(stale_ids)
         # SQLite variable limit is usually 999; 500 is safe.

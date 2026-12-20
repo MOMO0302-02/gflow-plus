@@ -29,6 +29,7 @@ from gflow_cli.api.transports._mc_common import (
     DIRECT_COMMAND_SUBMIT_RPC,
     IMAGE_RECOVERY_SETTLE_S,
     IMAGE_REPLY_BUDGET_S,
+    IMAGE_STATUS_RPC,
     IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
     LISTING_READ_BUDGET_S,
@@ -58,7 +59,6 @@ from gflow_cli.api.transports._mc_common import (
     body_rpcid,
     body_without_prompt,
     request_body,
-    url_rpcid,
     url_rpcids,
 )
 from gflow_cli.api.transports._mc_mention import MentionMixin
@@ -79,6 +79,7 @@ from gflow_cli.errors import (
     GFlowError,
     TransportTimeoutError,
     UiSelectorDriftError,
+    WafRejectionError,
     WireFormatError,
     nothing_submitted,
 )
@@ -119,6 +120,39 @@ async def _aborted_by_check(
     return True
 
 
+def _request_rpcids(url: str, body: str) -> tuple[str, ...]:
+    """All rpcids on a batchexecute URL, falling back to the body's first frame."""
+    return url_rpcids(url) or ((bid,) if (bid := body_rpcid(body)) else ())
+
+
+def _check_submit_guard(
+    rpcids: tuple[str, ...],
+    body: str,
+    *,
+    submit_rpcs: tuple[str, ...],
+    expect_media_id: str | None,
+    expect_end_media_id: str | None,
+    expect_reference_ids: tuple[str, ...],
+    expect_video_ref_ids: tuple[str, ...],
+    expect_prompt: str | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(first_bad_rpcid, problem)`` for the first failing submit frame."""
+    for rid in rpcids:
+        if rid in submit_rpcs:
+            problem = _submit_body_problem(
+                rid,
+                body,
+                expect_media_id=expect_media_id,
+                expect_end_media_id=expect_end_media_id,
+                expect_reference_ids=expect_reference_ids,
+                expect_video_ref_ids=expect_video_ref_ids,
+                prompt=expect_prompt,
+            )
+            if problem is not None:
+                return rid, problem
+    return (rpcids[-1] if rpcids else None), None
+
+
 def _aborted_before_send(problem: str, rpcid: str) -> WireFormatError:
     """A submit the route guard aborted in the browser: Flow received and billed nothing."""
     refused = WireFormatError(
@@ -134,6 +168,7 @@ def _image_request_listener(
     guarded: bool,
     problem_of: Callable[[Any], str | None],
     on_dispatched: Callable[[], None] | None = None,
+    ogiz0b_seen: list[bool] | None = None,
 ) -> tuple[Callable[[Any], None], list[WireFormatError]]:
     """The image submit's request listener, and the problems it saw on a guarded run.
 
@@ -147,6 +182,8 @@ def _image_request_listener(
         url = str(getattr(raw_request, "url", ""))
         if IMAGE_SUBMIT_RPC not in url_rpcids(url) or route_error.done():
             return
+        if ogiz0b_seen is not None:
+            ogiz0b_seen[0] = True
         problem = problem_of(raw_request)
         if problem is None:
             if not guarded and on_dispatched is not None:
@@ -313,6 +350,7 @@ class SubmitObserveMixin(MentionMixin):
         expect_prompt: str | None = None,
         before_click: Callable[[], None] | None = None,
         on_submit_done: Callable[[], None] | None = None,
+        route_error: asyncio.Future[GFlowError] | None = None,
     ) -> GenerationRecord:
         """Click submit, then read the page's own submit / ``jwpduf`` / ``as29s``
         replies until the record is terminal. Fires ``on_started`` as soon as the
@@ -339,7 +377,8 @@ class SubmitObserveMixin(MentionMixin):
         see :class:`_ClipByPrompt`. A caller that passes neither keeps the immediate exit 9."""
         loop = asyncio.get_running_loop()
         submitted: asyncio.Future[GenerationRecord] = loop.create_future()
-        route_error: asyncio.Future[GFlowError] = loop.create_future()
+        if route_error is None:
+            route_error = loop.create_future()
         unguarded_verdicts: list[GFlowError] = []
         # Body problems the observer saw; raised only if the route guard did not stop them.
         observed: list[GFlowError] = []
@@ -362,27 +401,21 @@ class SubmitObserveMixin(MentionMixin):
             # (`nprQif` in the URL, key `omni_flash_i2v_8s_first_last`), so treat the
             # body as a second carrier rather than the rule — cohorts differ here.
             body = request_body(request)
-            rpcid = url_rpcid(url) or body_rpcid(body)
-            # Record request rpcids too: at timeout the set shows both what went
-            # out and what answered (issue #639).
-            if rpcid is not None:
-                seen_submit_rpcs.add(rpcid)
-            if rpcid is None:
-                return
-            if request_check is not None:
-                verdict = request_check(rpcid, body)
+            rpcids = _request_rpcids(url, body)
+            seen_submit_rpcs.update(rpcids)
+            for rpcid in rpcids:
+                verdict = request_check(rpcid, body) if request_check is not None else None
                 if verdict is not None:
-                    # The guard below judges first and aborts; ending the wait here would
-                    # unroute it before it runs (#1320). Kept as the backstop for a request
-                    # no guard saw, raised once the run settles.
+                    # The guard aborts first; ending the wait here would unroute it (#1320).
                     unguarded_verdicts.append(verdict)
                     return
-            if rpcid in submit_rpcs:
+                if rpcid not in submit_rpcs:
+                    continue
                 submit_requests.append((request, rpcid))
                 # The prompt comes first in the body, and a prompt can read like a key.
                 if key := MODEL_KEY.search(body_without_prompt(body, adopt_prompt)):
                     submit_key["key"] = key.group(0)
-                try:
+                with contextlib.suppress(Exception):
                     problem = _submit_body_problem(
                         rpcid,
                         body,
@@ -392,13 +425,10 @@ class SubmitObserveMixin(MentionMixin):
                         expect_video_ref_ids=expect_video_ref_ids,
                         prompt=expect_prompt,
                     )
-                except Exception:  # noqa: BLE001 - a listener must not raise; the route
-                    return  # guard runs the same check and aborts the submit on failure
-                # Recorded, not raised: this event fires before the route guard, which
-                # aborts the same request unsent and names it so. A problem only the
-                # observer saw means the route missed it and Flow got the request.
-                if problem is not None:
-                    observed.append(WireFormatError(detail=problem, route=f"batchexecute:{rpcid}"))
+                    if problem is not None:
+                        observed.append(
+                            WireFormatError(detail=problem, route=f"batchexecute:{rpcid}")
+                        )
                 return
             # An unwatched rpcid is RECORDED (`seen_submit_rpcs`, above) but never
             # adopted as our submit. Adopting by body content was tried and removed:
@@ -484,15 +514,15 @@ class SubmitObserveMixin(MentionMixin):
 
         async def on_response(response: Any) -> None:
             url = str(getattr(response, "url", ""))
-            rpcid = url_rpcid(url) if "batchexecute" in url else None
-            if rpcid is not None:
-                seen_submit_rpcs.add(rpcid)
+            rpcids = url_rpcids(url) if "batchexecute" in url else ()
+            if rpcids:
+                seen_submit_rpcs.update(rpcids)
             if "batchexecute" not in url:
                 return
-            # `rpcid is None` falls through on purpose: the interpolation reply is a
+            # `rpcids == ()` falls through on purpose: the interpolation reply is a
             # bare `batchexecute` with no `rpcids` param, and `parse_frames` recovers
             # its id from the frame itself (measured 2026-09-17).
-            if rpcid is not None and rpcid not in submit_rpcs and rpcid not in STATUS_RPCS:
+            if rpcids and not any(r in submit_rpcs or r in STATUS_RPCS for r in rpcids):
                 return
             try:
                 text = await response.text()
@@ -501,10 +531,8 @@ class SubmitObserveMixin(MentionMixin):
                 # loses the workflow id, so no status reply can settle the run either.
                 # nprQif answers on a bare URL: tie it to the submit by its request.
                 sent = getattr(response, "request", None)
-                sub = (
-                    rpcid
-                    if rpcid in submit_rpcs
-                    else next((r for q, r in submit_requests if q is sent), None)
+                sub = next((r for r in rpcids if r in submit_rpcs), None) or next(
+                    (r for q, r in submit_requests if q is sent), None
                 )
                 if sub is None or submitted.done():
                     return
@@ -577,21 +605,20 @@ class SubmitObserveMixin(MentionMixin):
             rpcid: str | None = None
             try:
                 body = request_body(request)
-                rpcid = url_rpcid(str(getattr(request, "url", ""))) or body_rpcid(body)
-                if await _aborted_by_check(route, request_check, rpcid, body, route_error):
-                    return
-                problem = (
-                    _submit_body_problem(
-                        rpcid,
-                        body,
-                        expect_media_id=expect_media_id,
-                        expect_end_media_id=expect_end_media_id,
-                        expect_reference_ids=expect_reference_ids,
-                        expect_video_ref_ids=expect_video_ref_ids,
-                        prompt=expect_prompt,
-                    )
-                    if rpcid is not None and rpcid in submit_rpcs
-                    else None
+                rpcids = _request_rpcids(str(getattr(request, "url", "")), body)
+                for rid in rpcids:
+                    rpcid = rid
+                    if await _aborted_by_check(route, request_check, rid, body, route_error):
+                        return
+                rpcid, problem = _check_submit_guard(
+                    rpcids,
+                    body,
+                    submit_rpcs=submit_rpcs,
+                    expect_media_id=expect_media_id,
+                    expect_end_media_id=expect_end_media_id,
+                    expect_reference_ids=expect_reference_ids,
+                    expect_video_ref_ids=expect_video_ref_ids,
+                    expect_prompt=expect_prompt,
                 )
             except Exception as exc:  # noqa: BLE001 - an unsettled route hangs the page
                 problem = (
@@ -636,6 +663,8 @@ class SubmitObserveMixin(MentionMixin):
             )
             deadline = time.monotonic() + poll_timeout_s
             clicked_at = time.time()
+            if route_error.done():
+                raise route_error.result()
             # The credit-spending click: a bare timeout here leaves "did it submit?"
             # unanswerable, which is the worst place in this driver to lose attribution.
             await self._click_submit(page, submit, before_click=before_click)
@@ -929,6 +958,7 @@ class SubmitObserveMixin(MentionMixin):
         )
         notify_submit_done = _once_callback(on_submit_done)
         guarded = bool(reference_ids or entity_ids)
+        ogiz0b_seen = [False]
         on_request, unguarded_problem = _image_request_listener(
             route_error,
             guarded=guarded,
@@ -936,8 +966,8 @@ class SubmitObserveMixin(MentionMixin):
                 request_body(raw), reference_ids, request.model, entity_ids
             ),
             on_dispatched=notify_submit_done,
+            ogiz0b_seen=ogiz0b_seen,
         )
-        ogiz0b_seen = [False]
         async_activity = asyncio.Event()
         on_response = _make_image_response_handler(
             request=request,
@@ -1048,6 +1078,7 @@ class SubmitObserveMixin(MentionMixin):
         workflow_id: str,
         on_silence: Callable[[], Awaitable[GenerationRecord | None]] | None = None,
         silence_s: float = VIDEO_POLL_SILENCE_CHECK_S,
+        route_error: asyncio.Future[GFlowError] | None = None,
     ) -> GenerationRecord:
         """Wait for a terminal record; consults ``on_silence`` on background poll stalls
         or timeout, and gives a done-without-URL record a short grace window."""
@@ -1083,6 +1114,9 @@ class SubmitObserveMixin(MentionMixin):
 
 _ASYNC_ACTIVITY_RPCS = frozenset((*STATUS_RPCS, IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC))
 _IGNORED_IMAGE_REFUSAL_RPCS = frozenset((LISTING_RPC, UPLOAD_RPC))
+_IMAGE_REFUSAL_RPCS = frozenset(
+    (IMAGE_STATUS_SUBMIT_RPC, IMAGE_STATUS_RPC, DIRECT_COMMAND_SUBMIT_RPC)
+)
 
 
 def _is_image_submit(url: str) -> bool:
@@ -1109,25 +1143,29 @@ async def _handle_ogiz0b_response(
 ) -> None:
     status = int(getattr(response, "status", 0) or 0)
     if status != 200:
-        result.set_exception(
-            WireFormatError(
-                detail=f"migrated image submit answered HTTP {status}",
-                status=status,
-                route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
+        if not result.done():
+            result.set_exception(
+                WireFormatError(
+                    detail=f"migrated image submit answered HTTP {status}",
+                    status=status,
+                    route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
+                )
             )
-        )
         return
     try:
         text = await response.text()
     except Exception:  # noqa: BLE001 - a raw Playwright error here was retried (#1010)
-        body_lost.set_result(None)
+        if not body_lost.done():
+            body_lost.set_result(None)
         return
     try:
         images = ogiz0b_reply_images(text, request)
     except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
-        result.set_exception(exc)
+        if not result.done():
+            result.set_exception(exc)
         return
-    result.set_result(images)
+    if not result.done():
+        result.set_result(images)
 
 
 async def _handle_non_ogiz0b_response(
@@ -1163,7 +1201,12 @@ async def _handle_non_ogiz0b_response(
     if candidate_rpcs:
         refusal = _submit_refusal(text, candidate_rpcs, generation_record_exempts=False)
         if refusal is not None and not result.done():
-            result.set_exception(refusal)
+            # Allow explicit WAF rejections on unknown/new submit RPCs (e.g. Flow rollout),
+            # while ignoring non-WAF refusals from unrelated background RPCs.
+            if isinstance(refusal, WafRejectionError) or not _IMAGE_REFUSAL_RPCS.isdisjoint(
+                candidate_rpcs
+            ):
+                result.set_exception(refusal)
 
 
 def _make_image_response_handler(
@@ -1236,9 +1279,14 @@ def _make_image_submit_guard(
     on_dispatched: Callable[[], None],
 ) -> Callable[[Any, Any], Awaitable[None]]:
     async def guard(route: Any, raw_request: Any) -> None:
-        problem = await _guard_image_submit(
-            route, raw_request, reference_ids, request.model, entity_ids
-        )
+        try:
+            problem = await _guard_image_submit(
+                route, raw_request, reference_ids, request.model, entity_ids
+            )
+        except Exception as exc:  # noqa: BLE001 - an unsettled route hangs the page
+            with contextlib.suppress(Exception):
+                await route.abort()
+            problem = f"migrated host: image submit could not be checked ({type(exc).__name__})"
         found = _image_body_references(request_body(raw_request))
         log.info(
             "migrated.image_submit_guarded",

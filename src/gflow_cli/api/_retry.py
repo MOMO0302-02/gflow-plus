@@ -21,6 +21,7 @@ Internal API (test-only):
 
 from __future__ import annotations
 
+import math
 import random
 from typing import TYPE_CHECKING, Any, cast
 
@@ -83,7 +84,9 @@ def parse_retry_after(response: Any) -> float | None:
         seconds = float(raw)
     except (TypeError, ValueError):
         return None
-    return min(seconds, RETRY_AFTER_CAP_SECONDS)
+    if math.isnan(seconds):
+        return None
+    return max(0.0, min(seconds, RETRY_AFTER_CAP_SECONDS))
 
 
 class _JitteredExponentialWait(wait_base):

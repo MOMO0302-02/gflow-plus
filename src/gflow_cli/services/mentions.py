@@ -312,7 +312,7 @@ def resolve_mentions(
                 )
             )
 
-        if not re.match(r"^[a-zA-Z0-9_-]+$", matched_entry.id):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", matched_entry.id):
             log.info("mention_unresolved", name=matched_entry.name)
             raise ConfigurationError(
                 detail=(
@@ -341,13 +341,18 @@ def resolve_mentions(
 
         settings = get_settings()
         is_redacted = settings.history_prompts == "redacted"
-        resolved_name = matched_entry.name
-        if is_redacted:
-            resolved_name = hashlib.sha256(resolved_name.encode("utf-8")).hexdigest()
+        # The real name stays on ResolvedMention because transports type it into the
+        # `@` picker (as in the characters_unavailable branch above); only the log event
+        # hashes it when history_prompts == "redacted".
+        log_name = (
+            hashlib.sha256(matched_entry.name.encode("utf-8")).hexdigest()
+            if is_redacted
+            else matched_entry.name
+        )
 
         log.info(
             "mention_resolved",
-            name=resolved_name,
+            name=log_name,
             kind=matched_entry.kind,
             id=matched_entry.id,
             shadowed=shadowed_id,
@@ -358,7 +363,7 @@ def resolve_mentions(
             if matched_entry.id not in existing_set:
                 resolved_list.append(
                     ResolvedMention(
-                        name=resolved_name,
+                        name=matched_entry.name,
                         kind=matched_entry.kind,
                         id=matched_entry.id,
                         shadowed=shadowed_id,

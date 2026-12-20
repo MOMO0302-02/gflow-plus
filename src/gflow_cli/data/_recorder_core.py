@@ -43,7 +43,8 @@ def _new_id() -> str:
 
 def _file_sha256(path: Path) -> str | None:
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as file_handle:
+            return hashlib.file_digest(file_handle, "sha256").hexdigest()
     except OSError:
         return None
 

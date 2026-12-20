@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from gflow_cli.data.models import ChainLinkRecord
+from gflow_cli.data.redaction import PromptMode, prompt_fields
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import DataStoreError
@@ -57,6 +58,7 @@ class ChainLinkRecorder:
     profile_name: str
     profile_dir: Path
     chain_id: str
+    prompt_mode: PromptMode
 
     def __init__(
         self,
@@ -65,11 +67,13 @@ class ChainLinkRecorder:
         profile_name: str,
         profile_dir: Path,
         chain_id: str,
+        prompt_mode: PromptMode = "store",
     ) -> None:
         self.repository = repository
         self.profile_name = profile_name
         self.profile_dir = profile_dir
         self.chain_id = chain_id
+        self.prompt_mode = prompt_mode
         self._owns_store = False
 
     @classmethod
@@ -87,6 +91,7 @@ class ChainLinkRecorder:
             profile_name=profile_name,
             profile_dir=profile_dir,
             chain_id=chain_id,
+            prompt_mode=settings.history_prompts,
         )
         recorder._owns_store = True
         return recorder
@@ -116,7 +121,7 @@ class ChainLinkRecorder:
                     flow_project_id=result.project_id,
                     flow_media_id=result.media_id,
                     flow_operation_id=result.flow_operation_id,
-                    prompt=result.prompt,
+                    prompt=prompt_fields(result.prompt, mode=self.prompt_mode).prompt,
                     local_path=str(result.local_path),
                     seed_frame_path=(
                         str(result.frame_path) if result.frame_path is not None else None

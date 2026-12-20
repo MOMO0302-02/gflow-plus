@@ -185,7 +185,9 @@ async def open_tile_download_menu(
 ) -> None:
     """Open ``media_id``'s tile on the project grid, then its download menu."""
     await page.goto(
-        MIGRATED_PROJECT_URL.format(project_id=project_id), wait_until="domcontentloaded"
+        MIGRATED_PROJECT_URL.format(project_id=project_id),
+        wait_until="domcontentloaded",
+        timeout=45_000,
     )
     left_ms = tile_timeout_ms - TILE_RELOAD_EVERY_MS
     tile = await wait_for_or_none(page, tile_selector, min(tile_timeout_ms, TILE_RELOAD_EVERY_MS))
@@ -196,7 +198,7 @@ async def open_tile_download_menu(
         # #1067: the grid is a load-time listing, so a tile made seconds ago shows only
         # after a reload; waiting on the same load never gains it.
         log.info("migrated_upscale.tile_not_listed_reloading", kind=kind)
-        await page.reload(wait_until="domcontentloaded")
+        await page.reload(wait_until="domcontentloaded", timeout=45_000)
         tile = await wait_for_or_none(page, tile_selector, min(left_ms, TILE_RELOAD_EVERY_MS))
         left_ms -= TILE_RELOAD_EVERY_MS
     if not tile:
@@ -219,7 +221,7 @@ def upscale_cost_note(scale: str) -> str:
 
 def upscale_failure_outcome(scale: str) -> dict[str, Any]:
     """4K/8K upscales may spend credits, so failures after send cannot auto-retry."""
-    if scale in ("4K", "8K"):
+    if scale.upper() in ("4K", "8K"):
         return {"charged": "maybe", "next_action": "reconcile"}
     return {"charged": "no", "next_action": "retry"}
 
@@ -341,8 +343,12 @@ async def install_capture_hooks(page: Page, expected_type: str) -> None:
         """(expected) => {
             window._gflowCapturedBase64 = null;
             window._capturing = true;
-            window._gflowOrigCreateObjectURL = URL.createObjectURL;
-            window._gflowOrigAnchorClick = HTMLAnchorElement.prototype.click;
+            if (!window._gflowOrigCreateObjectURL) {
+                window._gflowOrigCreateObjectURL = URL.createObjectURL;
+            }
+            if (!window._gflowOrigAnchorClick) {
+                window._gflowOrigAnchorClick = HTMLAnchorElement.prototype.click;
+            }
 
             URL.createObjectURL = function(blob) {
                 if (window._capturing && blob && blob.size > 1000) {
@@ -469,19 +475,29 @@ async def upscale_image_migrated(
             found_b64.exception()  # mark retrieved: a late refusal after a capture is moot
         await restore_capture_hooks(page)
 
+    def _bad_image(detail: str) -> WireFormatError:
+        outcome = upscale_failure_outcome(scale_label)
+        err = WireFormatError(
+            detail=detail,
+            route="upsampleImage",
+            remediation_hint=(
+                f"Flow returned invalid {scale_label} output; {upscale_cost_note(scale_label)}."
+            ),
+            charged=outcome.get("charged"),
+        )
+        if "next_action" in outcome:
+            err.next_action = outcome["next_action"]
+        if scale_label in ("4K", "8K"):
+            err.retryable = False
+        return err
+
     try:
         image_bytes = base64.b64decode(b64_data)
     except ValueError as exc:
-        raise WireFormatError(
-            detail="upsampleImage returned undecodable image data",
-            route="upsampleImage",
-        ) from exc
+        raise _bad_image("upsampleImage returned undecodable image data") from exc
 
     if extension_from_magic(image_bytes) not in (".jpg", ".png"):
-        raise WireFormatError(
-            detail="upscaled output is not a valid PNG/JPEG",
-            route="upsampleImage",
-        )
+        raise _bad_image("upscaled output is not a valid PNG/JPEG")
     check_upscaled_image_size(image_bytes, scale_label)
 
     log.info(

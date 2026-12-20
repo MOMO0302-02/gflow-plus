@@ -192,6 +192,7 @@ class PoolJobManager:
                 result=_skipped_ledger(normalized, profile, existing),
                 depends_on=deps,
                 owner=self._owners.owner_id,
+                skip_if_exists=skip_if_exists,
             )
 
         return PoolJob(
@@ -205,6 +206,7 @@ class PoolJobManager:
             payload=normalized,
             depends_on=deps,
             owner=self._owners.owner_id,
+            skip_if_exists=skip_if_exists,
         )
 
     def _persist_and_start(self, jobs: Sequence[PoolJob]) -> None:
@@ -482,7 +484,11 @@ class PoolJobManager:
                 job_id=replacements[orig.job_id],
                 kind=orig.kind,
                 task_type=orig.task_type,
-                payload=build_retry_payload(orig, remap=remap, preferred_profile=preferred_profile),
+                payload=build_retry_payload(
+                    orig,
+                    remap=remap,
+                    preferred_profile=preferred_profile or orig.preferred_profile,
+                ),
                 batch_id=orig.batch_id,
                 label=orig.label,
                 preferred_profile=preferred_profile or orig.preferred_profile,
@@ -491,11 +497,19 @@ class PoolJobManager:
             )
             for orig in retryable
         ]
-        self._store.create_jobs(new_jobs)
-        self._store.mark_jobs_superseded(replacements)
-        self._start_queued(new_jobs)
+        claimed_jobs = self._store.create_retry_jobs_atomic(new_jobs, replacements)
+        claimed_ids = {j.job_id for j in claimed_jobs}
+        self._start_queued(claimed_jobs)
         for orig, new_job in zip(retryable, new_jobs, strict=True):
-            retried.append({"original_job_id": orig.job_id, "new_job": new_job.to_brief_dict()})
+            if new_job.job_id in claimed_ids:
+                retried.append({"original_job_id": orig.job_id, "new_job": new_job.to_brief_dict()})
+            else:
+                skipped.append(
+                    {
+                        "job_id": orig.job_id,
+                        "reason": "already retried by another concurrent request",
+                    }
+                )
         return {
             "status": "ok",
             "retried_count": len(retried),
@@ -588,7 +602,7 @@ class PoolJobManager:
         except Exception as exc:  # noqa: BLE001 — surface resolution errors cleanly
             self._fail_dependency(job, str(exc))
             return False
-        existing = check_existing_output(job.payload)
+        existing = check_existing_output(job.payload) if job.skip_if_exists else None
         if existing is not None:
             profile = job.preferred_profile or "cached"
             job.status = "succeeded"
@@ -607,13 +621,7 @@ class PoolJobManager:
             return
 
         # Deferred jobs carry attempts across process restarts.
-        tried = {
-            str(attempt["profile"])
-            for attempt in job.attempts
-            if attempt["status"] == "failed"
-            and attempt["charged"] == "no"
-            and not _is_lock_attempt(attempt)
-        }
+        tried = _initial_tried_profiles(job)
         pinned = job.kind in ("upscale", "extend")
         max_attempts = 1 if pinned else self._settings.max_failover_attempts
         required_credits = _required_credits(job)
@@ -638,24 +646,14 @@ class PoolJobManager:
             profile, egress = acquired
             outcome = await self._execute_on_lane(job, profile, egress)
             if outcome is None:
+                if self._should_stop_on_empty_outcome(job_id):
+                    return
                 continue
-            if lock_wait_left > 0 and is_profile_locked(outcome):
-                # Another process's warm browser holds this profile: not the account's
-                # fault, so wait it out instead of spending a failover attempt.
-                lock_wait_left = await self._wait_out_profile_lock(job, profile, lock_wait_left)
-                continue
-            tried.add(profile)
-            decision = self._scheduler.record_attempt(profile, outcome, kind=job.kind)
-            self._update_batch_project(job, outcome)
-            if self._finish_attempt(
-                job, outcome, can_retry=decision.retry_other_profile and not pinned
-            ):
+            done, lock_wait_left = await self._process_lane_outcome(
+                job, profile, outcome, tried=tried, pinned=pinned, lock_wait_left=lock_wait_left
+            )
+            if done:
                 return
-
-            if len(tried) < max_attempts:
-                job.status = "queued"
-                job.assigned_profile = None
-                self._store.save_job(job)
 
         job.status = "failed"
         job.error = {
@@ -664,6 +662,37 @@ class PoolJobManager:
             "charged": "no",
         }
         self._store.save_job(job)
+
+    async def _process_lane_outcome(
+        self,
+        job: PoolJob,
+        profile: str,
+        outcome: ExecutionOutcome,
+        *,
+        tried: set[str],
+        pinned: bool,
+        lock_wait_left: float,
+    ) -> tuple[bool, float]:
+        if lock_wait_left > 0 and is_profile_locked(outcome):
+            # Another process's warm browser holds this profile: wait it out, no failover spent.
+            return False, await self._wait_out_profile_lock(job, profile, lock_wait_left)
+        tried.add(profile)
+        decision = self._scheduler.record_attempt(profile, outcome, kind=job.kind)
+        self._update_batch_project(job, outcome)
+        if self._finish_attempt(
+            job, outcome, can_retry=decision.retry_other_profile and not pinned
+        ):
+            return True, lock_wait_left
+        max_attempts = 1 if pinned else self._settings.max_failover_attempts
+        if len(tried) < max_attempts:
+            job.status = "queued"
+            job.assigned_profile = None
+            self._store.save_job(job)
+        return False, lock_wait_left
+
+    def _should_stop_on_empty_outcome(self, job_id: str) -> bool:
+        cur_status = self._store.get_job_status(job_id)
+        return cur_status in _TERMINAL_STATUSES or cur_status == "running"
 
     def _fail_no_profile(self, job: PoolJob, tried: set[str]) -> None:
         if self._is_cancelled(job.job_id):
@@ -938,9 +967,10 @@ class PoolJobManager:
                 if not await self._wait_to_start(job, profile, egress):
                     return None
                 exec_payload = self._prepare_execution_payload(job, profile)
+                if not self._store.claim_queued_to_running(job.job_id, profile):
+                    return None
                 job.status = "running"
                 job.assigned_profile = profile
-                self._store.save_job(job)
                 started_at = utc_now_iso()
                 execution_started = True
                 submit_hook = _release_submit_gate if use_pipeline else None
@@ -1042,6 +1072,16 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
         if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
             return True
     return False
+
+
+def _initial_tried_profiles(job: PoolJob) -> set[str]:
+    return {
+        str(attempt["profile"])
+        for attempt in job.attempts
+        if attempt["status"] == "failed"
+        and attempt["charged"] == "no"
+        and not _is_lock_attempt(attempt)
+    }
 
 
 def _is_lock_attempt(attempt: dict[str, Any]) -> bool:

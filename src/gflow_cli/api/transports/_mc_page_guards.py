@@ -147,7 +147,7 @@ async def guard_promo(page: Page) -> None:
             )
         except Exception as e:  # noqa: BLE001 - best-effort; never fail the run here
             log.warning("migrated.promo_guard_failed", error=str(e)[:200], issue_ref="#1641")
-            return
+            continue
         installed.add(selector)
 
 

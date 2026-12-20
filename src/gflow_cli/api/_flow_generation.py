@@ -265,14 +265,23 @@ class GenerationSurface(WorkspaceSurface):
 
         try:
             resp = await self._run_with_retry(attempt, route=route)
+            _validate_fife_final_url(str(resp.url))
+            if resp.status >= 400:
+                _raise_for_non_retryable(resp, await resp.text(), route=route)
+            body = await resp.body()
         except NetworkError as exc:
             # The image exists and spent quota: a re-run spends it again (#941).
             exc.retryable = False
             raise
-        _validate_fife_final_url(str(resp.url))
-        if resp.status >= 400:
-            _raise_for_non_retryable(resp, await resp.text(), route=route)
-        body = await resp.body()
+        except retryable_engine_errors() as exc:
+            # A body-read timeout/reset happens after Flow already generated the image (#941).
+            raise NetworkError(
+                detail=f"{type(exc).__name__} while reading generated image body",
+                route=route,
+                retryable=False,
+                charged="yes",
+                next_action="reconcile",
+            ) from exc
 
         # Fail loud if an image request downloaded video content. The agentic
         # gflow_generate_image path has no explicit image-mode toggle — Flow's

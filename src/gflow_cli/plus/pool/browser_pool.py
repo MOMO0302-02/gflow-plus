@@ -98,6 +98,14 @@ class WarmBrowserPool:
         self._clock = clock or time.monotonic
         self._slots: dict[str, _WarmSlot] = {}
         self._guard = asyncio.Lock()
+        self._init_locks: dict[str, asyncio.Lock] = {}
+
+    def _profile_init_lock(self, profile: str) -> asyncio.Lock:
+        lock = self._init_locks.get(profile)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._init_locks[profile] = lock
+        return lock
 
     def _ttl(self) -> float:
         cfg = self._settings or get_plus_settings()
@@ -172,63 +180,73 @@ class WarmBrowserPool:
         settings: Settings | None,
         ttl: float,
     ) -> _WarmSlot:
-        stale: _WarmSlot | None = None
-        effective_proxy = getattr(settings, "browser_proxy", None) if settings is not None else None
-        async with self._guard:
-            existing = self._slots.get(profile)
-            if existing is not None:
-                self._cancel_reap(existing)
-                expired = (
-                    existing.active_leases == 0 and (self._clock() - existing.last_used_at) > ttl
-                )
-                matches = (
-                    existing.headless == headless
-                    and existing.transport == transport
-                    and existing.proxy == effective_proxy
-                    and not existing.pending_evict
-                    and not expired
-                    and _client_is_alive(existing.client)
-                )
-                if matches:
-                    existing.active_leases += 1
-                    existing.client.out_dir = out_dir
-                    if settings is not None:
-                        existing.client.settings = settings
-                    log.debug(
-                        "plus.browser_pool.reuse",
-                        profile=profile,
-                        active_leases=existing.active_leases,
+        async with self._profile_init_lock(profile):
+            stale: _WarmSlot | None = None
+            effective_proxy = (
+                getattr(settings, "browser_proxy", None) if settings is not None else None
+            )
+            async with self._guard:
+                existing = self._slots.get(profile)
+                if existing is not None:
+                    self._cancel_reap(existing)
+                    expired = (
+                        existing.active_leases == 0
+                        and (self._clock() - existing.last_used_at) > ttl
                     )
-                    return existing
-                self._slots.pop(profile, None)
-                stale = existing
-                # A slot replaced while leased is closed when its last lease is released.
-                stale.pending_evict = True
+                    matches = (
+                        existing.headless == headless
+                        and existing.transport == transport
+                        and existing.proxy == effective_proxy
+                        and not existing.pending_evict
+                        and not expired
+                        and _client_is_alive(existing.client)
+                    )
+                    if matches:
+                        existing.active_leases += 1
+                        existing.client.out_dir = out_dir
+                        if settings is not None:
+                            existing.client.settings = settings
+                        log.debug(
+                            "plus.browser_pool.reuse",
+                            profile=profile,
+                            active_leases=existing.active_leases,
+                        )
+                        return existing
+                    if existing.active_leases > 0:
+                        raise ProfileLockedError(
+                            detail=(
+                                f"profile {profile!r} warm browser is currently leased by an "
+                                "in-flight job and cannot be replaced with new settings"
+                            )
+                        )
+                    self._slots.pop(profile, None)
+                    stale = existing
+                    stale.pending_evict = True
 
-        if stale is not None and stale.active_leases == 0:
-            await self._close_client(profile, stale.client)
+            if stale is not None and stale.active_leases == 0:
+                await self._close_client(profile, stale.client)
 
-        client = self._client_factory(
-            profile_dir=profile_dir,
-            headless=headless,
-            transport=transport,
-            out_dir=out_dir,
-            settings=settings,
-        )
-        entered = await client.__aenter__()
-        slot = _WarmSlot(
-            profile=profile,
-            client=entered,
-            headless=headless,
-            transport=transport,
-            last_used_at=self._clock(),
-            proxy=effective_proxy,
-            active_leases=1,
-        )
-        async with self._guard:
-            self._slots[profile] = slot
-        log.debug("plus.browser_pool.opened", profile=profile, ttl_s=ttl)
-        return slot
+            client = self._client_factory(
+                profile_dir=profile_dir,
+                headless=headless,
+                transport=transport,
+                out_dir=out_dir,
+                settings=settings,
+            )
+            entered = await client.__aenter__()
+            slot = _WarmSlot(
+                profile=profile,
+                client=entered,
+                headless=headless,
+                transport=transport,
+                last_used_at=self._clock(),
+                proxy=effective_proxy,
+                active_leases=1,
+            )
+            async with self._guard:
+                self._slots[profile] = slot
+            log.debug("plus.browser_pool.opened", profile=profile, ttl_s=ttl)
+            return slot
 
     def _cancel_reap(self, slot: _WarmSlot) -> None:
         if slot.reap_task is not None and not slot.reap_task.done():

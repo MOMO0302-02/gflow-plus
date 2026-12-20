@@ -89,9 +89,23 @@ def _strip_image_refs(payload: dict[str, Any]) -> bool:
             local = str(found) if found is not None else None
         if local:
             fallback_paths.append(str(local))
-    if fallback_paths and len(fallback_paths) == len(ref_ids):
+    if fallback_paths:
         existing = [str(p) for p in cast("list[object]", payload.get("ref_paths") or [])]
         payload["ref_paths"] = list(dict.fromkeys([*existing, *fallback_paths]))
+    if len(fallback_paths) < len(ref_ids):
+        missing = [
+            mid
+            for mid in ref_ids
+            if not (
+                meta_map.get(mid, {}).get("local_path")
+                or (is_media_uuid(mid) and lookup_media_local_path(mid))
+            )
+        ]
+        msg = (
+            "Cannot strip cross-profile image reference(s) without local file fallback: "
+            + ", ".join(missing)
+        )
+        raise ValueError(msg)
     payload.pop("refs", None)
     payload.pop("ref_meta", None)
     payload.pop("ref_media_ids", None)
@@ -206,7 +220,7 @@ def build_retry_payload(
     """Clone ``orig.payload`` for retry, stripping cross-profile IDs when switching accounts."""
     cloned = rewrite_payload_refs(orig.payload, remap)
     origin = _origin_profile(orig)
-    switching = bool(preferred_profile and origin and preferred_profile != origin)
+    switching = bool(origin and (preferred_profile is None or preferred_profile != origin))
     if switching:
         return strip_cross_profile_refs(
             cloned,

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from gflow_cli.errors import WafRejectionError
+from gflow_cli.errors import ProfileLockedError, WafRejectionError
 from gflow_cli.plus.config import PlusSettings
 from gflow_cli.plus.pool.browser_pool import WarmBrowserPool
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
@@ -268,24 +268,31 @@ async def test_close_all_defers_leased_browsers_and_closes_idle_ones(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_a_slot_replaced_while_leased_is_closed_when_released(tmp_path: Path) -> None:
+async def test_a_slot_cannot_be_replaced_while_leased(tmp_path: Path) -> None:
     created: list[_FakeClient] = []
     pool = WarmBrowserPool(
         settings=PlusSettings(warm_browser_ttl_s=60.0),
         client_factory=lambda **kw: created.append(c := _FakeClient(**kw)) or c,
     )
+    old: _FakeClient | None = None
     try:
         async with pool.checkout(
             "acc_a", profile_dir=tmp_path / "p", headless=False, transport="x", out_dir=tmp_path
         ) as old:
-            # A checkout with other settings replaces the slot while ``old`` is still leased.
-            async with pool.checkout(
-                "acc_a", profile_dir=tmp_path / "p", headless=True, transport="x", out_dir=tmp_path
-            ) as new:
-                assert new is not old
-            assert old.exits == 0
-        assert old.exits == 1  # previously leaked: Chrome and its ProfileLease stayed open
-        assert new.exits == 0
+            # Replacing a leased slot with mismatched settings must fail fast instead of
+            # spawning a second Chrome against the same profile_dir.
+            with pytest.raises(ProfileLockedError):
+                async with pool.checkout(
+                    "acc_a",
+                    profile_dir=tmp_path / "p",
+                    headless=True,
+                    transport="x",
+                    out_dir=tmp_path,
+                ):
+                    pass
+            assert old is not None and old.exits == 0
+            assert len(created) == 1
         assert pool.warm_profiles() == ["acc_a"]
     finally:
         await pool.close_all()
+        assert old is not None and old.exits == 1

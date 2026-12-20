@@ -125,6 +125,7 @@ class LocalFilesRepo(RepositoryBase):
             WHERE a.profile_name = ?
               AND a.kind = 'image'
               AND lf.path = ?
+              AND lf.superseded_at IS NULL
             LIMIT 1
             """,
             (OperationAssetRole.OUTPUT.value, profile_name, str(path)),
@@ -153,6 +154,7 @@ class LocalFilesRepo(RepositoryBase):
               AND a.kind = 'image'
               AND lf.path = ?
               AND lf.sha256 = ?
+              AND lf.superseded_at IS NULL
             ORDER BY lf.created_at DESC
             LIMIT 1
             """,
@@ -245,6 +247,8 @@ class LocalFilesRepo(RepositoryBase):
         self,
         flow_project_id: str,
         name: str,
+        *,
+        profile_name: str | None = None,
     ) -> dict[str, object] | None:
         """Return the most-recent STARTED CHARACTER operation for (project, name).
 
@@ -261,8 +265,7 @@ class LocalFilesRepo(RepositoryBase):
         """
         import json as _json
 
-        row = self._store.conn.execute(
-            """
+        sql = """
             SELECT id, flow_operation_id, metadata_json
             FROM operations
             WHERE flow_project_id = ?
@@ -270,11 +273,13 @@ class LocalFilesRepo(RepositoryBase):
               AND status = 'started'
               AND json_extract(metadata_json, '$.name') = ?
               AND COALESCE(json_extract(metadata_json, '$.source'), '') != 'files'
-            ORDER BY started_at DESC
-            LIMIT 1
-            """,
-            (flow_project_id, name),
-        ).fetchone()
+        """
+        params: list[object] = [flow_project_id, name]
+        if profile_name is not None:
+            sql += " AND profile_name = ?"
+            params.append(profile_name)
+        sql += " ORDER BY started_at DESC LIMIT 1"
+        row = self._store.conn.execute(sql, params).fetchone()
         if row is None:
             return None
         meta: dict[str, object] = {}

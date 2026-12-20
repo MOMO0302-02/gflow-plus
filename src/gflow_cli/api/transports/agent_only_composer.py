@@ -53,6 +53,7 @@ from gflow_cli.api.credit_cap import parse_credit_quote
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.image import MENU_ONLY_ASPECTS, ThinkingLevel, aspect_ratio_label
 from gflow_cli.api.image import Aspect as ImageAspect
+from gflow_cli.api.transports._common import recoverable_clip_hint
 from gflow_cli.api.transports._mc_common import (
     AGENT_PANEL,
     AGENT_PANEL_OPEN,
@@ -1225,7 +1226,11 @@ class AgentOnlyComposer(_AgentSettingsMixin):
             )
         except PlaywrightError as exc:
             raise UiSelectorDriftError(
-                detail="agent-only composer: an approved credit gate did not turn read-only"
+                detail="agent-only composer: an approved credit gate did not turn read-only",
+                retryable=False,
+                charged="maybe",
+                next_action="reconcile",
+                remediation_hint=_AFTER_SUBMIT_HINT,
             ) from exc
         log.info("migrated.agent_only.gate_approved")
 
@@ -1811,13 +1816,17 @@ async def download_video(page: Page, src: str, uuid: str, save: ClipSaver) -> Pa
         _is_allowed_download_host,  # pyright: ignore[reportPrivateUsage]
     )
 
+    def _clip_err(detail: str, *, status: int | None = None) -> WireFormatError:
+        err = WireFormatError(detail=detail, status=status, route=_VIDEO_ROUTE, charged="yes",
+            remediation_hint=recoverable_clip_hint(uuid))  # fmt: skip
+        err.retryable = False
+        return err
+
     if not _is_allowed_download_host(src):
-        raise WireFormatError(
-            detail=(
-                f"agent-only composer: refusing to download a clip from "
-                f"{urlsplit(src).hostname!r} (not an allowed Google host)"
-            ),
-            route=_VIDEO_ROUTE,
+        host = urlsplit(src).hostname
+        raise _clip_err(
+            f"agent-only composer: refusing to download a clip from {host!r} "
+            "(not an allowed Google host)"
         )
     resp = await page.request.get(src, timeout=180_000, max_redirects=5)
     final_host = urlsplit(str(resp.url)).hostname or ""
@@ -1825,23 +1834,15 @@ async def download_video(page: Page, src: str, uuid: str, save: ClipSaver) -> Pa
         f".{_VIDEO_REDIRECT_HOST}"
     )
     if not (on_video_cdn or _is_allowed_download_host(str(resp.url))):
-        raise WireFormatError(
-            detail=f"agent-only composer: clip download was redirected to {final_host!r}",
-            route=_VIDEO_ROUTE,
-        )
+        raise _clip_err(f"agent-only composer: clip download was redirected to {final_host!r}")
     if resp.status >= 300:
-        raise WireFormatError(
-            detail=f"agent-only composer: clip download answered HTTP {resp.status}",
-            status=resp.status,
-            route=_VIDEO_ROUTE,
+        raise _clip_err(
+            f"agent-only composer: clip download answered HTTP {resp.status}", status=resp.status
         )
     body = await resp.body()
     if body[4:8] != b"ftyp":
-        raise WireFormatError(
-            detail=(
-                f"agent-only composer: the finished clip did not download as an MP4 ({len(body)} B)"
-            ),
-            route=_VIDEO_ROUTE,
+        raise _clip_err(
+            f"agent-only composer: the finished clip did not download as an MP4 ({len(body)} B)"
         )
     path = await save(uuid, body)
     log.info("migrated.agent_only.video_downloaded", path=str(path), bytes=len(body))

@@ -476,6 +476,12 @@ def caption_video(
     )
 
 
+def _even_frame(frame: Any, target_w: int, target_h: int) -> Any:
+    if frame.width != target_w or frame.height != target_h:
+        return frame.reformat(width=target_w, height=target_h, format="yuv420p")
+    return frame
+
+
 def _render_video(
     av: Any,
     source: Path,
@@ -492,7 +498,11 @@ def _render_video(
         video = input_container.streams.video[0]
         audio_stream = input_container.streams.audio[0] if input_container.streams.audio else None
         encoded = output.add_stream("libx264", rate=video.average_rate or 25)
-        encoded.width, encoded.height, encoded.pix_fmt = video.width, video.height, "yuv420p"
+        target_w = video.width - (video.width % 2)
+        target_h = video.height - (video.height % 2)
+        encoded.width = target_w
+        encoded.height = target_h
+        encoded.pix_fmt = "yuv420p"
         audio_output = None
         if audio_stream:
             audio_output = (
@@ -523,6 +533,7 @@ def _render_video(
                         frame.width, frame.height, text, draw_module, font_module
                     )
                 frame = _draw_caption(av, frame, text, draw_module, font_module, overlays[text])
+            frame = _even_frame(frame, target_w, target_h)
             for packet in encoded.encode(frame):
                 output.mux(packet)
         for packet in encoded.encode():

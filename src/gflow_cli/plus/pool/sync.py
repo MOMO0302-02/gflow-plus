@@ -27,6 +27,7 @@ import structlog
 from gflow_cli import paths, profile_store
 from gflow_cli.config import get_settings
 from gflow_cli.errors import ProfileLockedError
+from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 from gflow_cli.profile_lease import ProfileLease
 from gflow_cli.winsec import ensure_profile_hardened
 
@@ -120,7 +121,7 @@ def _read_source_account_states(source_home: Path) -> dict[str, dict[str, Any]]:
         return {}
     con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        con = open_readonly_sqlite(db_path, timeout=5.0)
         con.row_factory = sqlite3.Row
         tables = {
             str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")

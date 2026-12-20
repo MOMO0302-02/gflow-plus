@@ -229,7 +229,8 @@ def _inspect_videos(clips: list[Path], av: Any) -> _VideoLayout:
                     route="video.assemble",
                 )
             first_rate = first_rate or rate
-            count = sum(1 for _ in source.decode(stream))
+            # Demux packets (zero pixel decode) instead of decoding every frame twice.
+            count = sum(1 for packet in source.demux(stream) if packet.dts is not None)
             if not count:
                 raise ValueError(f"No video frames in {path}")
             frame_counts.append(count)

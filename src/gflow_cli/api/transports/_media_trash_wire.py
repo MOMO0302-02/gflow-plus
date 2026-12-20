@@ -39,16 +39,23 @@ SCRAPE_WIZ_JS = """
 """
 
 EVAL_FETCH_JS = """
-async ({ url, body }) => {
-    const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-            'x-same-domain': '1',
-        },
-        body: body,
-    });
-    return { status: resp.status, text: await resp.text() };
+async ({ url, body, timeoutMs = 15000 }) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                'x-same-domain': '1',
+            },
+            body: body,
+            signal: controller.signal,
+        });
+        return { status: resp.status, text: await resp.text() };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 """
 

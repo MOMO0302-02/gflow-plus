@@ -172,6 +172,7 @@ from gflow_cli.errors import (
     TransportTimeoutError,
     WafRejectionError,
     WireFormatError,
+    nothing_submitted,
 )
 
 # Re-exported: other code reads these names from this module.
@@ -503,7 +504,8 @@ class VideoGenerationMixin(FrameAttachMixin):
                 f"`uv tool install --force --with playwright=={PINNED_PLAYWRIGHT} .`"
                 f"{screenshot_clause(shot)}"
             )
-            raise TransportTimeoutError(detail=msg) from e
+            with nothing_submitted():
+                raise TransportTimeoutError(detail=msg) from e
         log.info(
             "ui_automation_video.stage_completed",
             stage=stage,

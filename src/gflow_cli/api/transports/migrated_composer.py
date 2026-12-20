@@ -488,7 +488,7 @@ async def _refresh_credit_quote(
             from gflow_cli.errors import CreditCapExceededError
 
             raise CreditCapExceededError(
-                quoted=None,
+                quoted=fresh if isinstance(fresh, int) else None,
                 max_credits=cap,
                 route="flow.google.com settings quote changed before submit",
             )
@@ -754,7 +754,7 @@ async def run_video(
             quoted_credits,
             allow_quote_change=request.has_video_reference,
         )
-        direct_command = await is_direct_command_surface(page)
+        direct_command = await is_direct_command_surface(page, default=True)
     with watch:
         record = await _submit_video_with_evidence(
             composer,
@@ -841,7 +841,7 @@ async def _prepare_image_composer(
             clear=not reference_ids,
         )
     await composer.send_prompt(page, request.prompt, append=bool(reference_ids) or bool(entity_ids))
-    direct_command = await is_direct_command_surface(page)
+    direct_command = await is_direct_command_surface(page, default=True)
     return reference_ids, entity_ids, direct_command
 
 

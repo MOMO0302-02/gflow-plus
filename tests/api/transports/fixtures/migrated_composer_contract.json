@@ -5,7 +5,7 @@
     "_apply_duration_setting": "function (self, page: 'Page', pane: 'Locator', request: 'GenerateVideoRequest', model: 'VideoModel | None') -> 'None' sha=0f46b74293e15328",
     "_apply_video_mode": "function (self, page: 'Page', pane: 'Locator', request: 'GenerateVideoRequest', *, direct_chip: 'bool') -> 'None' sha=c91b73fec46de679",
     "_await_submit_enabled": "function (self, page: 'Page', submit: 'Locator', *, disabled: 'str', missing: 'str | None' = None) -> 'None' sha=c8455c449ec81621",
-    "_await_terminal": "staticmethod (terminal: 'asyncio.Future[GenerationRecord]', done_no_url: 'asyncio.Future[GenerationRecord]', *, deadline: 'float', workflow_id: 'str', on_silence: 'Callable[[], Awaitable[GenerationRecord | None]] | None' = None, silence_s: 'float' = 180.0) -> 'GenerationRecord' sha=92bfcd7f210964ba",
+    "_await_terminal": "staticmethod (terminal: 'asyncio.Future[GenerationRecord]', done_no_url: 'asyncio.Future[GenerationRecord]', *, deadline: 'float', workflow_id: 'str', on_silence: 'Callable[[], Awaitable[GenerationRecord | None]] | None' = None, silence_s: 'float' = 180.0, route_error: 'asyncio.Future[GFlowError] | None' = None) -> 'GenerationRecord' sha=503e65023e6391a5",
     "_blocking_overlays": "function (self, page: 'Page') -> 'Any' sha=540479d84dc4297b",
     "_caret_to_end": "function (self, page: 'Page') -> 'list[dict[str, str]]' sha=fa8e8fa6a30d89e4",
     "_click": "function (self, page: 'Page', locator: 'Any', *, named: 'str', timeout: 'int') -> 'None' sha=29565192380b05c1",
@@ -32,10 +32,10 @@
     "_require_chips_kept": "function (self, page: 'Page', before: 'int', name: 'str') -> 'list[dict[str, str]]' sha=674a7d42f1ea4ec0",
     "_select": "function (self, page: 'Page', pane: 'Any', *, axis: 'str', lig: 'str | None' = None, text: 'str | None' = None) -> 'None' sha=95d9ffbc598b1403",
     "_select_image_aspect": "function (self, page: 'Page', pane: 'Any', aspect: 'ImageAspect') -> 'None' sha=55dc988851b6afcb",
-    "_select_image_model": "function (self, page: 'Page', pane: 'Any', model: 'ImageModel') -> 'None' sha=be5bcb81bb80636b",
+    "_select_image_model": "function (self, page: 'Page', pane: 'Any', model: 'ImageModel') -> 'None' sha=a5f6f16dafedaba1",
     "_select_image_resolution": "function (self, page: 'Page', pane: 'Any', resolution: 'ImageResolution') -> 'None' sha=b5fc0405da3e0826",
     "_select_image_thinking_level": "function (self, page: 'Page', pane: 'Any', thinking_level: 'ThinkingLevel') -> 'None' sha=edf13347feaab03d",
-    "_select_model": "function (self, page: 'Page', pane: 'Any', model: 'VideoModel') -> 'None' sha=8ff1ba1c0a568ac4",
+    "_select_model": "function (self, page: 'Page', pane: 'Any', model: 'VideoModel') -> 'None' sha=e7a08d52794b1613",
     "_select_omni12_duration": "function (self, page: 'Page', pane: 'Any', seconds: 'int') -> 'None' sha=f1e2819ee341f2fa",
     "_ui_failure_detail": "function (self, page: 'Page', *, phase: 'str', selector: 'str', detail: 'str', error: 'BaseException | str') -> 'str' sha=56793bc6adb262a8",
     "_upload_via_toolbar": "function (self, page: 'Page', project_id: 'str', image_path: 'Path') -> 'tuple[str, str]' sha=4742d2b4c357d1f6",
@@ -60,8 +60,8 @@
     "read_chips": "function (self, page: 'Page') -> 'list[dict[str, str]]' sha=a9d2daec646e6365",
     "reference_existing": "function (self, page: 'Page', project_id: 'str', request: 'GenerateImageRequest', *, name_resolver: 'Callable[[str], str | None] | None' = None) -> 'tuple[str, ...]' sha=4242dbf576c1b22f",
     "send_prompt": "function (self, page: 'Page', prompt: 'str', *, append: 'bool' = False) -> 'None' sha=2fa4cd7096ba05bc",
-    "submit_and_observe": "function (self, page: 'Page', *, poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', expect_media_id: 'str | None' = None, expect_end_media_id: 'str | None' = None, expect_reference_ids: 'tuple[str, ...]' = (), expect_video_ref_ids: 'tuple[str, ...]' = (), submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'jIps6', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, adopt_ids: 'tuple[str, ...]' = (), adopt_prompt: 'str | None' = None, expect_prompt: 'str | None' = None, before_click: 'Callable[[], None] | None' = None, on_submit_done: 'Callable[[], None] | None' = None) -> 'GenerationRecord' sha=f3b2e4ca0661ee17",
-    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None, on_submit_done: 'Callable[[], None] | None' = None, exclude_media_ids: 'Collection[str]' = ()) -> 'list[GeneratedImage]' sha=0cab229c3c3e82b3",
+    "submit_and_observe": "function (self, page: 'Page', *, poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', expect_media_id: 'str | None' = None, expect_end_media_id: 'str | None' = None, expect_reference_ids: 'tuple[str, ...]' = (), expect_video_ref_ids: 'tuple[str, ...]' = (), submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'jIps6', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, adopt_ids: 'tuple[str, ...]' = (), adopt_prompt: 'str | None' = None, expect_prompt: 'str | None' = None, before_click: 'Callable[[], None] | None' = None, on_submit_done: 'Callable[[], None] | None' = None, route_error: 'asyncio.Future[GFlowError] | None' = None) -> 'GenerationRecord' sha=ee0140e163369d88",
+    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None, on_submit_done: 'Callable[[], None] | None' = None, exclude_media_ids: 'Collection[str]' = ()) -> 'list[GeneratedImage]' sha=9079feeefa017fa8",
     "upload": "function (self, page: 'Page', project_id: 'str', image_path: 'Path') -> 'tuple[str, str]' sha=f33460601b0af4b8"
   },
   "module_names": {
@@ -134,7 +134,7 @@
     "_interpolation_body_problem": "function (body: 'str', rpcid: 'str', start_media_id: 'str | None', end_media_id: 'str | None', prompt: 'str | None' = None) -> 'str | None' sha=9fc8cf756c8e16be",
     "_ligature": "function (page: 'Any', name: 'str') -> 'Any' sha=6dbbb5aa3089b887",
     "_navigated_project_id": "function (url: 'str', before: 'str') -> 'str | None' sha=2497784af52c6199",
-    "_project_snapshot": "function (page: 'Page', project_id: 'str', *, upload_name: 'str | None' = None) -> 'tuple[str, list[dict[str, str]]]' sha=cfc7ef02f70d59aa",
+    "_project_snapshot": "function (page: 'Page', project_id: 'str', *, upload_name: 'str | None' = None) -> 'tuple[str, list[dict[str, str]]]' sha=1abedf001f0e3f4e",
     "_r2v_body_problem": "function (body: 'str', rpcid: 'str', media_ids: 'tuple[str, ...]', prompt: 'str | None' = None) -> 'str | None' sha=358f4e072356bf36",
     "_raise_if_out_of_credits": "function (page: 'Any') -> 'None' sha=14dd7d39d50e69c8",
     "_recovery_detail": "function (page: 'Page', pressed: 'bool | None', error: 'Exception') -> 'str' sha=1b0e30519af9d350",
@@ -152,7 +152,7 @@
     "request_body": "function (request: 'Any') -> 'str' sha=5bd59f1d6a05e9c7",
     "rpc_reply": "function (page: 'Page', rpcid: 'str', action: 'Callable[[], Awaitable[None]]', *, timeout_s: 'float', write: 'bool' = False, accept: 'Callable[[Any], bool] | None' = None) -> 'Any' sha=501c1df69835b67c",
     "run_images": "function (page: 'Page', request: 'GenerateImageRequest', *, project_id: 'str | None', out_dir: 'Path | None' = None, name_resolver: 'Callable[[str], str | None] | None' = None, uploaded: 'list[ImageRef] | None' = None, on_submit_done: 'Callable[[], None] | None' = None, exclude_media_ids: 'Collection[str] | None' = None) -> 'list[GeneratedImage]' sha=240c8899628f324a",
-    "run_video": "function (page: 'Page', request: 'GenerateVideoRequest', *, project_id: 'str | None', save: 'ClipSaver', poll_timeout_s: 'float', download: 'bool', on_started: 'VideoStartedCallback | None', on_submit_done: 'Callable[[], None] | None' = None) -> 'VideoResult' sha=2ee89aeaf0f2bbfc",
+    "run_video": "function (page: 'Page', request: 'GenerateVideoRequest', *, project_id: 'str | None', save: 'ClipSaver', poll_timeout_s: 'float', download: 'bool', on_started: 'VideoStartedCallback | None', on_submit_done: 'Callable[[], None] | None' = None) -> 'VideoResult' sha=57604fe62a359343",
     "url_rpcid": "function (url: 'str') -> 'str | None' sha=095d560cc846bee4"
   },
   "public_functions": {
@@ -167,7 +167,7 @@
     "request_body": "function (request: 'Any') -> 'str' sha=5bd59f1d6a05e9c7",
     "rpc_reply": "function (page: 'Page', rpcid: 'str', action: 'Callable[[], Awaitable[None]]', *, timeout_s: 'float', write: 'bool' = False, accept: 'Callable[[Any], bool] | None' = None) -> 'Any' sha=501c1df69835b67c",
     "run_images": "function (page: 'Page', request: 'GenerateImageRequest', *, project_id: 'str | None', out_dir: 'Path | None' = None, name_resolver: 'Callable[[str], str | None] | None' = None, uploaded: 'list[ImageRef] | None' = None, on_submit_done: 'Callable[[], None] | None' = None, exclude_media_ids: 'Collection[str] | None' = None) -> 'list[GeneratedImage]' sha=240c8899628f324a",
-    "run_video": "function (page: 'Page', request: 'GenerateVideoRequest', *, project_id: 'str | None', save: 'ClipSaver', poll_timeout_s: 'float', download: 'bool', on_started: 'VideoStartedCallback | None', on_submit_done: 'Callable[[], None] | None' = None) -> 'VideoResult' sha=2ee89aeaf0f2bbfc",
+    "run_video": "function (page: 'Page', request: 'GenerateVideoRequest', *, project_id: 'str | None', save: 'ClipSaver', poll_timeout_s: 'float', download: 'bool', on_started: 'VideoStartedCallback | None', on_submit_done: 'Callable[[], None] | None' = None) -> 'VideoResult' sha=57604fe62a359343",
     "select_projects_tab": "function (page: 'Page', *, timeout_s: 'float') -> 'None' sha=5f8beec681ff839e",
     "url_rpcid": "function (url: 'str') -> 'str | None' sha=095d560cc846bee4"
   }

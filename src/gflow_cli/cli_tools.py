@@ -7,7 +7,12 @@ from rich.console import Console
 from rich.table import Table
 
 from gflow_cli import json_output
-from gflow_cli._cli_helpers import OutputFormat, output_format_option, spends_credits
+from gflow_cli._cli_helpers import (
+    OutputFormat,
+    output_format_option,
+    run_with_handlers,
+    spends_credits,
+)
 from gflow_cli.tools.registry import get_tool, iter_tools
 from gflow_cli.tools.runtime import apply_tool
 
@@ -58,21 +63,25 @@ def list_tools(as_json: bool, output_format: str = "table") -> None:
 @click.argument("name")
 def show_tool(name: str) -> None:
     """Show one prompt tool: what it does and what it needs."""
-    spec = get_tool(name)
-    console.print(f"[bold]{spec.title}[/bold] ({spec.name}) — {spec.category}")
-    console.print(spec.description)
-    if spec.requires_env:
-        console.print(f"Requires env: {', '.join(spec.requires_env)}")
-    if spec.config.domains:
-        # A style name can exist for both image and video (e.g. "product"); show
-        # the category in parentheses so the two are distinguishable.
-        console.print(
-            "Styles: "
-            + ", ".join(
-                d.name if d.category == "both" else f"{d.name} ({d.category})"
-                for d in spec.config.domains
+
+    async def execute() -> None:
+        spec = get_tool(name)
+        console.print(f"[bold]{spec.title}[/bold] ({spec.name}) — {spec.category}")
+        console.print(spec.description)
+        if spec.requires_env:
+            console.print(f"Requires env: {', '.join(spec.requires_env)}")
+        if spec.config.domains:
+            # A style name can exist for both image and video (e.g. "product"); show
+            # the category in parentheses so the two are distinguishable.
+            console.print(
+                "Styles: "
+                + ", ".join(
+                    d.name if d.category == "both" else f"{d.name} ({d.category})"
+                    for d in spec.config.domains
+                )
             )
-        )
+
+    run_with_handlers(execute, cli_command="tools show")
 
 
 @spends_credits(False)
@@ -89,17 +98,24 @@ def run_tool(
     output_format: str = "table",
 ) -> None:
     """Run a prompt tool on TEXT and print the rewritten prompt."""
-    spec = get_tool(name)
-    options = {"style": style} if style else {}
-    result = apply_tool(spec, text, options)
-    if as_json or output_format == OutputFormat.JSON.value:
-        json_output.emit(
-            {
-                "name": spec.name,
-                "original": result.original,
-                "expanded": result.expanded,
-                "was_expanded": result.was_expanded,
-            }
-        )
-        return
-    console.print(result.expanded)
+    is_json = as_json or output_format == OutputFormat.JSON.value
+
+    async def execute() -> None:
+        spec = get_tool(name)
+        options = {"style": style} if style else {}
+        result = apply_tool(spec, text, options)
+        if is_json:
+            json_output.emit(
+                {
+                    "name": spec.name,
+                    "original": result.original,
+                    "expanded": result.expanded,
+                    "was_expanded": result.was_expanded,
+                }
+            )
+            return
+        click.echo(result.expanded)
+
+    run_with_handlers(
+        execute, cli_command="tools run", as_json=is_json, output_format=output_format
+    )

@@ -1384,13 +1384,9 @@ class AccountPoolScheduler(_LaneScheduler):
         """Update account/egress cooldown, AIMD backoff, sticky project, and local credits."""
         now = self._clock()
         egress = self.egress_group(profile)
-        eg_st = self._store.get_egress_state(egress)
-        raw_mult = eg_st.get("backoff_multiplier")
-        cur_mult = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
-        cur_streak = int(eg_st.get("consecutive_successes") or 0)
 
         if outcome.status == "succeeded":
-            self._record_success(profile, outcome, kind, now, egress, eg_st, cur_mult, cur_streak)
+            self._record_success(profile, outcome, kind, now, egress)
             self._notify_state_changed()
             return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
@@ -1415,23 +1411,12 @@ class AccountPoolScheduler(_LaneScheduler):
             last_used_at=now,
             clear_sticky_project=clear_stale_proj,
         )
-        if self._auto_gear_enabled():
-            new_mult = self._record_auto_failure(
-                egress=egress,
-                eg_st=eg_st,
-                decision=decision,
-                now=now,
-                cur_mult=cur_mult,
-            )
-        else:
-            new_mult = self._record_manual_failure(
-                egress=egress,
-                eg_st=eg_st,
-                decision=decision,
-                now=now,
-                cur_mult=cur_mult,
-                cur_streak=cur_streak,
-            )
+        new_mult = self._store.apply_egress_update_tx(
+            egress,
+            lambda eg_st: self._compute_failure_egress_update(
+                egress=egress, eg_st=eg_st, decision=decision, now=now
+            ),
+        )
         log.info(
             "plus.pool.attempt_failed",
             profile=profile,
@@ -1445,7 +1430,31 @@ class AccountPoolScheduler(_LaneScheduler):
         self._notify_state_changed(all_waiters=decision.cooldown_reason == "auth_required")
         return decision
 
-    def _record_auto_failure(
+    def _compute_failure_egress_update(
+        self,
+        *,
+        egress: str,
+        eg_st: dict[str, Any],
+        decision: FailoverDecision,
+        now: float,
+    ) -> tuple[float, dict[str, Any]]:
+        raw_mult = eg_st.get("backoff_multiplier")
+        cur_mult = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
+        cur_streak = int(eg_st.get("consecutive_successes") or 0)
+        if self._auto_gear_enabled():
+            return self._auto_failure_updates(
+                egress=egress, eg_st=eg_st, decision=decision, now=now, cur_mult=cur_mult
+            )
+        return self._manual_failure_updates(
+            egress=egress,
+            eg_st=eg_st,
+            decision=decision,
+            now=now,
+            cur_mult=cur_mult,
+            cur_streak=cur_streak,
+        )
+
+    def _auto_failure_updates(
         self,
         *,
         egress: str,
@@ -1453,7 +1462,7 @@ class AccountPoolScheduler(_LaneScheduler):
         decision: FailoverDecision,
         now: float,
         cur_mult: float,
-    ) -> float:
+    ) -> tuple[float, dict[str, Any]]:
         override = self._egress_in_memory_activity(egress)
         if decision.cooldown_reason == "waf_unusual_activity":
             trans = transition_on_waf(
@@ -1464,31 +1473,27 @@ class AccountPoolScheduler(_LaneScheduler):
             )
             cd_until = (now + trans.egress_cooldown_s) if trans.egress_cooldown_s > 0 else None
             cd_reason = "egress_waf_unusual_activity" if trans.egress_cooldown_s > 0 else None
-            self._store.upsert_egress_state(
-                egress,
-                cooldown_until=cd_until,
-                cooldown_reason=cd_reason,
-                last_used_at=now,
-                speed_gear=trans.gear,
-                gear_clean_successes=trans.clean_successes,
-                waf_events_json=serialize_waf_events(trans.waf_events),
-                gear_reason=trans.reason,
-            )
-        elif decision.cooldown_reason == "rate_limited":
+            return cur_mult, {
+                "cooldown_until": cd_until,
+                "cooldown_reason": cd_reason,
+                "last_used_at": now,
+                "speed_gear": trans.gear,
+                "gear_clean_successes": trans.clean_successes,
+                "waf_events_json": serialize_waf_events(trans.waf_events),
+                "gear_reason": trans.reason,
+            }
+        if decision.cooldown_reason == "rate_limited":
             trans = transition_on_rate_limit(eg_st, now=now, last_activity_override=override)
-            self._store.upsert_egress_state(
-                egress,
-                last_used_at=now,
-                speed_gear=trans.gear,
-                gear_clean_successes=trans.clean_successes,
-                waf_events_json=serialize_waf_events(trans.waf_events),
-                gear_reason=trans.reason,
-            )
-        else:
-            self._store.upsert_egress_state(egress, last_used_at=now)
-        return cur_mult
+            return cur_mult, {
+                "last_used_at": now,
+                "speed_gear": trans.gear,
+                "gear_clean_successes": trans.clean_successes,
+                "waf_events_json": serialize_waf_events(trans.waf_events),
+                "gear_reason": trans.reason,
+            }
+        return cur_mult, {"last_used_at": now}
 
-    def _record_manual_failure(
+    def _manual_failure_updates(
         self,
         *,
         egress: str,
@@ -1497,7 +1502,7 @@ class AccountPoolScheduler(_LaneScheduler):
         now: float,
         cur_mult: float,
         cur_streak: int,
-    ) -> float:
+    ) -> tuple[float, dict[str, Any]]:
         if decision.cooldown_reason in ("waf_unusual_activity", "rate_limited"):
             new_mult = min(4.0, round(cur_mult * 1.8, 2))
             new_streak = 0
@@ -1515,30 +1520,20 @@ class AccountPoolScheduler(_LaneScheduler):
             new_cap = max(1, cur_cap - 1)
             new_clean = 0
 
+        updates: dict[str, Any] = {
+            "last_used_at": now,
+            "backoff_multiplier": new_mult,
+            "consecutive_successes": new_streak,
+            "current_cap": new_cap,
+            "adaptive_clean_successes": new_clean,
+        }
         if (
             decision.cooldown_reason == "waf_unusual_activity"
             and self._settings.egress_waf_cooldown_s > 0
         ):
-            self._store.upsert_egress_state(
-                egress,
-                cooldown_until=now + self._settings.egress_waf_cooldown_s,
-                cooldown_reason="egress_waf_unusual_activity",
-                last_used_at=now,
-                backoff_multiplier=new_mult,
-                consecutive_successes=new_streak,
-                current_cap=new_cap,
-                adaptive_clean_successes=new_clean,
-            )
-        else:
-            self._store.upsert_egress_state(
-                egress,
-                last_used_at=now,
-                backoff_multiplier=new_mult,
-                consecutive_successes=new_streak,
-                current_cap=new_cap,
-                adaptive_clean_successes=new_clean,
-            )
-        return new_mult
+            updates["cooldown_until"] = now + self._settings.egress_waf_cooldown_s
+            updates["cooldown_reason"] = "egress_waf_unusual_activity"
+        return new_mult, updates
 
     def _record_success(
         self,
@@ -1547,10 +1542,48 @@ class AccountPoolScheduler(_LaneScheduler):
         kind: JobKind,
         now: float,
         egress: str,
-        eg_st: dict[str, Any],
-        cur_mult: float,
-        cur_streak: int,
     ) -> None:
+        deduct: int | None = None
+        if kind in ("video", "extend") and not outcome.skipped_existing:
+            deduct = (
+                outcome.quoted_credits
+                if outcome.quoted_credits is not None
+                else self._settings.min_video_credits
+            )
+        sticky_pid = (
+            outcome.project_id if (self._settings.sticky_project and outcome.project_id) else None
+        )
+        self._store.apply_account_success_tx(
+            profile,
+            now=now,
+            deduct_credits=deduct,
+            sticky_project_id=sticky_pid,
+            skipped_existing=outcome.skipped_existing,
+        )
+        self._store.apply_egress_update_tx(
+            egress,
+            lambda eg_st: (
+                None,
+                self._success_egress_updates(
+                    profile=profile, outcome=outcome, kind=kind, now=now, egress=egress, eg_st=eg_st
+                ),
+            ),
+        )
+        self._egress_last_profile[egress] = profile
+
+    def _success_egress_updates(
+        self,
+        *,
+        profile: str,
+        outcome: ExecutionOutcome,
+        kind: JobKind,
+        now: float,
+        egress: str,
+        eg_st: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_mult = eg_st.get("backoff_multiplier")
+        cur_mult = max(1.0, float(raw_mult)) if isinstance(raw_mult, (int, float)) else 1.0
+        cur_streak = int(eg_st.get("consecutive_successes") or 0)
         cur_vids = int(eg_st.get("videos_since_breather") or 0)
         new_streak = cur_streak + 1
         new_mult = cur_mult
@@ -1558,45 +1591,7 @@ class AccountPoolScheduler(_LaneScheduler):
             new_mult = max(1.0, round(cur_mult * 0.8, 2))
             new_streak = 0
         new_vids = cur_vids + (1 if kind in ("video", "extend") else 0)
-
-        # Local credit deduction for paid video/extend completions so we don't
-        # hammer Flow with extra balance checks on every clip.
-        acc_st = self._store.get_account_state(profile)
-        updated_credits: int | None = None
-        updated_checked_at: float | None = None
-        if kind in ("video", "extend") and not outcome.skipped_existing:
-            cached_credits = acc_st.get("credits")
-            if isinstance(cached_credits, int):
-                spent = (
-                    outcome.quoted_credits
-                    if outcome.quoted_credits is not None
-                    else self._settings.min_video_credits
-                )
-                updated_credits = max(0, cached_credits - max(0, spent))
-                updated_checked_at = now
-
-        sticky_pid = (
-            outcome.project_id if (self._settings.sticky_project and outcome.project_id) else None
-        )
-        sticky_uses: int | None = None
-        if sticky_pid:
-            prev_pid = acc_st.get("sticky_project_id")
-            prev_uses = int(acc_st.get("sticky_project_uses") or 0)
-            if outcome.skipped_existing:
-                sticky_uses = prev_uses if prev_pid == sticky_pid else 0
-            else:
-                sticky_uses = (prev_uses + 1) if prev_pid == sticky_pid else 1
-        self._store.upsert_account_state(
-            profile,
-            credits=updated_credits,
-            credits_checked_at=updated_checked_at,
-            last_used_at=now,
-            last_error="",
-            clear_cooldown=(acc_st.get("cooldown_until") or 0) <= now,
-            sticky_project_id=sticky_pid,
-            sticky_project_updated_at=now if sticky_pid else None,
-            sticky_project_uses=sticky_uses,
-        )
+        clear_cd = (eg_st.get("cooldown_until") or 0) <= now
         if self._auto_gear_enabled():
             trans = transition_on_success(
                 eg_st,
@@ -1604,35 +1599,30 @@ class AccountPoolScheduler(_LaneScheduler):
                 skipped_existing=outcome.skipped_existing,
                 last_activity_override=self._egress_in_memory_activity(egress),
             )
-            self._store.upsert_egress_state(
-                egress,
-                last_used_at=now,
-                last_profile=profile,
-                videos_since_breather=new_vids,
-                speed_gear=trans.gear,
-                gear_clean_successes=trans.clean_successes,
-                waf_events_json=serialize_waf_events(trans.waf_events),
-                gear_reason=trans.reason,
-                clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
-            )
-        else:
-            new_cap: int | None = None
-            new_clean: int | None = None
-            if self._settings.adaptive_concurrency and not outcome.skipped_existing:
-                new_cap, new_clean = self._next_adaptive_success_cap(egress, eg_st)
-
-            self._store.upsert_egress_state(
-                egress,
-                last_used_at=now,
-                last_profile=profile,
-                backoff_multiplier=new_mult,
-                consecutive_successes=new_streak,
-                videos_since_breather=new_vids,
-                current_cap=new_cap,
-                adaptive_clean_successes=new_clean,
-                clear_cooldown=(eg_st.get("cooldown_until") or 0) <= now,
-            )
-        self._egress_last_profile[egress] = profile
+            return {
+                "last_used_at": now,
+                "last_profile": profile,
+                "videos_since_breather": new_vids,
+                "speed_gear": trans.gear,
+                "gear_clean_successes": trans.clean_successes,
+                "waf_events_json": serialize_waf_events(trans.waf_events),
+                "gear_reason": trans.reason,
+                "clear_cooldown": clear_cd,
+            }
+        new_cap: int | None = None
+        new_clean: int | None = None
+        if self._settings.adaptive_concurrency and not outcome.skipped_existing:
+            new_cap, new_clean = self._next_adaptive_success_cap(egress, eg_st)
+        return {
+            "last_used_at": now,
+            "last_profile": profile,
+            "backoff_multiplier": new_mult,
+            "consecutive_successes": new_streak,
+            "videos_since_breather": new_vids,
+            "current_cap": new_cap,
+            "adaptive_clean_successes": new_clean,
+            "clear_cooldown": clear_cd,
+        }
 
     def _next_adaptive_success_cap(self, egress: str, eg_st: dict[str, Any]) -> tuple[int, int]:
         clean = int(eg_st.get("adaptive_clean_successes") or 0) + 1
