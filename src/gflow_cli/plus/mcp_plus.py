@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import Field
 
 from gflow_cli._cli_helpers import _FLOW_ID_RE  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.errors import QueueSchemaError
 from gflow_cli.mcp import tools as common
+from gflow_cli.mcp.out_file import network_input_is_refused
 from gflow_cli.mcp.server import server
 from gflow_cli.plus.batch_runner import load_manifest_items
 from gflow_cli.plus.pool._errors import (
@@ -192,10 +193,37 @@ def _is_video_batch_item(item: dict[str, Any]) -> bool:
     return raw_kind != "upscale" or str(item.get("media_kind") or "").strip().lower() == "video"
 
 
+def _reject_network_inputs(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Refuse UNC/device/NT-namespace input file paths outside allowed output roots (#2118)."""
+    from gflow_cli.api.video import is_media_uuid
+    from gflow_cli.config import get_settings, resolve_allowed_output_dirs
+    from gflow_cli.plus.pool.workflows import is_job_ref
+
+    roots = resolve_allowed_output_dirs(get_settings())
+    for key in ("start_image", "end_image", "ref_paths", "reference_images", "reference_videos"):
+        val: object = item.get(key)
+        paths: list[object] = (
+            [val]
+            if isinstance(val, str)
+            else (list(cast("list[object]", val)) if isinstance(val, list) else [])
+        )
+        for raw in paths:
+            if not isinstance(raw, str) or is_media_uuid(raw) or is_job_ref(raw):
+                continue
+            if all(network_input_is_refused(raw, r) for r in roots):
+                return problem_envelope(
+                    "Invalid Input Path",
+                    f"{key} '{raw}' is a network path; use a local file.",
+                )
+    return None
+
+
 def _confine_outputs(item: dict[str, Any], *, local_only: bool = False) -> dict[str, Any] | None:
     """Confine an item's write paths to the output directory and validate ``project_id``."""
     if (bad_proj := _validate_project_id_fields(item)) is not None:
         return bad_proj
+    if (bad_in := _reject_network_inputs(item)) is not None:
+        return bad_in
     for key in ("out_file", "output_file"):
         if item.get(key):
             resolved = common._resolve_out_file(str(item[key]), local_only=local_only)  # pyright: ignore[reportPrivateUsage]

@@ -51,16 +51,22 @@ from gflow_cli.data.models import AssetKind, AssetLookup
 from gflow_cli.data.queries import list_projects
 from gflow_cli.data.repository import DataRepository, verified_local_path
 from gflow_cli.data.store import DataStore
-from gflow_cli.errors import GFlowError, exit_code_for, is_retryable, outcome_members
+from gflow_cli.errors import (
+    ConfigurationError,
+    GFlowError,
+    exit_code_for,
+    is_retryable,
+    outcome_members,
+)
 from gflow_cli.mcp._video_ref_helpers import (
     resolve_video_ref_ids,
     resolve_video_references,
     validate_mcp_video_duration,
 )
 from gflow_cli.mcp.auth_status_errors import auth_status_error
-from gflow_cli.mcp.out_file import OutFileParam
+from gflow_cli.mcp.out_file import OutFileParam, is_network_path, network_input_is_refused
 from gflow_cli.mcp.rate_limit import _TokenBucket  # pyright: ignore[reportPrivateUsage]
-from gflow_cli.mcp.server import server
+from gflow_cli.mcp.server import no_spend_active, server
 from gflow_cli.mcp.tasks_extension import detach
 from gflow_cli.profile_store import (
     NoDefaultProfileError,
@@ -699,14 +705,13 @@ def _bad_param(title: str, detail: str) -> dict[str, Any]:
 
 
 def _confine_to_output_dir(value: str) -> Path:
-    """Resolve a caller-supplied path and require it to stay inside allowed output directories.
-
-    MCP callers may be driven by untrusted content, so ``output`` / ``out_dir`` must not be
-    able to write outside ``settings.output_dir`` (or ``GFLOW_CLI_ALLOWED_OUTPUT_DIRS``).
-    Relative values are taken relative to ``settings.output_dir``.
-    Raises ``ValueError`` for escapes (``..``, absolute paths elsewhere, symlinks out).
-    """
-    roots = resolve_allowed_output_dirs(get_settings())
+    """Resolve *value* inside allowed output directories, refusing UNC/device paths."""
+    settings = get_settings()
+    roots = resolve_allowed_output_dirs(settings)
+    if is_network_path(value) and all(network_input_is_refused(value, r) for r in roots):
+        raise ValueError(
+            f"path {value!r} is a network path; use a local path inside the output directory"
+        )
     base = roots[0]
     candidate = (base / Path(value)).resolve()  # absolute `value` replaces base; checked below
     if not any(candidate.is_relative_to(root) for root in roots):
@@ -914,12 +919,9 @@ def _validate_project(project: str | None) -> dict[str, Any] | None:
 def _resolve_image_path(
     raw: str, *, title: str, label: str
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve a user-supplied image path.
-
-    Returns ``(resolved_path, None)`` when ``raw`` is an existing file, or
-    ``(None, error_dict)`` with an RFC 9457 bad-parameter error otherwise.
-    Shared by the image and video tools so the validation message stays uniform.
-    """
+    """Resolve a local image path, refusing network/UNC paths before touching the filesystem."""
+    if network_input_is_refused(raw, get_settings().output_dir):
+        return None, _bad_param(title, f"{label} '{raw}' is a network path; use a local file.")
     path = Path(raw).resolve()
     if not path.is_file():
         return None, _bad_param(title, f"{label} '{raw}' does not exist or is not a file.")
@@ -1856,16 +1858,16 @@ async def gflow_download_media(
     description=(
         "[Blocking single-account call — prefer non-blocking gflow_plus_submit_upscale to "
         "avoid 50s MCP timeouts and auto-route to the owning account.] "
-        "Upscale a platform-generated Flow image to 2K or 4K and save it locally. "
+        "Upscale a platform-generated Flow image to 2K, 4K or 8K and save it locally. "
         "media_id is the UUID of the image to upscale. "
-        "scale is '2k' or '4k' (4k requires Ultra subscription; Pro/Plus accounts support 2k). "
+        "scale is '2k', '4k' or '8k' (4k/8k require Ultra subscription; Pro/Plus support 2k). "
         "project is optional (resolved from the local catalog when omitted). "
         "out_dir is the output directory (defaults to configured images directory; "
         "must resolve inside the configured output directory). "
         "profile selects the auth profile (defaults to the active profile). "
         "A scale the image's download menu does not list returns UpscaleUnavailableError "
         "(exit 22) naming the listed scales. "
-        "Spends no credits: image upscale is free."
+        "No-spend mode allows only 2K, which spends no credits. 4K and 8K may spend credits."
     ),
 )
 @_guarded
@@ -1876,11 +1878,11 @@ async def gflow_upscale_image(
     out_dir: str | None = None,
     profile: str = _DEFAULT_PROFILE,
 ) -> dict[str, Any]:
-    """Upscale a platform-generated image to 2K or 4K.
+    """Upscale a platform-generated image to 2K, 4K or 8K.
 
     Args:
         media_id: The Flow media ID (UUID) of the generated image.
-        scale: Target resolution: '2k' or '4k' (4k is Ultra-only).
+        scale: Target resolution: '2k', '4k' or '8k' (4k/8k are Ultra-only).
         project: Project UUID that owns the media. Resolved from local catalog when omitted.
         out_dir: Output directory, inside the configured output dir (the default).
         profile: Profile name (overrides default).
@@ -1888,14 +1890,25 @@ async def gflow_upscale_image(
     Returns:
         Dict with status, media_id, project_id, scale, path, and size bytes.
     """
-    resolved = _resolve_and_validate_profile(profile)
-    if isinstance(resolved, dict):
-        return resolved
-
     try:
         resolution = TargetResolution.from_cli(scale)
     except ValueError as exc:
         return _bad_param("Invalid Scale", str(exc))
+
+    if no_spend_active() and resolution is not TargetResolution.RES_2K:
+        raise ConfigurationError(
+            "MCP no-spend mode allows only 2k image upscales.",
+            status=403,
+            remediation_hint=(
+                "A 4k or 8k upscale needs an MCP server started without --no-spend "
+                "(and without GFLOW_MCP_NO_SPEND); "
+                "scale='2k' stays available here and draws from the image quota."
+            ),
+        )
+
+    resolved = _resolve_and_validate_profile(profile)
+    if isinstance(resolved, dict):
+        return resolved
 
     return await _run_upscale_tool(
         kind="image",

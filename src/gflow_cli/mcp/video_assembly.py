@@ -6,6 +6,9 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from gflow_cli.api.video import is_media_uuid
+from gflow_cli.config import get_settings
+from gflow_cli.mcp.out_file import network_input_is_refused
 from gflow_cli.mcp.server import server
 from gflow_cli.services.video_assembly import (
     assemble_videos,
@@ -73,6 +76,16 @@ async def gflow_video_assemble(
     if destination is None:
         return _bad_param("Missing Output", "'out_file' is required.")
     output = Path(destination)
+    out_root = get_settings().output_dir
+    for label, raw in [
+        *(("Clip", c) for c in clips if not is_media_uuid(c)),
+        *([] if music is None else [("Music", music)]),
+        *([] if voiceover is None else [("Voiceover", voiceover)]),
+    ]:
+        if network_input_is_refused(raw, out_root):
+            return _bad_param(
+                "Invalid Input", f"{label} '{raw}' is a network path; use a local file."
+            )
     output.parent.mkdir(parents=True, exist_ok=True)
 
     def assemble() -> Any:

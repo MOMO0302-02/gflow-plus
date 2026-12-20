@@ -96,24 +96,27 @@ def configure_logging(
     """
     log_format = LogFormat.JSON if resolves_to_json(log_format) else LogFormat.TEXT
 
-    timestamper = structlog.processors.TimeStamper(fmt="iso", utc=True)
-    exc_renderer = structlog.processors.ExceptionRenderer(
-        structlog.tracebacks.ExceptionDictTransformer(show_locals=False),
-    )
-    shared_processors: list[Any] = [
+    processors: list[Any] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
-        timestamper,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
-        exc_renderer,
     ]
-    renderer: Any
     if log_format == LogFormat.TEXT:
-        renderer = structlog.dev.ConsoleRenderer(colors=True)
+        processors.append(
+            structlog.dev.ConsoleRenderer(
+                colors=True, exception_formatter=structlog.dev.plain_traceback
+            )
+        )
     else:
-        renderer = structlog.processors.JSONRenderer()
+        processors += [
+            structlog.processors.ExceptionRenderer(
+                structlog.tracebacks.ExceptionDictTransformer(show_locals=False),
+            ),
+            structlog.processors.JSONRenderer(),
+        ]
     structlog.configure(
-        processors=[*shared_processors, renderer],
+        processors=processors,
         # WARNING by default: a command prints its result, not its progress (#1041).
         wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[log_level]),
         # Route to stderr: the default PrintLoggerFactory writes to stdout,
