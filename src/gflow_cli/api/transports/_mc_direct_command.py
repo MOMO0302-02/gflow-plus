@@ -136,7 +136,7 @@ async def active_direct_command(page: Page) -> DirectCommandLigature | None:
     return None
 
 
-async def is_direct_command_surface(page: Page) -> bool:
+async def is_direct_command_surface(page: Page, *, default: bool = False) -> bool:
     """True when *page* serves the 2026-12-15 agent-centric composer supporting ``/`` commands."""
     locator = getattr(page, "locator", None)
     if not callable(locator):
@@ -149,10 +149,10 @@ async def is_direct_command_surface(page: Page) -> bool:
         if not await _async_count(page.locator(READY_ANCHOR).first):
             return False
         return not await _async_count(page.locator(AGENT_MODE_CHIP_ANY).first)
-    # An unreadable page is not a direct-command surface. For the stray-submit guard that
-    # fails open (a channel POST does not refuse the click), as on the edit path.
+    # Callers that want fail-closed behavior on an unreadable page pass default=True
+    # (e.g. the stray-submit guard so a sent agent-channel POST refuses Create).
     except Exception:  # noqa: BLE001
-        return False
+        return default
 
 
 async def _async_count(locator: Any) -> int:

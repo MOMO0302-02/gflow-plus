@@ -27,11 +27,14 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from gflow_cli.data.redaction import scrub_secrets
 from gflow_cli.errors import WireFormatError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _XSSI_PREFIX = ")]}'"
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
@@ -156,7 +159,7 @@ def parse_frames(text: str) -> list[tuple[str, Any]]:
         try:
             payload: Any = json.loads(item[2])
         except ValueError:
-            payload = None
+            continue
         frames.append((item[1], payload))
     return frames
 
@@ -245,11 +248,13 @@ def current_workflow(payload: Any, media_id: str) -> str | None:
     return None
 
 
-def _walk_lists(node: object) -> list[list[Any]]:
+def _walk_lists(node: object) -> Iterator[list[Any]]:
     items = _as_list(node)
     if items is None:
-        return []
-    return [items, *(child for item in items for child in _walk_lists(item))]
+        return
+    yield items
+    for item in items:
+        yield from _walk_lists(item)
 
 
 def _at(node: object, *path: int) -> Any:
@@ -460,7 +465,7 @@ def image_records(rpcid: str, payload: Any) -> list[ImageGenerationRecord]:
     with a redacted discovery head instead of guessing positional fallbacks.
     """
     workflow_meta: dict[str, tuple[str, str | None]] = {}
-    lists = _walk_lists(payload)
+    lists = list(_walk_lists(payload))
     for node in lists:
         if len(node) < 5 or not isinstance(node[0], str) or not _UUID_RE.match(node[0]):
             continue

@@ -189,6 +189,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
                 on_submit_done()
 
         try:
+            uploaded, self._reference_upload_sink = self._reference_upload_sink, None
             page: Page = self._page  # type: ignore[assignment]
             await self.park_deferred_page()
             flow_host = get_settings().flow_host
@@ -200,7 +201,6 @@ class ImageGenerationMixin(CharacterGenerationMixin):
             new_page_fn = getattr(ctx, "new_page", None) if ctx is not None else None
             if route == "migrated" and callable(new_page_fn):
                 self.last_image_route = route
-                uploaded, self._reference_upload_sink = self._reference_upload_sink, None
                 new_tab: Page = await ctx.new_page()  # type: ignore[union-attr]
                 tab = new_tab
                 result = await run_images(
@@ -745,22 +745,22 @@ class ImageGenerationMixin(CharacterGenerationMixin):
 
         # Step 3 — submit the prompt.
         try:
-            await ui_driver.send_prompt(page, req.prompt, out_dir=out_dir)
-        except Exception as exc:
-            detach()
-            return _fail(exc)
+            try:
+                await ui_driver.send_prompt(page, req.prompt, out_dir=out_dir)
+            except Exception as exc:
+                return _fail(exc)
 
-        # Step 4 — await THIS prompt's responses, then detach immediately.
-        try:
-            responses = await self._await_captured(
-                captured,
-                expected_count=req.count,
-                submit_time=submit_time,
-            )
-        except Exception as exc:
+            # Step 4 — await THIS prompt's responses.
+            try:
+                responses = await self._await_captured(
+                    captured,
+                    expected_count=req.count,
+                    submit_time=submit_time,
+                )
+            except Exception as exc:
+                return _fail(exc)
+        finally:
             detach()
-            return _fail(exc)
-        detach()
 
         # Step 5 — parse responses.
         if len(responses) < req.count:
@@ -935,7 +935,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
         # already-completed images before re-raising.
         if submit_error is not None and not continue_on_error:
             raise BatchPartialError(
-                detail=f"batch failed at prompt index {len(results)}: {submit_error!s}",
+                detail=f"batch failed at prompt index {len(results) - 1}: {submit_error!s}",
                 route="generate_images_batch",
                 partial_results=tuple(r for r in results if r.status == "ok"),
                 cause=submit_error,

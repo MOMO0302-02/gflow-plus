@@ -376,7 +376,7 @@ class PageNavigationMixin(UiSessionMixin):
             # and networkidle is flaky. The selector wait_for below is the real
             # readiness gate.
             log.info("ui_automation.navigating_to_gallery", restored_url=page.url)
-            await page.goto(FLOW_URL, timeout=45_000)
+            await page.goto(FLOW_URL, wait_until="domcontentloaded", timeout=45_000)
             # #584: FLOW_URL is the bare form, which Flow redirects to the
             # account's locale AFTER goto returns. `_bypass_onboarding` clicks
             # real buttons — running it mid-redirect clicks a page that is

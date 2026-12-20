@@ -34,12 +34,20 @@ from gflow_cli.api.transports._mc_common import (
     FRAME_PICKER_OPEN_S,
     LISTING_READ_BUDGET_S,
     MENU_ITEM,
+    PICKER,
     PICKER_OPTION,
     TOOLBAR_ADD,
     UPLOAD_MENU_ITEM,
     UUID_RE,
     VIDEO_REF_SUBMIT_RPC,
     _unique_display_name,
+)
+from gflow_cli.api.transports._mc_mention_wait import (
+    _PICKER_OPEN_JS,
+    _SEARCH_MARK_JS,
+    _SEARCH_WATCH_JS,
+    _await_search_settled,
+    _poll,
 )
 from gflow_cli.api.transports.batchexecute import asb_token, find_record
 from gflow_cli.errors import (
@@ -403,6 +411,32 @@ async def upload_video_via_toolbar(
     return media_id, display_name
 
 
+async def _open_and_query_video_picker(page: Page, composer: Any, query: str) -> None:
+    """Open the ``@`` picker and type *query* using condition waits instead of fixed sleeps."""
+
+    async def _picker_open() -> bool:
+        return bool(await page.evaluate(_PICKER_OPEN_JS, [PICKER, PICKER_OPTION]))
+
+    await composer._caret_to_end(page)
+    await page.evaluate(_SEARCH_WATCH_JS)
+    await page.keyboard.type("@", delay=120)
+    await _poll(page, _picker_open, budget_ms=2000, what="video_picker")
+    if query:
+        await page.keyboard.type(query, delay=90)
+        await page.evaluate(_SEARCH_MARK_JS)
+        await _await_search_settled(page)
+
+
+async def _await_video_chip(page: Page, expect_video_chips: int) -> None:
+    """Wait until the video chip lands (or errors) after pressing Enter."""
+
+    async def _landed() -> bool:
+        total, errored = await count_video_chips(page)
+        return total >= expect_video_chips or errored > 0
+
+    await _poll(page, _landed, budget_ms=2000, what="video_chip")
+
+
 async def mention_video_option(
     page: Page,
     composer: Any,
@@ -419,12 +453,7 @@ async def mention_video_option(
     saw_pending = False
 
     while True:
-        await composer._caret_to_end(page)
-        await page.keyboard.type("@", delay=120)
-        await page.wait_for_timeout(2000)
-        if query:
-            await page.keyboard.type(query, delay=90)
-            await page.wait_for_timeout(2200)
+        await _open_and_query_video_picker(page, composer, query)
         raw_opts: Any = await page.evaluate(_PICKER_VIDEO_OPTIONS_JS, PICKER_OPTION)
         options: list[dict[str, Any]] = (
             cast("list[dict[str, Any]]", raw_opts) if isinstance(raw_opts, list) else []
@@ -438,7 +467,7 @@ async def mention_video_option(
             if idx:
                 await page.wait_for_timeout(ARROW_SETTLE_MS)
             await page.keyboard.press("Enter")
-            await page.wait_for_timeout(2000)
+            await _await_video_chip(page, expect_video_chips)
             total, errored = await count_video_chips(page)
             if errored > 0:
                 raise ReferenceNotFoundError(
