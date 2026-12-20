@@ -7,6 +7,7 @@ import itertools
 import os
 import re
 import tempfile
+import unicodedata
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -556,7 +557,7 @@ def _draw_caption(
 def _caption_overlay(
     width: int, height: int, text: str, draw_module: Any, font_module: Any
 ) -> tuple[Any, int]:
-    font = _load_caption_font(height, font_module)
+    font = _load_caption_font(height, font_module, text=text)
     band_height = min(height, max(round(height * 0.25), round(font.size * 4.5) + 40))
     from PIL import Image
 
@@ -564,7 +565,9 @@ def _caption_overlay(
     draw = draw_module.Draw(overlay, "RGBA")
     lines = _wrap_caption(text, font, draw, width * 0.9)
     if len(lines) > 3:
-        font = _load_caption_font(height, font_module, size=max(12, round(height * 0.04)))
+        font = _load_caption_font(
+            height, font_module, size=max(12, round(height * 0.04)), text=text
+        )
         lines = _wrap_caption(text, font, draw, width * 0.9)
     box = draw.multiline_textbbox((0, 0), "\n".join(lines), font=font, align="center", spacing=2)
     x = max(8, (width - (box[2] - box[0])) // 2)
@@ -640,30 +643,68 @@ def _wrap_caption(text: str, font: Any, draw: Any, max_width: float) -> list[str
     return lines
 
 
+_CAPTION_FONTS_NT = (
+    r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    # #1535: CJK-capable faces; Pillow does no font linking, so Segoe UI draws CJK as tofu.
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\malgun.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",
+)
+_CAPTION_FONTS_POSIX = (
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+)
+
+
+def _needs_glyph(char: str) -> bool:
+    """Format chars (BOM, LRM, ZWJ) and variation selectors draw nothing; accents do."""
+    return not (
+        char.isspace()
+        or unicodedata.category(char) == "Cf"
+        or unicodedata.name(char, "").startswith("VARIATION SELECTOR")
+    )
+
+
+def _coverage(font: Any, text: str) -> tuple[int, int]:
+    """Return ``(characters drawn, characters needing a glyph)`` for *text* in *font*."""
+    tofu = bytes(font.getmask("\U0010ffff"))
+    chars = [c for c in set(text) if _needs_glyph(c)]
+    return sum(bytes(font.getmask(c)) != tofu for c in chars), len(chars)
+
+
 def _load_caption_font(
-    height: int, image_font_module: Any | None = None, *, size: int | None = None
+    height: int,
+    image_font_module: Any | None = None,
+    *,
+    size: int | None = None,
+    text: str = "",
 ) -> Any:
+    """First installed font drawing every character of *text* (#1535); best coverage on partial."""
     if image_font_module is None:
         from PIL import ImageFont
 
         image_font_module = ImageFont
 
     resolved_size = size if size is not None else max(14, round(height * 0.045))
-    candidates = (
-        [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
-        if os.name == "nt"
-        else [
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/Library/Fonts/Arial Unicode.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        ]
-    )
-    for candidate in candidates:
-        if Path(candidate).is_file():
-            try:
-                return image_font_module.truetype(candidate, size=resolved_size)
-            except OSError:
-                continue
-    return image_font_module.load_default(size=resolved_size)
+    best: Any = None
+    best_drawn = -1
+    for candidate in _CAPTION_FONTS_NT if os.name == "nt" else _CAPTION_FONTS_POSIX:
+        if not Path(candidate).is_file():
+            continue
+        try:
+            font = image_font_module.truetype(candidate, size=resolved_size)
+            drawn, needed = _coverage(font, text) if text else (0, 0)
+        except OSError:
+            continue
+        if drawn == needed:
+            return font
+        if drawn > best_drawn:
+            best, best_drawn = font, drawn
+    return best or image_font_module.load_default(size=resolved_size)
