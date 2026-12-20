@@ -51,6 +51,13 @@ class _Loc:
     def _is_present(self) -> bool:
         if self.page.present.get(self.sel, False):
             return True
+        base = self.sel.removesuffix(":visible")
+        if base != self.sel and self.page.present.get(base, False):
+            return True
+        if ", " in self.sel:
+            parts = [p.strip().removesuffix(":visible") for p in self.sel.split(",")]
+            if any(self.page.present.get(p, False) for p in parts):
+                return True
         if self.sel == mc.PROJECTS_HOME_READY:
             return bool(
                 self.page.present.get(mc.NEW_PROJECT_BUTTON, False)
@@ -63,6 +70,11 @@ class _Loc:
             raise mc.PlaywrightTimeoutError(f"waiting for {self.sel}")
 
     async def click(self, **_: Any) -> None:
+        if self.sel.removesuffix(":visible") == mc.SIDENAV_EXPAND:
+            self.page.clicks.append(self.sel)
+            self.page.present[mc.SIDENAV_EXPAND] = False
+            self.page.present[mc.PROJECT_TITLE_INPUT] = True
+            return
         if self.page.click_times_out:
             if self.page.click_sends_first:  # the click dispatched, then Playwright timed out
                 self.page.send_create_request()
@@ -545,6 +557,9 @@ class _Field:
 
     async def wait_for(self, **_: Any) -> None:
         return None
+
+    async def count(self) -> int:
+        return 1
 
     async def input_value(self) -> str:
         return self.probe.title

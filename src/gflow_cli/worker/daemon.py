@@ -15,8 +15,8 @@ from gflow_cli import telemetry
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.credit_cap import resolve_max_credits
 from gflow_cli.api.dto import GeneratedImage, GenerationCheckpoint, ProjectInfo
-from gflow_cli.api.image import GenerateImageRequest
-from gflow_cli.api.video import GenerateVideoRequest, VideoStarted, VideoStatus
+from gflow_cli.api.image import GenerateImageRequest, saved_images_warnings
+from gflow_cli.api.video import GenerateVideoRequest, VideoResult, VideoStarted, VideoStatus
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import OperationKind
 from gflow_cli.data.recorder import (
@@ -246,6 +246,7 @@ class FlowWorker:
             operation_id: str | None = None,
             media_ids: tuple[str, ...] = (),
             workflow_ids: tuple[str, ...] = (),
+            result_warnings: list[dict[str, Any]] | None = None,
         ) -> None:
             # Observer-exception policy (C1 deferred decision): a checkpoint-persist
             # failure MUST NOT abort a generation already in flight — that would
@@ -261,6 +262,7 @@ class FlowWorker:
                     operation_id=operation_id,
                     media_ids=media_ids,
                     workflow_ids=workflow_ids,
+                    result_warnings=result_warnings or (),
                 )
             except Exception as exc:
                 logger.warning(
@@ -468,13 +470,13 @@ class FlowWorker:
                     logger.warning("Failed during image generation or recording", exc_info=exc)
                     raise
 
-                self.repo.update_task_status(
+                self._complete_image_task(
                     task.task_id,
-                    status="completed",
+                    req=req,
+                    images=images,
+                    saved_paths=saved_paths,
                     flow_media_id=flow_media_id,
-                )
-                logger.info(
-                    "Task completed successfully", task_id=task.task_id, flow_media_id=flow_media_id
+                    save_checkpoint=save_checkpoint,
                 )
 
             elif task.task_type in ("t2v", "i2v", "r2v"):
@@ -553,14 +555,12 @@ class FlowWorker:
 
                         output_file_val = task.payload.get("output_file")
                         if output_file_val and result.local_path and result.local_path.exists():
-                            output_file = Path(output_file_val)
-                            output_file.parent.mkdir(parents=True, exist_ok=True)
-                            if result.local_path != output_file:
-                                import shutil
+                            from gflow_cli.paths import relocate_video_output
 
-                                # Not Path.replace: a rename across mounts raises EXDEV (#1114).
-                                shutil.move(result.local_path, output_file)
-                                result = replace(result, local_path=output_file)
+                            result = cast(
+                                "VideoResult",
+                                relocate_video_output(result, Path(output_file_val)),
+                            )
 
                     try:
                         recorder.record_completed_video(
@@ -771,6 +771,32 @@ class FlowWorker:
             )
 
         return observe_checkpoint
+
+    def _complete_image_task(
+        self,
+        task_id: str,
+        *,
+        req: GenerateImageRequest,
+        images: list[GeneratedImage],
+        saved_paths: list[Path],
+        flow_media_id: str | None,
+        save_checkpoint: Callable[..., None],
+    ) -> None:
+        warnings = saved_images_warnings(req, images, saved_paths)
+        if warnings:
+            save_checkpoint(
+                "completed",
+                may_have_spent=True,
+                media_ids=tuple(img.media_name for img in images),
+                workflow_ids=tuple(img.workflow_id for img in images if img.workflow_id),
+                result_warnings=warnings,
+            )
+        self.repo.update_task_status(
+            task_id,
+            status="completed",
+            flow_media_id=flow_media_id,
+        )
+        logger.info("Task completed successfully", task_id=task_id, flow_media_id=flow_media_id)
 
     def _build_image_request(self, payload: dict[str, Any]) -> GenerateImageRequest:
         # Delegates to the codec (Task C2) — the single mapping from a queue

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import struct
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,7 +21,10 @@ from tests.api._upscale_fakes import BATCHEXECUTE_URL, FakeItem, emit_response, 
 
 _PROJECT_ID = "00000000-0000-4000-8000-000000000001"
 _MEDIA_ID = "00000000-0000-4000-8000-000000000002"
-_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+_PNG_IHDR = struct.pack(">IIBBBBB", 2048, 1024, 8, 2, 0, 0, 0)
+_PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(_PNG_IHDR)) + b"IHDR" + _PNG_IHDR + b"\x00" * 16
+)
 _PNG_B64 = base64.b64encode(_PNG_BYTES).decode("ascii")
 
 

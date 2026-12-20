@@ -27,6 +27,14 @@ _PROJECT_ID = "00000000-0000-4000-8000-000000000001"
 _MEDIA_ID = "00000000-0000-4000-8000-000000000002"
 
 
+@pytest.fixture(autouse=True)
+def _fast_capture_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten the 1 s blob-capture poll interval on in-memory fake pages."""
+    import gflow_cli.api.transports.migrated_video_upscale as mvu
+
+    monkeypatch.setattr(mvu, "_CAPTURE_POLL_INTERVAL_S", 0.005)
+
+
 def _box(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", 8 + len(payload)) + kind + payload
 
