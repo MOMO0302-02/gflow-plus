@@ -23,13 +23,14 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+    from collections.abc import Mapping, Sequence
 
+    from gflow_cli.api.dto import GeneratedImage
     from gflow_cli.config import UiMode
     from gflow_cli.tools.invocation import AppliedTool
 
@@ -41,8 +42,11 @@ __all__ = [
     "AgentInstruction",
     "Model",
     "ProjectBrief",
+    "TINY_IMAGE_BYTES",
     "ThinkingLevel",
     "build_agent_brief_cards",
+    "describe_result_warning",
+    "saved_images_warnings",
     "_build_batch_generate_images_body",
 ]
 
@@ -54,6 +58,100 @@ _WireList = list[object]
 _CLIENT_TOOL = "PINHOLE"
 _RECAPTCHA_APP_TYPE = "RECAPTCHA_APPLICATION_TYPE_WEB"
 _IMAGE_INPUT_TYPE_REFERENCE = "IMAGE_INPUT_TYPE_REFERENCE"
+
+#: #1534: a saved image smaller than this is probably a placeholder or an error image.
+TINY_IMAGE_BYTES = 8 * 1024
+#: #1534: tolerate 10 % ratio variance (closest supported ratios are 25 % apart).
+_ASPECT_TOLERANCE = 0.10
+
+
+def saved_images_warnings(
+    req: GenerateImageRequest,
+    images: Sequence[GeneratedImage],
+    saved_paths: Sequence[Path],
+    reference_files: Sequence[Path] = (),
+) -> list[dict[str, Any]]:
+    """#1534: check each saved image against its request; warnings only, the file is kept."""
+    try:
+        return _saved_images_warnings(req, images, saved_paths, reference_files)
+    except Exception as exc:  # noqa: BLE001 - a report must never fail a finished run
+        import structlog
+
+        structlog.get_logger(__name__).warning(
+            "image.result_check_failed", error_class=type(exc).__name__
+        )
+        return []
+
+
+def _saved_images_warnings(
+    req: GenerateImageRequest,
+    images: Sequence[GeneratedImage],
+    saved_paths: Sequence[Path],
+    reference_files: Sequence[Path],
+) -> list[dict[str, Any]]:
+    import hashlib
+
+    import structlog
+
+    from gflow_cli.storage import is_cloud_path
+
+    refs = {r.local_sha256 for r in req.refs if r.local_sha256}
+    files = {
+        *reference_files,
+        *req.ref_paths,
+        *(Path(r.local_path) for r in req.refs if r.local_path),
+    }
+    for file in files:
+        try:
+            refs.add(hashlib.sha256(file.read_bytes()).hexdigest())
+        except OSError:
+            continue
+    want = _ASPECT_TO_CLI.get(req.aspect)
+    warnings: list[dict[str, Any]] = []
+    for image, path in zip(images, saved_paths, strict=False):
+        if is_cloud_path(path):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        found = _image_warnings(data, want, refs)
+        for warning in found:
+            warning["media_name"] = image.media_name
+            # Debug level avoids leaking a JSON log line onto stdout under `image --json`.
+            structlog.get_logger(__name__).debug("image.result_check", **warning)
+        warnings.extend(found)
+    return warnings
+
+
+def _image_warnings(data: bytes, want: str | None, refs: set[str]) -> list[dict[str, Any]]:
+    import hashlib
+
+    from gflow_cli.paths import image_dimensions, jpeg_exif_orientation
+
+    found: list[dict[str, Any]] = []
+    if want is not None and (size := image_dimensions(data)) is not None:
+        w, h = size if jpeg_exif_orientation(data) < 5 else size[::-1]
+        a, b = (int(x) for x in want.split(":"))
+        if abs(w * b / (h * a) - 1) > _ASPECT_TOLERANCE:
+            found.append({"type": "aspect_mismatch", "requested": want, "width": w, "height": h})
+    if refs and hashlib.sha256(data).hexdigest() in refs:
+        found.append({"type": "echoed_reference"})
+    if len(data) < TINY_IMAGE_BYTES:
+        found.append({"type": "tiny_file", "bytes": len(data), "min_bytes": TINY_IMAGE_BYTES})
+    return found
+
+
+def describe_result_warning(warning: Mapping[str, Any]) -> str:
+    """#1534: console line for one :func:`saved_images_warnings` entry."""
+    media = warning.get("media_name", "")
+    kind = warning.get("type")
+    if kind == "aspect_mismatch":
+        got = f"{warning['width']}x{warning['height']}"
+        return f"Warning: {media} is {got}, not the requested {warning['requested']}."
+    if kind == "echoed_reference":
+        return f"Warning: {media} is byte-identical to a reference image."
+    return f"Warning: {media} is only {warning.get('bytes')} bytes; it may be a placeholder."
 
 
 class Aspect(StrEnum):
@@ -257,9 +355,12 @@ MENU_ONLY_ASPECTS: frozenset[Aspect] = frozenset(
 )
 
 
+_ASPECT_TO_CLI: Mapping[Aspect, str] = MappingProxyType({v: k for k, v in _ASPECT_FROM_CLI.items()})
+
+
 def aspect_ratio_label(aspect: Aspect) -> str:
     """The ``W:H`` string a user passes for ``aspect``."""
-    return next(ratio for ratio, value in _ASPECT_FROM_CLI.items() if value is aspect)
+    return _ASPECT_TO_CLI[aspect]
 
 
 def refuse_menu_only_aspect(aspect: Aspect, *, route: str) -> None:
