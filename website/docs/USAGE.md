@@ -1938,6 +1938,16 @@ same command prints `cloud_uri_1`, `cloud_uri_2`, and so on instead of
 
 Exit codes: `0` success, `2` media ID not found in the local database, `16` database error (see exit code table below).
 
+## `gflow request-key`
+
+Print the canonical form and SHA-256 key of a generation command line without running it: opens no browser, uses no profile, and does not contact Flow. Pass the command after `--` (without the leading `gflow`).
+
+```text
+gflow request-key [--json|-o id] -- COMMAND [ARGS]...
+```
+
+Covers `image t2i`/`i2i`, `video t2v`/`i2v`/`r2v`/`extend`, and the `generate` bridge verbs. Options such as `--profile`, `--project`, `--out-file`, `--transport`, and `--max-credits` are omitted from the key; `--tool` is refused (exit 2).
+
 ## `gflow media trash` and `gflow media restore`
 
 Move generated media items (images, videos) to Flow's Trash or restore them back to the project ([#1363](https://github.com/ffroliva/gflow-cli/issues/1363)).

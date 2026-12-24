@@ -30,6 +30,7 @@ from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import (
     CONTENT_SAFETY_REASONS,
+    ConfigurationError,
     ContentPolicyError,
     DataIntegrityError,
     DataStoreError,
@@ -554,13 +555,22 @@ class FlowWorker:
                         flow_media_id = result.status.media_id
 
                         output_file_val = task.payload.get("output_file")
+                        relocate_error: OSError | None = None
                         if output_file_val and result.local_path and result.local_path.exists():
                             from gflow_cli.paths import relocate_video_output
 
-                            result = cast(
-                                "VideoResult",
-                                relocate_video_output(result, Path(output_file_val)),
-                            )
+                            try:
+                                result = cast(
+                                    "VideoResult",
+                                    relocate_video_output(result, Path(output_file_val)),
+                                )
+                            except OSError as exc:
+                                # Keep and record the billed clip at its staged path (#2066).
+                                relocate_error = exc
+                                logger.warning(
+                                    "Failed to move billed video to output_file",
+                                    error=type(exc).__name__,
+                                )
 
                     try:
                         recorder.record_completed_video(
@@ -582,6 +592,24 @@ class FlowWorker:
 
                     if not result.status.succeeded:
                         _raise_for_failed_video(result.status, flow_media_id=flow_media_id)
+                    if relocate_error is not None:
+                        kept = result.local_path
+                        where = f" (file kept at {kept})" if kept is not None else ""
+                        reason = relocate_error.strerror or type(relocate_error).__name__
+                        raise ConfigurationError(
+                            detail=(
+                                f"Video {flow_media_id} was generated, but moving it to "
+                                f"output_file failed ({reason}){where}"
+                            ),
+                            remediation=(
+                                f"The clip is safe and already billed. Recover or move it from "
+                                f"{kept or 'Flow'} (or run `gflow data download {flow_media_id}`). "
+                                "Do not regenerate."
+                            ),
+                            charged="yes",
+                            next_action="reconcile",
+                            operation_id=flow_media_id or "",
+                        ) from relocate_error
                 except Exception as exc:
                     logger.warning("Failed during video generation or recording", exc_info=exc)
                     raise

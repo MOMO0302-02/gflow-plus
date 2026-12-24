@@ -56,8 +56,8 @@ _ImageModel = Annotated[
     Field(
         description=(
             "Image model alias: nano3 (Nano Banana 3, default, up to 14 refs, 1k/2k), "
-            "nano2 (Nano Banana 2.1), nano-pro (retiring 2026-12-22), or nano2-lite "
-            "(gflow models)."
+            "nano2 (Nano Banana 2.1), or nano2-lite (nano-pro retired by Flow 2026-12-22; "
+            "gflow models)."
         )
     ),
 ]
@@ -79,8 +79,8 @@ _VideoModel = Annotated[
     str,
     Field(
         description=(
-            "Video model alias: omni-1.2-flash (up to 15s), omni-flash, veo-lite, veo-fast or "
-            "veo-quality (up to 8s); gflow models lists them."
+            "Video model alias: omni-1.2-flash (up to 15s) or veo-lite (up to 8s); "
+            "omni-flash, veo-fast and veo-quality were retired by Flow (gflow models lists them)."
         )
     ),
 ]

@@ -644,7 +644,8 @@ def _option_argv_width(group: click.Group, arg: str) -> int:
     return 1
 
 
-def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Command]:
+def resolve_command(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Command, list[str]]:
+    """The path and command *argv* runs, and the arguments after it (that command's own)."""
     group: click.Group = root
     leaf: click.Command = root
     path: list[str] = []
@@ -669,9 +670,14 @@ def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Co
     else:
         leaf = group
     if not path:
-        command_name = "gflow" if root.name in (None, "main") else root.name
-        return command_name, root
-    return " ".join(path), leaf
+        cmd_name = "gflow" if root.name in (None, "main") else root.name
+        return cmd_name, root, list(argv)
+    return " ".join(path), leaf, list(argv[index:])
+
+
+def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Command]:
+    name, leaf, _args = resolve_command(root, argv)
+    return name, leaf
 
 
 def _option_aliases(leaf: click.Command) -> dict[str, str]:

@@ -1,7 +1,7 @@
 {
   "identifier": "ffroliva-gflow-cli",
   "name": "gflow-cli",
-  "version": "1.14.2",
+  "version": "1.15.0",
   "author": "ffroliva",
   "authorUrl": "https://github.com/ffroliva",
   "homepage": "https://github.com/MOMO0302-02/gflow-plus",
@@ -540,6 +540,35 @@
           "project"
         ],
         "title": "gflow_character_showArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "gflow_show_media",
+      "description": "Show what the local catalog recorded for one image or video media ID: the original prompt, the submitted_prompt Flow received, and every prompt-tool step in order with its outcome (applied, skipped or truncated) and text. Does not contact Flow. Prompt text is null when GFLOW_CLI_HISTORY_PROMPTS=redacted.",
+      "inputSchema": {
+        "properties": {
+          "media_id": {
+            "title": "Media Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "required": [
+          "media_id"
+        ],
+        "title": "gflow_show_mediaArguments",
         "type": "object"
       }
     },

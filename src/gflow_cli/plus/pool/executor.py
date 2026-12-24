@@ -326,7 +326,7 @@ def _validate_image_pre_submit_options(payload: dict[str, Any]) -> None:
     if model is ImageModel.IMAGEN_3_5 and get_settings().flow_host != "labs.google":
         raise QueueSchemaError(
             "Model 'imagen4' (IMAGEN_3_5) is no longer available on flow.google.com; "
-            "use 'nano3' (default), 'nano2', 'nano2-lite', or 'nano-pro'."
+            "use 'nano3' (default), 'nano2', or 'nano2-lite'."
         )
     if res is not None and model is not ImageModel.BELUGA_THINKING_MED:
         raise QueueSchemaError(

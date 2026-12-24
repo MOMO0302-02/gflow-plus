@@ -20,6 +20,7 @@ Use `get_settings()` to access the cached singleton. Tests should call
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import re
@@ -120,6 +121,57 @@ _migrate_legacy_env()
 
 
 _HOME_KEY = (_NEW_ENV_PREFIX + "HOME").lower()  # matched case-insensitively
+_ENV_FILE_KEY = "GFLOW_CLI_ENV_FILE"
+_env_file_override: Path | None = None
+
+
+def env_file_override() -> Path | None:
+    """Return the active in-process ``--env-file`` override, if any."""
+    return _env_file_override
+
+
+def set_env_file(path: Path | str | None) -> Path | None:
+    """Override the explicit env file for this process; return the previous override."""
+    global _env_file_override
+    previous = _env_file_override
+    _env_file_override = None if path is None else Path(path)
+    get_settings.cache_clear()
+    return previous
+
+
+def explicit_env_file() -> Path | None:
+    """Return the active ``--env-file`` / ``GFLOW_CLI_ENV_FILE`` path, if any."""
+    if _env_file_override is not None:
+        return _env_file_override
+    raw = os.environ.get(_ENV_FILE_KEY)
+    if raw is not None and raw.strip():
+        return Path(raw.strip())
+    return None
+
+
+def validate_explicit_env_file(path: Path) -> str:
+    """Read an explicit env file as UTF-8, raising ``ConfigurationError`` naming *path*."""
+    from gflow_cli.errors import ConfigurationError
+
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(
+            f"Env file {path} is not valid UTF-8 (byte offset {exc.start}).",
+            remediation=(
+                "Re-save the file as UTF-8 or point --env-file / GFLOW_CLI_ENV_FILE "
+                "at a valid .env file."
+            ),
+        ) from None
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise ConfigurationError(
+            f"Env file {path} cannot be read ({reason}).",
+            remediation=(
+                "Check the path and permissions passed to --env-file / GFLOW_CLI_ENV_FILE."
+            ),
+        ) from None
 
 
 def _home_key_value(mapping: Mapping[str, str | None]) -> Path | None:
@@ -143,8 +195,15 @@ def _resolve_home() -> Path:
     from_env = _home_key_value(os.environ)
     if from_env is not None:
         return from_env
+    explicit = explicit_env_file()
+    if explicit is not None:
+        text = validate_explicit_env_file(explicit)
+        from_explicit = _home_key_value(dotenv_values(stream=io.StringIO(text)))
+        if from_explicit is not None:
+            return from_explicit
+        return paths.default_home()
     try:
-        from_cwd_env = _home_key_value(dotenv_values(".env"))
+        from_cwd_env = _home_key_value(dotenv_values(".env", encoding="utf-8"))
     except OSError:
         from_cwd_env = None
     if from_cwd_env is not None:
@@ -154,8 +213,13 @@ def _resolve_home() -> Path:
 
 def _env_files() -> tuple[str, str]:
     """Dotenv files for :class:`Settings`, in pydantic-settings order (later wins):
-    a CWD ``.env`` takes precedence over ``<home>/.env`` (docs/CONFIGURATION.md).
+    a named ``--env-file`` / ``GFLOW_CLI_ENV_FILE`` (else CWD ``.env``) takes
+    precedence over ``<home>/.env`` (docs/CONFIGURATION.md).
     """
+    explicit = explicit_env_file()
+    if explicit is not None:
+        validate_explicit_env_file(explicit)
+        return (str(_resolve_home() / ".env"), str(explicit))
     return (str(_resolve_home() / ".env"), ".env")
 
 
@@ -836,6 +900,14 @@ class Settings(BaseSettings):
             ".env file enables it like the process environment (#1700)."
         ),
     )
+    mcp_input_dirs: str = Field(
+        default="",
+        validation_alias="GFLOW_CLI_MCP_INPUT_DIRS",
+        description=(
+            "Optional ';'/','-separated extra directories MCP tools may read local input files "
+            "from (#2254). Required to widen HTTP `gflow serve` reads beyond output_dir."
+        ),
+    )
 
     # --- derived path helpers --------------------------------------------
 
@@ -845,6 +917,16 @@ class Settings(BaseSettings):
     def resolved_allowed_output_dirs(self) -> tuple[Path, ...]:
         """Allowed output roots for MCP path confinement (``output_dir`` always first)."""
         return resolve_allowed_output_dirs_from_parts(self.output_dir, self.allowed_output_dirs)
+
+    def mcp_input_roots(self) -> tuple[Path, ...]:
+        """Extra directories listed in ``GFLOW_CLI_MCP_INPUT_DIRS`` (resolved)."""
+        if not self.mcp_input_dirs.strip():
+            return ()
+        return tuple(
+            Path(part.strip()).expanduser().resolve()
+            for part in re.split(r"[;,]", self.mcp_input_dirs)
+            if part.strip()
+        )
 
     def profile_subdir(self, name: str) -> Path:
         return paths.profile_subdir(self.home, name)

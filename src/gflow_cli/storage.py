@@ -19,7 +19,13 @@ Security notes
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
+import os
 import posixpath
+import secrets
+import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +43,7 @@ if TYPE_CHECKING:
 AnyPath = Path
 
 _CLOUD_SCHEMES: tuple[str, ...] = ("gs://", "s3://", "memory://")
+_WINDOWS = os.name == "nt"
 
 
 # ---------------------------------------------------------------------------
@@ -86,10 +93,99 @@ def _make_upath(uri: str) -> Path:
     return UPath(uri)  # type: ignore[return-value]
 
 
+def _existing_posix_mode(path: Path) -> int | None:
+    if _WINDOWS:
+        return None
+    with contextlib.suppress(OSError):
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            return stat.S_IMODE(st.st_mode)
+    return None
+
+
+_ACL = "system.posix_acl_access"
+_NO_ACL = (errno.ENODATA, errno.ENOTSUP)
+
+
+def _adopt_access(source: Path, staging: Path) -> bool:
+    """Give *staging* the owner, group and access ACL of *source*; ``False`` when it cannot."""
+    chown = getattr(os, "chown", None)
+    getxattr = getattr(os, "getxattr", None)
+    if chown is not None and getxattr is None:
+        return False
+    try:
+        if chown is not None:
+            st = os.lstat(source)
+            chown(staging, st.st_uid, st.st_gid)
+        if getxattr is None:
+            return True
+        try:
+            acl = getxattr(source, _ACL)
+        except OSError as exc:
+            if exc.errno not in _NO_ACL:
+                raise
+            try:
+                getattr(os, "removexattr")(staging, _ACL)  # noqa: B009 - Linux only
+            except OSError as missing:
+                if missing.errno not in _NO_ACL:
+                    raise
+        else:
+            getattr(os, "setxattr")(staging, _ACL, acl)  # noqa: B009 - Linux only
+    except OSError:
+        return False
+    return True
+
+
+def _write_in_place(path: Path, data: bytes, mode: int) -> None:
+    """Overwrite *path* itself, keeping its owner and ACL. Not atomic."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, mode)
+    with os.fdopen(fd, "wb") as target:
+        target.write(data)
+
+
 def _write_local(path: Path, data: bytes) -> None:
-    """Synchronous helper: mkdir + write_bytes for local paths."""
+    """Synchronous helper: mkdir + atomic temp write + replace for local paths."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    existing_mode = _existing_posix_mode(path)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    tmp_path: Path | None = None
+    try:
+        candidate = path.parent / f".gflow-write-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o600 if existing_mode is not None else 0o666)
+        except PermissionError:
+            if existing_mode is None:
+                raise
+            _write_in_place(path, data, existing_mode)
+            return
+        tmp_path = candidate
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            adopted = existing_mode is None or _adopt_access(path, candidate)
+            if adopted:
+                handle.write(data)
+                handle.flush()
+        if not adopted:
+            mode = 0o600 if existing_mode is None else existing_mode
+            _write_in_place(path, data, mode)
+            return
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        try:
+            os.replace(tmp_path, path)
+        except PermissionError:
+            if not _WINDOWS or not path.is_file():
+                raise
+            shutil.copy2(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------

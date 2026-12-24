@@ -5,18 +5,73 @@ MCP clients read ``OutFileParam``'s description, not the docstrings.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from typing import Annotated
 
 from pydantic import Field
 
+from gflow_cli.config import get_settings
+
 __all__ = [
     "OutFileParam",
+    "checked_input",
+    "checked_refs",
+    "confine_inputs_for_http",
     "confine_to_output_dir",
     "is_network_path",
     "network_input_is_refused",
+    "server_files",
 ]
+
+#: Set once, by the HTTP server that is starting; never from a request.
+_http_server = False
+#: A folder of files this server wrote itself for the current call.
+server_files: ContextVar[Path | None] = ContextVar("gflow_mcp_server_files", default=None)
+
+
+def confine_inputs_for_http() -> None:
+    """Confine local inputs for the life of this process: its callers may be remote (#2254)."""
+    global _http_server  # noqa: PLW0603
+    _http_server = True
+
+
+def checked_input(value: str) -> tuple[str, str | None]:
+    """``(path to open, None)`` for a caller's local input path, or ``("", refusal)`` (#2254)."""
+    settings = get_settings()
+    listed = settings.mcp_input_roots()
+    own = server_files.get()
+    roots = (*settings.resolved_allowed_output_dirs(), *listed, *((own,) if own else ()))
+    if all(network_input_is_refused(value, root) for root in roots):
+        return "", f"'{value}' is a network path; use a local file."
+    if not _http_server and not listed:
+        return value, None
+    try:
+        resolved = str(Path(value).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        resolved, roots = "", ()
+    for root in roots:
+        try:
+            return str(confine_to_output_dir(resolved, root)), None
+        except ValueError:
+            continue
+    return "", (
+        f"'{value}' is outside the directories this server may read: the configured output "
+        "directory and those listed in GFLOW_CLI_MCP_INPUT_DIRS."
+    )
+
+
+def checked_refs(refs: Iterable[str]) -> tuple[dict[str, str | None], str | None]:
+    """``checked_input`` for instruction refs, where a bare word may be a character name."""
+    checked: dict[str, str | None] = {}
+    for ref in refs:
+        path, refusal = checked_input(ref)
+        if refusal and PureWindowsPath(ref).name != ref:
+            return {}, refusal
+        checked[ref] = None if refusal else path
+    return checked, None
+
 
 _OUT_FILE_DESCRIPTION = (
     "Optional file to write, inside the configured output dir: a relative path "

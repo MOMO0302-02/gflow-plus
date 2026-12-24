@@ -68,6 +68,7 @@ EXPECTED_TREE: dict[str, bool] = {
     "project show": False,
     "project create": False,
     "project rename": False,
+    "request-key": False,
     "video t2v": True,
     "video i2v": True,
     "video r2v": True,

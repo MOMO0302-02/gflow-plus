@@ -486,7 +486,7 @@ def _browser_error(exc: PlaywrightError, when: str) -> GFlowError:
 
 def _unsafe_to_retry(exc: GFlowError, hint: str) -> GFlowError:
     """Mark ``exc`` as one a re-run must not repeat blindly: Flow may hold a character."""
-    exc.remediation_hint = f"{hint} {exc.remediation_hint or ''}".strip()
+    exc.remediation = f"{hint} {exc.remediation or ''}".strip()
     exc.retryable = False
     exc.next_action = "reconcile"
     return exc

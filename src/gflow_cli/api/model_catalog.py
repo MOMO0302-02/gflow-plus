@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 import structlog
 
 from gflow_cli.api.video import VideoModel
+from gflow_cli.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -52,6 +53,24 @@ FAMILY_KEY: Mapping[VideoModel, str] = MappingProxyType(
 )
 
 _DATE_SLOT = 6
+
+
+#: Models Flow retired in its 2026-12-22 catalog (#2068).
+RETIRED_VIDEO_MODELS: frozenset[VideoModel] = frozenset(
+    {
+        VideoModel.OMNI_FLASH,
+        VideoModel.VEO_3_1_FAST,
+        VideoModel.VEO_3_1_QUALITY,
+    }
+)
+
+REPLACEMENT: Mapping[VideoModel, str] = MappingProxyType(
+    {
+        VideoModel.OMNI_FLASH: "omni-1.2-flash",
+        VideoModel.VEO_3_1_FAST: "veo-lite or omni-1.2-flash",
+        VideoModel.VEO_3_1_QUALITY: "veo-lite or omni-1.2-flash",
+    }
+)
 
 
 def retires_on(model: VideoModel) -> date | None:
@@ -97,6 +116,24 @@ def warn_if_retiring(model: VideoModel, *, today: date) -> RetirementNotice | No
     return notice
 
 
+def check_retirement(model: VideoModel, *, today: date, warn: bool = True) -> None:
+    """Warn on retiring models and refuse models Flow has retired (#2068)."""
+    if model in RETIRED_VIDEO_MODELS:
+        due = retires_on(model)
+        when = f"on {due.isoformat()}" if due else ""
+        raise ConfigurationError(
+            detail=f"model '{model.value}' was retired by Flow {when}".rstrip(),
+            remediation=(
+                f"Use {REPLACEMENT.get(model, 'a model `gflow models` lists')} instead (`--model` "
+                "on the CLI, `model` over MCP). gflow does not switch models for you: price and "
+                "output differ."
+            ),
+            charged="no",
+        )
+    if warn:
+        warn_if_retiring(model, today=today)
+
+
 def _as_list(node: object) -> list[object] | None:
     return cast("list[object]", node) if isinstance(node, list) else None
 
@@ -120,6 +157,30 @@ def _family_date(node: list[object]) -> date | None:
         return date(*parts)
     except ValueError:
         return None
+
+
+def _is_label(node: list[object]) -> bool:
+    label = _as_list(node[1]) if len(node) == 2 and isinstance(node[0], str) else None
+    return label is not None and len(label) == 1 and isinstance(label[0], str)
+
+
+def listed_keys(payload: object, known: frozenset[str]) -> frozenset[str]:
+    """Every key in *known* that an ``HTrJv`` payload holds outside its label table (#2068)."""
+    found: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, str):
+            if node in known:
+                found.add(node)
+        elif isinstance(node, dict):
+            for item in cast("dict[object, object]", node).items():
+                walk(list(item))
+        elif not _is_label(row := _as_list(node) or []):
+            for child in row:
+                walk(child)
+
+    walk(payload)
+    return frozenset(found)
 
 
 def parse_htrjv_families(payload: object) -> list[ModelFamily]:

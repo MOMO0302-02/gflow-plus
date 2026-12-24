@@ -21,6 +21,7 @@ from rich.text import Text
 from gflow_cli import json_output, profile_store
 from gflow_cli._cli_helpers import (
     OutputFormat,
+    forgive_console_encoding,
     out_file_option,
     output_format_option,
     run_with_handlers,
@@ -36,6 +37,7 @@ from gflow_cli.data.queries import (
     ProjectRow,
     VideoRow,
     export_errors,
+    get_prompt_history,
     list_errors,
     list_images,
     list_profiles,
@@ -51,7 +53,7 @@ from gflow_cli.observability import resolves_to_json
 # run_sync is bound in THIS module's namespace so tests can monkeypatch
 # ``gflow_cli.cli_data.run_sync`` (same pattern as ``cli_doctor.run_all``).
 from gflow_cli.services.catalog_sync import ensure_prompts_stored, run_sync
-from gflow_cli.services.media_recovery import download_media, resolve_asset
+from gflow_cli.services.media_recovery import describe_media, download_media, resolve_asset
 
 console = Console()
 
@@ -311,8 +313,11 @@ def data() -> None:
     default=None,
     help="Scope the lookup to a specific profile. Default: search all profiles.",
 )
-def media(media_id: str, profile: str | None) -> None:
+@output_format_option(allow_id=False, help="Output format (json|table).")
+def media(media_id: str, profile: str | None, as_json: bool) -> None:
     """Show local metadata for a media asset by its Flow media ID.
+
+    Includes the original prompt, the prompt sent to Flow and each --tool step.
 
     Without ``--profile`` the lookup spans every profile in the catalog —
     matching the cross-profile default of ``gflow data list``. Pass
@@ -320,12 +325,13 @@ def media(media_id: str, profile: str | None) -> None:
     media ID exists under multiple profiles.
     """
     run_with_handlers(
-        lambda: _run_media(profile=profile, media_id=media_id),
+        lambda: _run_media(profile=profile, media_id=media_id, as_json=as_json),
         cli_command="data media",
+        as_json=as_json,
     )
 
 
-async def _run_media(*, profile: str | None, media_id: str) -> None:
+async def _run_media(*, profile: str | None, media_id: str, as_json: bool = False) -> None:
     """Resolve ``media_id`` to its catalog row.
 
     When *profile* is given, the lookup is scoped to that profile (existing
@@ -334,12 +340,20 @@ async def _run_media(*, profile: str | None, media_id: str) -> None:
     across profiles raise a typed ``DataStoreError`` with a clear
     disambiguation hint. Closes #87.
     """
-    import asyncio
-
+    if as_json:
+        record = await asyncio.to_thread(
+            describe_media, media_id=media_id, profile=profile, route=_ROUTE_DATA_MEDIA
+        )
+        click.echo(json.dumps(record))
+        return
     asset = await asyncio.to_thread(
         resolve_asset, media_id, profile=profile, route=_ROUTE_DATA_MEDIA
     )
+    history = await asyncio.to_thread(
+        get_prompt_history, db_path=_db_path(), profile_name=asset.profile_name, media_id=media_id
+    )
 
+    forgive_console_encoding()  # the prompt is free text
     table = Table(title="gflow data media")
     table.add_column("field")
     table.add_column("value", overflow="fold")
@@ -347,6 +361,12 @@ async def _run_media(*, profile: str | None, media_id: str) -> None:
     table.add_row("media_id", asset.flow_media_id)
     table.add_row("project_id", asset.flow_project_id or "")
     table.add_row("kind", asset.kind.value)
+    table.add_row("prompt", escape(history["prompt"] or ""))
+    if history["tools"]:
+        table.add_row("submitted_prompt", escape(history["submitted_prompt"] or ""))
+    for idx, step in enumerate(history["tools"], start=1):
+        text = f"{step.get('name')} ({step.get('outcome')}) {step['text'] or ''}"
+        table.add_row(f"tool_{idx}", escape(text.rstrip()))
     for idx, local_file in enumerate(asset.local_files, start=1):
         if local_file.path is not None:
             table.add_row(f"local_path_{idx}", safe_path_text(local_file.path))

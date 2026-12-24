@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import uuid
+from pathlib import Path
 from typing import Any, NoReturn
 
 import click
@@ -43,6 +44,7 @@ from gflow_cli.cli_media import media as _media_group
 from gflow_cli.cli_models import models as _models_command
 from gflow_cli.cli_movie import movie as _movie_group
 from gflow_cli.cli_project import project as _project_group
+from gflow_cli.cli_request_key import request_key as _request_key_command
 from gflow_cli.cli_run import run as _run_command
 from gflow_cli.cli_scene import scene as _scene_group
 from gflow_cli.cli_telemetry import telemetry as _telemetry_group
@@ -131,9 +133,22 @@ class _RootGroup(telemetry.CountingGroup):
 @click.group(cls=_RootGroup)
 @click.version_option(__version__, "-V", "--version")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose logging.")
+@click.option(
+    "--env-file",
+    "env_file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Load settings from this UTF-8 .env file instead of ./.env.",
+)
 @click.pass_context
-def main(ctx: click.Context, verbose: bool) -> None:
+def main(ctx: click.Context, verbose: bool, env_file: Path | None = None) -> None:
     """gflow — drive Google Flow Veo I2V from the terminal."""
+    from gflow_cli.config import set_env_file
+
+    if env_file is not None:
+        set_env_file(env_file)
+    elif ctx.parent is None:
+        set_env_file(None)
     # Process-boundary bootstrap. Order matters:
     # 1. configure_logging() installs structlog processors (TTY-aware renderer,
     #    show_locals=False exception formatter, etc.).
@@ -325,8 +340,8 @@ def auth_login(
         # Escape: Rich silently drops an unrecognised `[...]` tag, which would
         # eat the extra out of any "install gflow-cli[extra]" hint (#813).
         console.print(f"[red]{escape(str(e))}[/red]")
-        if e.remediation_hint:
-            console.print(f"[dim]{escape(e.remediation_hint)}[/dim]")
+        if e.remediation:
+            console.print(f"[dim]{escape(e.remediation)}[/dim]")
         sys.exit(exit_code_for(e))
     except Exception as e:
         console.print(f"[red]Unexpected error during login: {escape(str(e))}[/red]")
@@ -373,8 +388,8 @@ def _run_music_login(name: str, selected_browser: str) -> None:
         pdir = asyncio.run(auth_mod.login_flow_music(name, browser=selected_browser))
     except GFlowError as e:
         console.print(f"[red]{escape(str(e))}[/red]")
-        if e.remediation_hint:
-            console.print(f"[dim]{escape(e.remediation_hint)}[/dim]")
+        if e.remediation:
+            console.print(f"[dim]{escape(e.remediation)}[/dim]")
         sys.exit(exit_code_for(e))
     except Exception as e:
         console.print(f"[red]Unexpected error during Flow Music login: {escape(str(e))}[/red]")
@@ -605,7 +620,7 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
             continue
         except ProfileEngineDowngradeError as exc:
             row["result"] = "engine_downgrade"
-            row["hint"] = exc.remediation_hint
+            row["hint"] = exc.remediation
             continue
         except PlaywrightError as exc:
             # The browser never started: the user's own Chrome holds the profile, or
@@ -733,6 +748,7 @@ for _name in ("generate", "gen"):  # bridge verbs (#1193), kept in cli_gen; `gen
     _video_group.add_command(_video_gen_command, name=_name)
     _image_group.add_command(_image_gen_command, name=_name)
 main.add_command(_instructions_group)
+main.add_command(_request_key_command)
 main.add_command(_run_command)
 main.add_command(_models_command)
 main.add_command(_scene_group)

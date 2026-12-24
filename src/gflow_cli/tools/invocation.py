@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,9 +34,18 @@ class AppliedTool:
     model: str | None
     config_hash: str
     params: tuple[tuple[str, str], ...] = ()
+    #: ``skipped`` and ``truncated`` steps left the prompt as it was.
+    outcome: Literal["applied", "skipped", "truncated"] = "applied"
+    #: The prompt an applied step produced.
+    text: str | None = None
+    earlier: tuple[AppliedTool, ...] = ()
 
     def params_dict(self) -> dict[str, str]:
         return dict(self.params)
+
+    def steps(self) -> tuple[AppliedTool, ...]:
+        """Every step of the chain, in the order the tools ran."""
+        return (*self.earlier, self)
 
 
 def config_hash(config: ToolConfig) -> str:

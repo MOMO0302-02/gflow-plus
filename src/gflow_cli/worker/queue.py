@@ -91,6 +91,17 @@ class QueueTask:
     decoded: codec.DecodedPayload | None = None
 
 
+def _read_error(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    error = json.loads(raw)
+    hint = error.get("remediation") or error.get("remediation_hint")
+    if hint:
+        error["remediation"] = hint
+        error["remediation_hint"] = hint
+    return error
+
+
 def _row_to_task(row: sqlite3.Row, decoded: codec.DecodedPayload | None = None) -> QueueTask:
     return QueueTask(
         task_id=row["task_id"],
@@ -99,7 +110,7 @@ def _row_to_task(row: sqlite3.Row, decoded: codec.DecodedPayload | None = None) 
         payload=json.loads(row["payload_json"]),
         status=row["status"],
         flow_media_id=row["flow_media_id"],
-        error=json.loads(row["error_json"]) if row["error_json"] else None,
+        error=_read_error(row["error_json"]),
         claimant=row["claimant"],
         claimed_at=row["claimed_at"],
         checkpoint=json.loads(row["checkpoint_json"]) if row["checkpoint_json"] else None,

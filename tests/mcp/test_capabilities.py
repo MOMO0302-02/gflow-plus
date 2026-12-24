@@ -101,6 +101,7 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "project list": None,
     "project rename": None,
     "project show": None,
+    "request-key": None,
     "scene create": None,  # credit-free server-side composition of existing clips
     "scene show": None,
     "serve": None,

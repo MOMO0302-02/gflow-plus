@@ -15,11 +15,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import structlog
 
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import AssetKind, AssetLookup, LocalFileRecord, OperationStatus
+from gflow_cli.data.queries import get_prompt_history
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import ConfigurationError, DataStoreError
@@ -78,6 +80,25 @@ def resolve_asset(media_id: str, *, profile: str | None, route: str) -> AssetLoo
         return matches[0]
 
 
+def describe_media(*, media_id: str, profile: str | None, route: str) -> dict[str, Any]:
+    """What the catalog knows about one media id, prompt history included. No Flow call."""
+    asset = resolve_asset(media_id, profile=profile, route=route)
+    return {
+        "media_id": asset.flow_media_id,
+        "profile": asset.profile_name,
+        "project_id": asset.flow_project_id,
+        "kind": asset.kind.value,
+        **get_prompt_history(
+            db_path=get_settings().resolved_db_path(),
+            profile_name=asset.profile_name,
+            media_id=asset.flow_media_id,
+        ),
+        "local_files": [
+            str(f.path) if f.path is not None else f.cloud_uri for f in asset.local_files
+        ],
+    }
+
+
 def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
     """Write the ``local_files`` row for a recovered asset.
 
@@ -98,7 +119,8 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
                 media_type="video/mp4",
                 bytes=size,
                 sha256=digest,
-            )
+            ),
+            supersede_existing=True,
         )
         # Flow returned the whole clip, so settle the catalog asset/operation status (#2056).
         repo.update_asset_status(

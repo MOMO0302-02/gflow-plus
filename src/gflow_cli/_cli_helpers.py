@@ -544,6 +544,13 @@ def _parse_tool_spec(spec: str) -> tuple[str, dict[str, str]]:
     return name.strip(), options
 
 
+def forgive_console_encoding() -> None:
+    """Make stdout replace characters it cannot encode instead of raising (cp1252 consoles)."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+
+
 def apply_tool_option(
     text: str,
     tool_specs: tuple[str, ...],
@@ -599,10 +606,20 @@ def apply_tool_option(
                 f"valid {category} styles: {valid_styles!r}"
             )
         result = apply_tool(spec, current, options, category=category)
+        from dataclasses import replace
+
+        outcome: Literal["applied", "skipped", "truncated"] = (
+            "applied" if result.was_expanded else "skipped"
+        )
+        applied = replace(
+            applied_tool_from_spec(spec, options),
+            outcome=outcome,
+            text=result.expanded if result.was_expanded else None,
+            earlier=applied.steps() if applied is not None else (),
+        )
         if result.was_expanded:
             changed = True
             current = result.expanded
-            applied = applied_tool_from_spec(spec, options)
             if not quiet:
                 _console.print(f"[cyan]{spec.title} applied:[/cyan] [dim]{current}[/dim]")
         else:
@@ -673,8 +690,8 @@ def _handle_gflow_error(exc: GFlowError, *, cli_command: str, stderr: bool = Fal
     emit_error_event(_logger, exc, cli_command=cli_command)
     console = Console(stderr=True) if stderr else _console
     console.print(f"[red]{escape(exc.title)}:[/red] {escape(exc.detail or '')}")
-    if exc.remediation_hint:
-        console.print(f"[yellow]-> {escape(exc.remediation_hint)}[/yellow]")
+    if exc.remediation:
+        console.print(f"[yellow]-> {escape(exc.remediation)}[/yellow]")
     _print_incident_ref(exc.incident_ref, console=console)
     return exit_code_for(exc)
 
@@ -738,6 +755,7 @@ class BridgeCommand(click.Command):
 
     #: Deprecated spellings the mode verbs accept and a bridge refuses (set by bridge_params).
     refused: tuple[click.Option, ...] = ()
+    route: Callable[[dict[str, Any]], tuple[click.Command, str]]
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         ahead = args[: args.index("--")] if "--" in args else args

@@ -48,6 +48,8 @@ _AUTH_ERROR_TOKENS = (
     "identityrecheck",
     "flow-landing",
     "account-chooser",
+    "redirected to its public landing page",
+    "flow.google.com/about",
 )
 _RATE_LIMIT_TOKENS = ("rate-limit", "ratelimit")
 _CREDIT_ERROR_TOKENS = ("insufficient-credits", "insufficientcredits")

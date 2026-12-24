@@ -273,7 +273,9 @@ class CharacterRecordingMixin(RecorderCore):
                     height=None,
                     duration_seconds=None,
                     seed=None,
-                    metadata_json={},
+                    metadata_json=(
+                        existing_asset.metadata_json if existing_asset is not None else {}
+                    ),
                 ),
             )
             repo.link_operation_asset(row_id, asset_id, OperationAssetRole.OUTPUT, op_asset_index)

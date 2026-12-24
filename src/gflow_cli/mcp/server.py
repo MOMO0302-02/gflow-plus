@@ -363,6 +363,7 @@ def _register_surfaces() -> None:
     """
     from gflow_cli.mcp import audio_tools as _audio_tools
     from gflow_cli.mcp import character_tools as _character_tools
+    from gflow_cli.mcp import media_check_tools as _media_check_tools
     from gflow_cli.mcp import media_trash_tools as _media_trash_tools
     from gflow_cli.mcp import prompts as _prompts
     from gflow_cli.mcp import resources as _resources
@@ -375,6 +376,7 @@ def _register_surfaces() -> None:
     _ = (
         _audio_tools,
         _character_tools,
+        _media_check_tools,
         _media_trash_tools,
         _prompts,
         _resources,
@@ -568,10 +570,12 @@ async def run_stdio() -> None:
     # stdout we captured above (MCPServer.run_stdio_async exposes no stdout
     # param). ``Server.run`` is the dual-era driver — see the docstring.
     mcp_server = server._lowlevel_server  # type: ignore[attr-defined]
+    from gflow_cli.mcp.handshake_era import HandshakeEraReadStream
+
     try:
         async with stdio_server(stdout=protocol_stdout) as (read_stream, write_stream):
             await mcp_server.run(
-                read_stream,
+                HandshakeEraReadStream(read_stream),
                 write_stream,
                 mcp_server.create_initialization_options(),
             )
@@ -604,6 +608,9 @@ async def run_http(host: str = "127.0.0.1", port: int = 8000) -> None:
     """
     _apply_mcp_lease_wait_default()
     _configure_utf8_pipes()
+    from gflow_cli.mcp.out_file import confine_inputs_for_http
+
+    confine_inputs_for_http()
 
     token = _daemon_token()
 

@@ -21,7 +21,7 @@ def mark_prior_work_billed(exc: Exception, prior_work_billed: bool) -> Exception
         if next_action in RETRY_ACTIONS:
             exc.next_action = "reconcile"
             exc.retryable = False
-            exc.remediation_hint = (
+            exc.remediation = (
                 "This command already billed Flow for earlier work; check Flow before re-running."
             )
     return exc

@@ -37,7 +37,7 @@ Built on top of upstream `gflow-cli` (`src/gflow_cli/plus/`), tailored for high-
 | | |
 |---|---|
 | **What it is** | One Python package (`gflow-plus`) providing both a CLI (`gflow`, `gflow plus`) and an MCP server (`gflow mcp run`, `gflow serve`) for Google Flow |
-| **Agent surface** | **28 MCP tools** plus 18 non-blocking `gflow_plus_*` async pool tools ([Plus Guide](docs/plus/README.en.md)), resources and prompts, over stdio and Streamable HTTP |
+| **Agent surface** | **29 MCP tools** plus 18 non-blocking `gflow_plus_*` async pool tools ([Plus Guide](docs/plus/README.en.md)), resources and prompts, over stdio and Streamable HTTP |
 | **Terminal surface** | 70+ commands plus `gflow plus` pool commands with typed exit codes and `--json` output; `gflow --help --json` prints the whole tree for agents |
 | **Video models** | Veo 3.1 Lite, Fast and Quality; Omni Flash and Omni 1.2 Flash (up to 15 s, up to 7 reference images, `360p`/`720p`, `r2v` `strip_audio`) |
 | **Image models** | Nano Banana 3 (default, native `1k`/`2k`, 14 refs, 14 aspects), Nano Banana 2.1, Nano Banana Pro (retiring 2026-12-22), Nano Banana 2 Lite, Imagen 4 |

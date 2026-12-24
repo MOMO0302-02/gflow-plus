@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, get_args
@@ -17,6 +18,7 @@ __all__ = [
     "CHARGED_VALUES",
     "CONTENT_SAFETY_REASONS",
     "EXIT_CODE_MAP",
+    "IMAGE_OUTPUT_IP_FILTER_REASON",
     "MODEL_ACCESS_DENIED_REASON",
     "MODEL_QUOTA_REASON_PREFIX",
     "NEXT_ACTION_VALUES",
@@ -83,6 +85,7 @@ __all__ = [
     "active_exit_code",
     "active_exit_code_mode",
     "classify_content_safety",
+    "content_safety_remediation",
     "exit_code_for",
     "is_retryable",
     "legacy_exit_code_for",
@@ -121,7 +124,8 @@ class ProblemDetails(TypedDict, total=False):
     status: int  # optional — only the literal HTTP status of the failed call
     detail: str  # optional
     instance: str  # optional — `gflow:error:<correlation_id>`
-    remediation_hint: str  # gflow extension
+    remediation: str  # gflow extension
+    remediation_hint: str  # deprecated alias
     route: str  # gflow extension — sanitized route name, NOT full URL
     incident: dict[str, str]  # gflow extension — remote-safe {id, capture_status} ONLY
     charged: Charged  # gflow extension (#1201) — always present
@@ -188,6 +192,7 @@ class GFlowError(Exception):
         instance: str | None = None,
         route: str = "",
         remediation_hint: str | None = None,
+        remediation: str | None = None,
         retryable: bool | None = None,
         charged: Charged | None = None,
         next_action: NextAction | None = None,
@@ -200,9 +205,8 @@ class GFlowError(Exception):
         self.instance = instance or ""
         self.route = route
         self.retryable = retryable
-        self.remediation_hint = (
-            remediation_hint if remediation_hint is not None else self._default_remediation
-        )
+        given = remediation if remediation is not None else remediation_hint
+        self.remediation = given if given is not None else self._default_remediation
         if charged is not None:
             self.charged = charged
         if operation_id is not None:
@@ -212,6 +216,20 @@ class GFlowError(Exception):
             # The explicit action decides retryability unless the site also set it.
             if retryable is None:
                 self.retryable = next_action in RETRY_ACTIONS
+
+    @property
+    def remediation_hint(self) -> str:
+        warnings.warn(
+            "remediation_hint is deprecated; use remediation", DeprecationWarning, stacklevel=2
+        )
+        return self.remediation
+
+    @remediation_hint.setter
+    def remediation_hint(self, value: str) -> None:
+        warnings.warn(
+            "remediation_hint is deprecated; use remediation", DeprecationWarning, stacklevel=2
+        )
+        self.remediation = value
 
     def resolved_next_action(self) -> NextAction:
         """``next_action``, reconciled with ``is_retryable`` at emit time.
@@ -239,8 +257,9 @@ class GFlowError(Exception):
             out["detail"] = self.detail
         if self.instance:
             out["instance"] = self.instance
-        if self.remediation_hint:
-            out["remediation_hint"] = self.remediation_hint
+        if self.remediation:
+            out["remediation"] = self.remediation
+            out["remediation_hint"] = self.remediation
         if self.route:
             out["route"] = self.route
         if self.incident_ref is not None:
@@ -313,6 +332,7 @@ class FlowApiError(GFlowError):
                 instance=kwargs.pop("instance", None),
                 route=route_kw,
                 remediation_hint=kwargs.pop("remediation_hint", None),
+                remediation=kwargs.pop("remediation", None),
                 # Forwarded like its siblings above. This branch pops named kwargs one
                 # by one, so an unlisted one is dropped in silence — and since
                 # `retryable` moved onto the base it now LOOKS accepted here while
@@ -376,6 +396,7 @@ CONTENT_SAFETY_REASONS: frozenset[str] = frozenset(
         "PUBLIC_ERROR_SPEECH_EDIT",
         "PUBLIC_ERROR_SEXUAL",
         "PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED",
+        "PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER",
     }
 )
 """Flow's content-safety reason tokens (HTTP 400 ``details[].reason`` and migrated RPC/video).
@@ -1108,34 +1129,6 @@ class ServerCancelUnavailableError(GFlowError):
     )
 
 
-class TaskCancelledError(GFlowError):
-    """A queued job aborted locally before anything was submitted to Flow (#1198).
-
-    The record ``gflow cancel`` and MCP ``tasks/cancel`` store on a row they cancel, and
-    what a worker raises when it finds its row cancelled at the submit gate, so it stops
-    without making the credit-spending gesture. Nothing was charged.
-    """
-
-    problem_type = "https://gflow-cli.dev/errors/task-cancelled"
-    charged = "no"
-    next_action = "none"
-    title = "Cancelled before it was submitted"
-    _default_remediation = "Nothing was sent to Flow and nothing was charged."
-
-
-class TaskNotFoundError(GFlowError):
-    """``gflow cancel`` was given an id no queued job has (#1198)."""
-
-    problem_type = "https://gflow-cli.dev/errors/task-not-found"
-    charged = "no"
-    next_action = "fix_input"
-    title = "Task not found"
-    _default_remediation = (
-        "Use the task_id a generation returned with wait=false. Ids are local to this "
-        "machine's queue (GFLOW_CLI_HOME)."
-    )
-
-
 class FlowHostMigratedError(GFlowError):
     """Raised when Flow served the project from ``flow.google.com`` — the origin
     Google is migrating the app onto (issue #639) — instead of ``labs.google``.
@@ -1772,54 +1765,17 @@ class ChainManifestError(ConfigurationError):
     )
 
 
-class SyncPartialError(GFlowError):
-    """Raised when ``gflow data sync --names`` succeeds for some projects but
-    fails for others (#543).
-
-    Mirrors ``ChainPartialError``/``BatchPartialError``: the writes for the
-    projects that succeeded are already committed; ``summary`` carries the
-    :class:`gflow_cli.services.catalog_sync.SyncSummary` (typed loosely here to
-    keep errors.py dependency-light) including the per-project failure records.
-    Retryable — sync is idempotent, so a re-run continues where it left off.
-    """
-
-    problem_type = "https://gflow-cli.dev/errors/sync-partial"
-    charged = "no"
-    next_action = "retry"
-    title = "Catalog sync partially failed"
-    _default_remediation = (
-        "Some projects synced; others failed. Sync is idempotent — re-run "
-        "`gflow data sync --names` and it continues where it left off, "
-        "revisiting only rows that are still nameless."
-    )
-
-    def __init__(
-        self,
-        detail: str = "",
-        *,
-        status: int | None = None,
-        instance: str | None = None,
-        route: str = "",
-        remediation_hint: str | None = None,
-        summary: Any = None,
-    ) -> None:
-        super().__init__(
-            detail,
-            status=status,
-            instance=instance,
-            route=route,
-            remediation_hint=remediation_hint,
-        )
-        #: SyncSummary of the run (None when raised outside run_sync).
-        self.summary = summary
-
-
 from gflow_cli._errors_extra import (  # noqa: E402
+    IMAGE_OUTPUT_IP_FILTER_REASON,
     MODEL_ACCESS_DENIED_REASON,
     MODEL_QUOTA_REASON_PREFIX,
     ModelAccessDeniedError,
     ModelQuotaReachedError,
     ProviderCreditsError,
+    SyncPartialError,
+    TaskCancelledError,
+    TaskNotFoundError,
+    content_safety_remediation,
     model_quota_reason,
 )
 

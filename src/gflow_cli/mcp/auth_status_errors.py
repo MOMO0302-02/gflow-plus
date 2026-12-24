@@ -75,5 +75,6 @@ def auth_status_error(status: FlowSessionStatus) -> dict[str, Any] | None:
         "detail": status.detail,
         "message": status.detail,
         **outcome_members("no", next_action),
+        "remediation": hint,
         "remediation_hint": hint,
     }

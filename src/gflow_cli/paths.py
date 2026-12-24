@@ -483,6 +483,16 @@ def _publish(source: Path, target: Path) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def is_on_disk(path: Path | None) -> bool:
+    """True when *path* is an existing regular file without raising on unreadable folders."""
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def relocate_video(item: Any, target: Path) -> Any:
     """Move ``item.local_path`` to ``target``; ``item`` unchanged when there is no file."""
     local_p = cast("Path | None", getattr(item, "local_path", None))

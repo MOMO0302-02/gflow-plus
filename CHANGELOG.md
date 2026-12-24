@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-24
+
+### 中文更新说明
+
+#### 移植上游 `v0.121.0`–`v0.122.0` 适用功能与修复
+- **错误与数据层加固**：`DataStore.open` 新增 `_enable_wal` 在新建数据库切换 WAL 时等待竞争连接（`#2189`/`#2010`）；`storage._write_local` 改为临时文件原子替换（`#2195`/`#2074`）；视频恢复下载保留内容不同的本地副本并淘汰旧的或无哈希记录（`#2190`/`#2060`）；将 `PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER` 归类为 `ContentPolicyError` 并提供专属提示（`#2227`/`#2215`）；`GFlowError`/`ProblemDetails` 新增规范字段 `remediation` 并将 `remediation_hint` 设为兼容弃用别名（`#2243`）。
+- **提示词历史与新工具**：记录完整的 `--tool` 步骤历史（`operations.metadata_json.tools`），`gflow data media ID` 支持 `--json` 并新增 MCP 工具 `gflow_show_media`（`#2239`）；新增 `gflow request-key` 本地规范化请求哈希命令（`#2241`）；新增 `--env-file` / `GFLOW_CLI_ENV_FILE` 显式环境文件加载（`#2245`）。
+- **传输层、模型与安全**：`migrated_upscale` 优先直接打开图片编辑器后再回退网格搜索（`#2244`）；`model_catalog` 补充 Flow 2026-12-22 退役模型拒答与 `listed_keys`（`#2255`/`#2068`），并同步更新 `plus/` 模型说明；`migrated_composer` 身份核验提示优先指导手动启动 Chrome（`#2193`/`#2005`）；`_recording_character` 保留已有资产元数据（`#2197`/`#2111`）；`worker/daemon.py` 在已扣费视频移动失败时保留原文件并记录（`#2252`/`#2066`）；`tools/runtime.py` 清洗 watch 输出目录名并在提示词前加 `--`（`#2207`）。
+- **MCP 与运行环境**：新增 stdio `HandshakeEraReadStream` 兼容 `initialize` 后带版本信封键的请求（`#2219`）；Windows `gflow mcp setup` 支持微软商店版 Claude Desktop 配置路径（`#2221`）；新增 `GFLOW_CLI_MCP_INPUT_DIRS` 及 HTTP `gflow serve` 本地输入目录限制（`#2254`）；`pyproject.toml` 声明支持 Python 3.14 并限制 `<3.15`（`#2223`，保留 `playwright`/`mcp`/`av` 锁定范围）。
+- **代码体积整理**：将 `TaskCancelledError`、`TaskNotFoundError`、`SyncPartialError` 迁至 `_errors_extra.py` 并由 `errors.py` 重导出，保持 `errors.py` 低于 `check_size.py` 2000 行上限。
+
+#### 多账号池修复（`gflow-plus`）
+- **跳 `/about` 自动切号与冷却**：`plus/pool/scheduler.py` 的 `_AUTH_ERROR_TOKENS` 新增 `"redirected to its public landing page"` 与 `"flow.google.com/about"`；未扣费（`charged="no"`）的 `/about` 重定向现在会自动切到其他可用账号并按 `auth_error_cooldown_s` 冷却问题账号（`cooldown_reason="auth_required"`），避免反复抢活拖垮队列。`charged="maybe"/"yes"` 仍严禁跨号重试。
+
+#### 说明（因分叉基线未移植的上游项）
+- 本仓库基于上游 `v0.106.0` 独立维护，未包含上游 `v0.107–v0.120` 引入的 `project_title_sync` / 浏览器外 `Zzl0ze` 项目列表读取器、Gemini API 图片后端及 `EditVideoRequest`，因此本次跳过 `gflow reconcile`（`#2247`，多账号恢复请继续使用 `gflow_plus_recover_media`）、Gemini 图片解码校验（`#2249`）、`movie_run` IP 过滤状态（`#2248`）及已主动移除的 `gflow update` 自更新逻辑。
+
+### English Release Notes
+
+#### Ported from Upstream `v0.121.0`–`v0.122.0`
+- **Errors & Data Layer**: added `_enable_wal` rival wait on WAL transition (`#2189`/`#2010`); atomic temp-file replacement in `storage._write_local` (`#2195`/`#2074`); preserved differing recovered video downloads and superseded stale/unhashed catalog rows (`#2190`/`#2060`); classified `PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER` as `ContentPolicyError` (`#2227`/`#2215`); added canonical `remediation` field alongside deprecated `remediation_hint` alias (`#2243`).
+- **Prompt History & New Commands**: recorded full `--tool` step chains in `operations.metadata_json.tools`, added `gflow data media --json` and MCP tool `gflow_show_media` (`#2239`); added `gflow request-key` (`#2241`); added `--env-file` / `GFLOW_CLI_ENV_FILE` (`#2245`).
+- **Transports, Models & Safety**: editor-first upscale with grid fallback (`#2244`); retired Flow model refusal helpers (`RETIRED_VIDEO_MODELS`, `check_retirement`, `listed_keys`) and updated `plus/` descriptions (`#2255`/`#2068`); reordered identity-check hint to lead with manual Chrome (`#2193`/`#2005`); preserved `existing_asset.metadata_json` in character recording (`#2197`/`#2111`); kept and recorded billed clips when `relocate_video_output` fails (`#2252`/`#2066`); sanitized watch output dir names with `--` separator (`#2207`).
+- **MCP & Python Range**: added stdio `HandshakeEraReadStream` (`#2219`); Windows MS Store Claude Desktop config discovery (`#2221`); `GFLOW_CLI_MCP_INPUT_DIRS` & HTTP input confinement (`#2254`); `requires-python = ">=3.11,<3.15"` and Python 3.14 classifier (`#2223`, preserving `playwright`/`mcp`/`av` pins).
+- **Size Hygiene**: moved `TaskCancelledError`, `TaskNotFoundError`, and `SyncPartialError` to `_errors_extra.py` (re-exported from `errors.py`) to keep `errors.py` under `check_size.py`'s 2000-line ceiling.
+
+#### Pool Scheduler Fix (`gflow-plus`)
+- **`/about` redirect failover & cooldown**: added `"redirected to its public landing page"` and `"flow.google.com/about"` to `_AUTH_ERROR_TOKENS` in `plus/pool/scheduler.py`, so uncharged (`charged="no"`) `/about` redirects fail over to another profile and cool down the affected account for `auth_error_cooldown_s` (`cooldown_reason="auth_required"`). `charged="maybe"/"yes"` remains strictly non-retryable.
+
+#### Skipped Upstream-Only Items (v0.106 Fork Baseline)
+- Skipped `gflow reconcile` (`#2247`, requires upstream browser-free `Zzl0ze` project listing absent locally; use `gflow_plus_recover_media` for pool jobs), Gemini API image decode check (`#2249`), `movie_run` IP-filter state (`#2248`), and `gflow update` self-updater commits (removed in `gflow-plus`).
+
 ## [1.14.2] - 2026-12-20
 
 ### 中文更新说明
