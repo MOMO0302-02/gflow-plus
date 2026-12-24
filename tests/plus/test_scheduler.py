@@ -246,7 +246,7 @@ async def test_refresh_never_cools_down_a_busy_or_locked_account(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_a_balance_read_keeps_a_waf_cooldown_but_clears_an_auth_one(tmp_path: Path) -> None:
+async def test_a_balance_read_keeps_waf_and_auth_cooldowns_unless_renewed(tmp_path: Path) -> None:
     now = [1000.0]
     reply = {
         "profiles": [
@@ -264,11 +264,19 @@ async def test_a_balance_read_keeps_a_waf_cooldown_but_clears_an_auth_one(tmp_pa
         "renewed", cooldown_until=4600.0, cooldown_reason="auth_required"
     )
 
+    # Plain balance read never clears WAF or auth_required (cannot prove editor past /about).
     report = await sched.refresh_credits(force=True)
     by_name = {p["profile"]: p for p in report["profiles"]}
 
     assert by_name["hot"]["healthy"] is False
     assert by_name["hot"]["credits"] == 50
+    assert by_name["renewed"]["healthy"] is False
+    assert by_name["renewed"]["cooldown_reason"] == "auth_required"
+
+    # Explicit session renewal clears soft auth_required, still preserves WAF cooldown.
+    renewed = await sched.refresh_credits(force=True, renew=True)
+    by_name = {p["profile"]: p for p in renewed["profiles"]}
+    assert by_name["hot"]["healthy"] is False
     assert by_name["renewed"]["healthy"] is True
 
 

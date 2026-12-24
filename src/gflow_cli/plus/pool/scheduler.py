@@ -26,6 +26,14 @@ from gflow_cli.errors import (
 )
 from gflow_cli.image_batch import resolve_jitter_range
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
+from gflow_cli.plus.pool._health_metrics import (
+    AUTH_BLOCK_REASONS,
+    CAPABILITY_UPLOAD,
+    is_upload_selector_drift,
+    merge_capability_cooldown,
+    parse_capability_cooldowns,
+    query_risk_windows,
+)
 from gflow_cli.plus.pool.browser_pool import WarmBrowserPool, get_warm_browser_pool
 from gflow_cli.plus.pool.gear import (
     resolve_gear_state,
@@ -56,9 +64,8 @@ _CREDIT_ERROR_TOKENS = ("insufficient-credits", "insufficientcredits")
 _LOCK_ERROR_TOKENS = ("profile-locked", "profilelocked")
 # A reCAPTCHA refusal is Flow scoring the session as a bot: cool down like a WAF refusal.
 _WAF_TOKENS = ("waf-rejection", "unusual_activity", "unusual-activity", "recaptcha")
-_COOLDOWNS_A_READ_CLEARS = frozenset(
-    {"auth_required", "credits_read_failed", "insufficient_credits", None}
-)
+# A balance read never proves the Flow editor can get past /about auth checks.
+_COOLDOWNS_A_READ_CLEARS = frozenset({"credits_read_failed", "insufficient_credits", None})
 _TRANSIENT_PRE_SUBMIT_TOKENS = (
     "ui-selector-drift",
     "uiselectordrift",
@@ -95,6 +102,7 @@ class FailoverDecision:
     cooldown_s: float
     cooldown_reason: str | None
     mark_credits_zero: bool = False
+    capability: str | None = None
 
 
 def _classify_account_refusal(token: str, settings: PlusSettings) -> FailoverDecision | None:
@@ -158,6 +166,13 @@ def classify_failover(
 
     if (account_decision := _classify_account_refusal(token, settings)) is not None:
         return account_decision
+    if is_upload_selector_drift(outcome):
+        return FailoverDecision(
+            retry_other_profile=True,
+            cooldown_s=settings.upload_drift_cooldown_s,
+            cooldown_reason="upload_selector_drift",
+            capability=CAPABILITY_UPLOAD,
+        )
     # The upload transport distinguishes an unanswered request from a blocked chooser or
     # a response with no media ID. Only the first is treated as a transient upload failure.
     sent_upload_timed_out = (
@@ -205,7 +220,7 @@ def _compute_egress_cap(
 
 
 def _match_preferred(
-    candidates: list[AccountHealth],
+    candidates: Sequence[AccountHealth],
     *,
     preferred: str | None,
     exclude: frozenset[str],
@@ -325,6 +340,7 @@ class _LaneScheduler(_LaneRoutingMixin):
         self._submitting_profiles: set[str] = set()
         self._inflight_videos: dict[str, int] = {}
         self._inflight_images: dict[str, int] = {}
+        self._reserved_credits: dict[str, int] = {}
         self._egress_active: dict[str, int] = {}
         self._egress_active_profiles: dict[str, dict[str, int]] = {}
         self._egress_pacing_locks: dict[str, asyncio.Lock] = {}
@@ -353,6 +369,9 @@ class _LaneScheduler(_LaneRoutingMixin):
     def browser_pool(self) -> WarmBrowserPool:
         return self._browser_pool
 
+    def now(self) -> float:
+        return self._clock()
+
     def lane_lock(self, profile: str) -> asyncio.Lock:
         lock = self._lane_locks.get(profile)
         if lock is None:
@@ -373,6 +392,9 @@ class _LaneScheduler(_LaneRoutingMixin):
 
     def inflight_images(self, profile: str) -> int:
         return self._inflight_images.get(profile, 0)
+
+    def reserved_credits(self, profile: str) -> int:
+        return self._reserved_credits.get(profile, 0)
 
     def mark_busy(self, profile: str, busy: bool) -> None:
         if busy:
@@ -483,11 +505,21 @@ class _LaneScheduler(_LaneRoutingMixin):
                 return False
         return True
 
-    def reserve_lane(self, profile: str, *, kind: JobKind = "image") -> str:
-        """Synchronously reserve profile submit gate, inflight slot, and egress slot."""
+    def reserve_lane(
+        self,
+        profile: str,
+        *,
+        kind: JobKind = "image",
+        reserve_credits: int = 0,
+    ) -> str:
+        """Synchronously reserve profile submit gate, inflight slot, egress slot, and budget."""
         egress = self.egress_group(profile)
         self._submitting_profiles.add(profile)
         self._egress_active[egress] = self._egress_active.get(egress, 0) + 1
+        if reserve_credits > 0:
+            self._reserved_credits[profile] = (
+                self._reserved_credits.get(profile, 0) + reserve_credits
+            )
         if kind == "video":
             self._inflight_videos[profile] = self._inflight_videos.get(profile, 0) + 1
         elif kind == "image":
@@ -516,31 +548,22 @@ class _LaneScheduler(_LaneRoutingMixin):
         *,
         kind: JobKind = "image",
         submit_already_released: bool = False,
+        reserved_credits: int = 0,
     ) -> None:
         """Release all remaining reservations (submit gate if still held + inflight slot)."""
         if not submit_already_released:
             self.release_submit_gate(profile, egress_key)
+        if reserved_credits > 0:
+            _decrement_map(self._reserved_credits, profile, reserved_credits)
         if kind == "video":
-            cur_v = self._inflight_videos.get(profile, 0)
-            if cur_v <= 1:
-                self._inflight_videos.pop(profile, None)
-            else:
-                self._inflight_videos[profile] = cur_v - 1
+            _decrement_map(self._inflight_videos, profile)
         elif kind == "image":
-            cur_i = self._inflight_images.get(profile, 0)
-            if cur_i <= 1:
-                self._inflight_images.pop(profile, None)
-            else:
-                self._inflight_images[profile] = cur_i - 1
+            _decrement_map(self._inflight_images, profile)
         else:
             self._busy_profiles.discard(profile)
         per_egress = self._egress_active_profiles.get(egress_key)
         if per_egress is not None:
-            cur_p = per_egress.get(profile, 0)
-            if cur_p <= 1:
-                per_egress.pop(profile, None)
-            else:
-                per_egress[profile] = cur_p - 1
+            _decrement_map(per_egress, profile)
             if not per_egress:
                 self._egress_active_profiles.pop(egress_key, None)
         self._notify_state_changed()
@@ -835,6 +858,12 @@ class AccountPoolScheduler(_LaneScheduler):
                 last_activity_override=self._egress_in_memory_activity(egress),
             )
             sticky_proj, sticky_uses = self._active_sticky_project(st, now)
+            checked_at = st.get("credits_checked_at")
+            checked_ts = float(checked_at) if isinstance(checked_at, (int, float)) else None
+            attempt_at = st.get("credits_attempt_at")
+            attempt_ts = float(attempt_at) if isinstance(attempt_at, (int, float)) else None
+            ttl = self._settings.credit_cache_ttl_s
+            credits_stale = ttl > 0 and (checked_ts is None or (now - checked_ts) >= ttl)
             out.append(
                 AccountHealth(
                     profile=meta.name,
@@ -842,7 +871,7 @@ class AccountPoolScheduler(_LaneScheduler):
                     is_default=meta.is_default,
                     cookies_present=meta.cookies_present,
                     credits=st.get("credits"),
-                    credits_checked_at=st.get("credits_checked_at"),
+                    credits_checked_at=checked_ts,
                     busy=self.is_busy(meta.name),
                     cooldown_until=float(cd_until) if isinstance(cd_until, (int, float)) else None,
                     cooldown_reason=st.get("cooldown_reason"),
@@ -867,6 +896,13 @@ class AccountPoolScheduler(_LaneScheduler):
                     sticky_project_uses=sticky_uses,
                     inflight_videos=self.inflight_videos(meta.name),
                     inflight_images=self.inflight_images(meta.name),
+                    credits_attempt_at=attempt_ts,
+                    credits_stale=credits_stale,
+                    reserved_credits=self.reserved_credits(meta.name),
+                    capability_cooldowns=parse_capability_cooldowns(
+                        st.get("capability_cooldowns_json"), now=now
+                    ),
+                    about_streak=int(st.get("about_streak") or 0),
                 )
             )
         return out
@@ -912,15 +948,23 @@ class AccountPoolScheduler(_LaneScheduler):
                 ]
             else:
                 ttl = self._settings.credit_cache_ttl_s
+                retry_floor = min(ttl, 60.0) if ttl > 0 else 0.0
                 targets = [
                     h.profile
                     for h in self.snapshot_health()
                     if h.cookies_present
+                    and not h.disabled
                     and not h.busy
                     and (
                         ttl <= 0
                         or h.credits_checked_at is None
                         or (now - h.credits_checked_at) >= ttl
+                    )
+                    and not (
+                        h.cooldown_until is not None
+                        and h.cooldown_until > now
+                        and h.credits_attempt_at is not None
+                        and (now - h.credits_attempt_at) < retry_floor
                     )
                 ]
             if targets:
@@ -949,14 +993,19 @@ class AccountPoolScheduler(_LaneScheduler):
                 return
             finally:
                 self.mark_busy(name, False)
-        # A balance read proves the session, not the WAF score or the rate limit.
+        # A balance read proves credits, not the WAF score, rate limit, or editor /about state.
+        # Only an explicit session renewal may clear a soft auth_required cooldown; repeated
+        # /about escalations (manual_verification_required) stay blocked until cleared.
         reason = self._store.get_account_state(name).get("cooldown_reason")
+        clear_cd = reason in _COOLDOWNS_A_READ_CLEARS or (renew and reason == "auth_required")
+        now = self._clock()
         self._store.upsert_account_state(
             name,
             credits=int(reply["credits"]),
-            credits_checked_at=self._clock(),
+            credits_checked_at=now,
+            credits_attempt_at=now,
             last_error="",
-            clear_cooldown=reason in _COOLDOWNS_A_READ_CLEARS,
+            clear_cooldown=clear_cd,
         )
 
     def _cool_down_after_read_failure(self, name: str, exc: Exception) -> None:
@@ -967,9 +1016,11 @@ class AccountPoolScheduler(_LaneScheduler):
         else:
             cooldown_s, reason = self._settings.transient_cooldown_s, "credits_read_failed"
         now = self._clock()
+        # Record the attempt timestamp only: preserving credits_checked_at ensures stale
+        # balances stay visibly stale and are never mistaken for freshly confirmed credits.
         self._store.upsert_account_state(
             name,
-            credits_checked_at=now,
+            credits_attempt_at=now,
             cooldown_until=now + cooldown_s,
             cooldown_reason=reason,
             last_error=f"{type(exc).__name__}: {exc}",
@@ -979,7 +1030,7 @@ class AccountPoolScheduler(_LaneScheduler):
         ttl = self._settings.credit_cache_ttl_s
         if ttl <= 0:
             return False
-        health = [h for h in self.snapshot_health() if h.cookies_present]
+        health = [h for h in self.snapshot_health() if h.cookies_present and not h.disabled]
         if not health:
             return False
         return all(
@@ -991,15 +1042,24 @@ class AccountPoolScheduler(_LaneScheduler):
         accounts = self.snapshot_health()
         egress_states = self._store.list_egress_states()
         healthy_accounts = [a for a in accounts if a.healthy]
-        known_credits = [a.credits for a in accounts if a.credits is not None]
+        known_credits = [a.credits for a in accounts if a.credits is not None and not a.disabled]
+        usable_credits = [
+            max(0, a.credits - a.reserved_credits)
+            for a in healthy_accounts
+            if a.credits is not None and not a.credits_stale
+        ]
+        disabled_cached = [a.credits for a in accounts if a.disabled and a.credits is not None]
         egress_summary = self._build_egress_summary(accounts, egress_states, now)
         recommended_image = self.pick_profile("image", accounts=accounts)
         recommended_video = self.pick_profile("video", accounts=accounts)
+        total_credits = sum(known_credits) if known_credits else None
+        usable_total = sum(usable_credits) if usable_credits else None
         if compact:
             return _compact_health_report(
                 accounts=accounts,
                 healthy_count=len(healthy_accounts),
-                total_credits=sum(known_credits) if known_credits else None,
+                total_credits=total_credits,
+                usable_credits=usable_total,
                 recommended_image=recommended_image,
                 recommended_video=recommended_video,
                 warm_browsers=self._browser_pool.warm_profiles(),
@@ -1015,11 +1075,14 @@ class AccountPoolScheduler(_LaneScheduler):
             "total_profiles": len(accounts),
             "healthy_profiles": len(healthy_accounts),
             "busy_profiles": sum(1 for a in accounts if a.busy),
-            "total_credits": sum(known_credits) if known_credits else None,
+            "total_credits": total_credits,
+            "usable_credits": usable_total,
+            "disabled_cached_credits": sum(disabled_cached) if disabled_cached else 0,
             "recommended_image_profile": recommended_image,
             "recommended_video_profile": recommended_video,
             "warm_browsers": self._browser_pool.warm_profiles(),
             "egress_groups": list(egress_summary.values()),
+            "risk_windows": query_risk_windows(self._store.db_path),
             "max_concurrent_per_egress": self._settings.max_concurrent_per_egress,
             "adaptive_concurrency": self._settings.adaptive_concurrency,
             "speed_mode": self._settings.speed_mode,
@@ -1260,20 +1323,29 @@ class AccountPoolScheduler(_LaneScheduler):
         preferred: str | None = None,
         exclude: frozenset[str] = frozenset(),
         required_credits: int | None = None,
+        required_capabilities: frozenset[str] = frozenset(),
         allow_busy: bool = False,
         pin_preferred: bool = False,
         accounts: Sequence[AccountHealth] | None = None,
     ) -> str | None:
         """Select the best available profile for a job.
 
-        - Enforces per-egress concurrency and single-profile video pipelining limits.
+        - Enforces per-egress concurrency, single-profile pipelining, capability cooldowns,
+          and available credit balance (cached credits minus in-flight reservations).
         - When ``sticky_profile_per_egress`` is enabled, keeps routing work on each
           egress group's established primary account instead of round-robin switching
           accounts on the same IP; automatically fails over when that primary cools
           down or runs low on credits.
         """
+        now = self._clock()
         snapshot = accounts if accounts is not None else self.snapshot_health()
-        candidates = [a for a in snapshot if a.healthy and a.profile not in exclude]
+        candidates = [
+            a
+            for a in snapshot
+            if a.healthy
+            and a.profile not in exclude
+            and not _blocked_by_capability(a, required_capabilities, now)
+        ]
         if not allow_busy:
             candidates = [
                 a
@@ -1285,7 +1357,13 @@ class AccountPoolScheduler(_LaneScheduler):
         if not candidates:
             return None
 
-        preferred_hit = _match_preferred(candidates, preferred=preferred, exclude=exclude)
+        preferred_hit = self._resolve_preferred_hit(
+            candidates,
+            kind=kind,
+            preferred=preferred,
+            exclude=exclude,
+            required_credits=required_credits,
+        )
         if preferred_hit is not None or pin_preferred:
             return preferred_hit
 
@@ -1309,7 +1387,7 @@ class AccountPoolScheduler(_LaneScheduler):
                 return 1
             return 0 if acc.profile == sticky else 2
 
-        if kind == "video":
+        if kind in ("video", "extend"):
             candidates.sort(
                 key=lambda a: (
                     0
@@ -1318,7 +1396,7 @@ class AccountPoolScheduler(_LaneScheduler):
                     )
                     else 1,
                     _sticky_rank(a),
-                    -(a.credits if a.credits is not None else -1),
+                    -(max(0, a.credits - a.reserved_credits) if a.credits is not None else -1),
                     a.last_used_at or 0.0,
                 )
             )
@@ -1337,14 +1415,35 @@ class AccountPoolScheduler(_LaneScheduler):
         )
         return candidates[0].profile
 
+    def _resolve_preferred_hit(
+        self,
+        candidates: Sequence[AccountHealth],
+        *,
+        kind: JobKind,
+        preferred: str | None,
+        exclude: frozenset[str],
+        required_credits: int | None,
+    ) -> str | None:
+        preferred_hit = _match_preferred(candidates, preferred=preferred, exclude=exclude)
+        if preferred_hit is None:
+            return None
+        pref_acc = next(a for a in candidates if a.profile == preferred_hit)
+        return (
+            preferred_hit if self._has_required_credits(pref_acc, kind, required_credits) else None
+        )
+
     def _has_required_credits(
         self, account: AccountHealth, kind: JobKind, required_credits: int | None
     ) -> bool:
-        return (
-            kind != "video"
-            or account.credits is None
-            or account.credits >= max(self._settings.min_video_credits, required_credits or 0)
-        )
+        if kind in ("video", "extend"):
+            needed = max(self._settings.min_video_credits, required_credits or 0)
+        elif kind == "upscale" and required_credits and required_credits > 0:
+            needed = required_credits
+        else:
+            needed = 0
+        if needed <= 0 or account.credits is None:
+            return True
+        return max(0, account.credits - account.reserved_credits) >= needed
 
     def lane_cooldown_wait(
         self,
@@ -1353,6 +1452,7 @@ class AccountPoolScheduler(_LaneScheduler):
         preferred: str | None,
         exclude: frozenset[str],
         required_credits: int | None,
+        required_capabilities: frozenset[str] = frozenset(),
         pin_preferred: bool,
         accounts: Sequence[AccountHealth] | None = None,
     ) -> float | None:
@@ -1367,13 +1467,14 @@ class AccountPoolScheduler(_LaneScheduler):
                 account.disabled
                 or not account.cookies_present
                 or account.profile in exclude
-                or (account.cooldown_reason == "auth_required" and account_until > now)
+                or (account.cooldown_reason in AUTH_BLOCK_REASONS and account_until > now)
             ):
                 continue
+            cap_until = _max_capability_cooldown(account, required_capabilities, now)
             if account.profile == preferred or (
                 not pin_preferred and self._has_required_credits(account, kind, required_credits)
             ):
-                ready_at.append(max(egress_until, account_until))
+                ready_at.append(max(egress_until, account_until, cap_until))
         return max(0.0, min(ready_at) - now) if ready_at else None
 
     def record_attempt(
@@ -1382,18 +1483,18 @@ class AccountPoolScheduler(_LaneScheduler):
         outcome: ExecutionOutcome,
         *,
         kind: JobKind = "image",
+        capabilities: frozenset[str] = frozenset(),
     ) -> FailoverDecision:
         """Update account/egress cooldown, AIMD backoff, sticky project, and local credits."""
         now = self._clock()
         egress = self.egress_group(profile)
 
         if outcome.status == "succeeded":
-            self._record_success(profile, outcome, kind, now, egress)
+            self._record_success(profile, outcome, kind, now, egress, capabilities=capabilities)
             self._notify_state_changed()
             return FailoverDecision(retry_other_profile=False, cooldown_s=0.0, cooldown_reason=None)
 
         decision = classify_failover(outcome, self._settings)
-        cd_until = now + decision.cooldown_s if decision.cooldown_s > 0 else None
         err_text = (outcome.error_detail or outcome.error_type or outcome.status or "").lower()
         clear_stale_proj = has_http_status(err_text, 404) or any(
             tok in err_text
@@ -1404,15 +1505,50 @@ class AccountPoolScheduler(_LaneScheduler):
                 "did not attach as a reference",
             )
         )
-        self._store.upsert_account_state(
-            profile,
-            credits=0 if decision.mark_credits_zero else None,
-            cooldown_until=cd_until,
-            cooldown_reason=decision.cooldown_reason,
-            last_error=outcome.error_detail or outcome.error_type or outcome.status,
-            last_used_at=now,
-            clear_sticky_project=clear_stale_proj,
-        )
+        if decision.capability is not None:
+            cur_st = self._store.get_account_state(profile)
+            updated_caps = merge_capability_cooldown(
+                cur_st.get("capability_cooldowns_json"),
+                capability=decision.capability,
+                until=now + max(0.0, decision.cooldown_s),
+                reason=decision.cooldown_reason or "capability_cooldown",
+                now=now,
+            )
+            self._store.upsert_account_state(
+                profile,
+                capability_cooldowns_json=updated_caps,
+                last_error=outcome.error_detail or outcome.error_type or outcome.status,
+                last_used_at=now,
+                clear_sticky_project=clear_stale_proj,
+            )
+        else:
+            cd_reason = decision.cooldown_reason
+            cd_s = decision.cooldown_s
+            new_streak: int | None = None
+            if cd_reason == "auth_required":
+                cur_streak = int(self._store.get_account_state(profile).get("about_streak") or 0)
+                new_streak = cur_streak + 1
+                if new_streak >= self._settings.about_escalation_threshold:
+                    cd_reason = "manual_verification_required"
+                    cd_s = max(cd_s, self._settings.manual_verification_cooldown_s)
+            cd_until = now + cd_s if cd_s > 0 else None
+            self._store.upsert_account_state(
+                profile,
+                credits=0 if decision.mark_credits_zero else None,
+                cooldown_until=cd_until,
+                cooldown_reason=cd_reason,
+                about_streak=new_streak,
+                last_error=outcome.error_detail or outcome.error_type or outcome.status,
+                last_used_at=now,
+                clear_sticky_project=clear_stale_proj,
+            )
+            decision = FailoverDecision(
+                retry_other_profile=decision.retry_other_profile,
+                cooldown_s=cd_s,
+                cooldown_reason=cd_reason,
+                mark_credits_zero=decision.mark_credits_zero,
+                capability=decision.capability,
+            )
         new_mult = self._store.apply_egress_update_tx(
             egress,
             lambda eg_st: self._compute_failure_egress_update(
@@ -1427,9 +1563,11 @@ class AccountPoolScheduler(_LaneScheduler):
             charged=outcome.charged,
             retry_other=decision.retry_other_profile,
             cooldown_s=decision.cooldown_s,
+            cooldown_reason=decision.cooldown_reason,
+            capability=decision.capability,
             backoff_multiplier=new_mult,
         )
-        self._notify_state_changed(all_waiters=decision.cooldown_reason == "auth_required")
+        self._notify_state_changed(all_waiters=decision.cooldown_reason in AUTH_BLOCK_REASONS)
         return decision
 
     def _compute_failure_egress_update(
@@ -1544,6 +1682,8 @@ class AccountPoolScheduler(_LaneScheduler):
         kind: JobKind,
         now: float,
         egress: str,
+        *,
+        capabilities: frozenset[str] = frozenset(),
     ) -> None:
         deduct: int | None = None
         if kind in ("video", "extend") and not outcome.skipped_existing:
@@ -1555,12 +1695,18 @@ class AccountPoolScheduler(_LaneScheduler):
         sticky_pid = (
             outcome.project_id if (self._settings.sticky_project and outcome.project_id) else None
         )
+        clear_cap = (
+            CAPABILITY_UPLOAD
+            if (CAPABILITY_UPLOAD in capabilities and not outcome.skipped_existing)
+            else None
+        )
         self._store.apply_account_success_tx(
             profile,
             now=now,
             deduct_credits=deduct,
             sticky_project_id=sticky_pid,
             skipped_existing=outcome.skipped_existing,
+            clear_capability=clear_cap,
         )
         self._store.apply_egress_update_tx(
             egress,
@@ -1642,11 +1788,44 @@ class AccountPoolScheduler(_LaneScheduler):
         return cur_cap, clean
 
 
+def _decrement_map(mapping: dict[str, int], key: str, amount: int = 1) -> None:
+    rem = mapping.get(key, 0) - amount
+    if rem <= 0:
+        mapping.pop(key, None)
+    else:
+        mapping[key] = rem
+
+
+def _blocked_by_capability(
+    account: AccountHealth, required_capabilities: frozenset[str], now: float
+) -> bool:
+    if not required_capabilities or not account.capability_cooldowns:
+        return False
+    return any(
+        cap in required_capabilities and until > now
+        for cap, until, _reason in account.capability_cooldowns
+    )
+
+
+def _max_capability_cooldown(
+    account: AccountHealth, required_capabilities: frozenset[str], now: float
+) -> float:
+    if not required_capabilities or not account.capability_cooldowns:
+        return 0.0
+    until_values = [
+        until
+        for cap, until, _reason in account.capability_cooldowns
+        if cap in required_capabilities and until > now
+    ]
+    return max(until_values) if until_values else 0.0
+
+
 def _compact_health_report(
     *,
     accounts: Sequence[AccountHealth],
     healthy_count: int,
     total_credits: int | None,
+    usable_credits: int | None = None,
     recommended_image: str | None,
     recommended_video: str | None,
     warm_browsers: list[str],
@@ -1660,6 +1839,7 @@ def _compact_health_report(
             "profile": full["profile"],
             "healthy": full["healthy"],
             "credits": full["credits"],
+            "credits_stale": full["credits_stale"],
             "busy": full["busy"],
             "disabled": full["disabled"],
         }
@@ -1667,6 +1847,8 @@ def _compact_health_report(
             item["cooldown_remaining_s"] = full["cooldown_remaining_s"]
         if full["cooldown_reason"]:
             item["cooldown_reason"] = full["cooldown_reason"]
+        if full["capability_cooldowns"]:
+            item["capability_cooldowns"] = full["capability_cooldowns"]
         compact_profiles.append(item)
     return {
         "status": "ok" if healthy_count else "degraded",
@@ -1674,6 +1856,7 @@ def _compact_health_report(
         "healthy_profiles": healthy_count,
         "busy_profiles": sum(1 for a in accounts if a.busy),
         "total_credits": total_credits,
+        "usable_credits": usable_credits,
         "recommended_image_profile": recommended_image,
         "recommended_video_profile": recommended_video,
         "warm_browsers": warm_browsers,

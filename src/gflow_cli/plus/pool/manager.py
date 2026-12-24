@@ -23,6 +23,11 @@ from gflow_cli.api.video import is_media_uuid
 from gflow_cli.plus.config import PlusSettings, get_plus_settings
 from gflow_cli.plus.pool._batch import prepare_batch_items
 from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
+from gflow_cli.plus.pool._health_metrics import (
+    AUTH_BLOCK_REASONS,
+    CAPABILITY_UPLOAD,
+    required_capabilities_for_job,
+)
 from gflow_cli.plus.pool._lane_wait import LaneWaitQueue, probe_scheduler_availability
 from gflow_cli.plus.pool._retry import (
     build_retry_payload,
@@ -177,33 +182,21 @@ class PoolJobManager:
         resolved_job_id = job_id or f"job-{uuid.uuid4().hex[:10]}"
 
         existing = check_existing_output(normalized) if (skip_if_exists and not deps) else None
-        if existing is not None:
-            profile = resolved_profile or "cached"
-            return PoolJob(
-                job_id=resolved_job_id,
-                batch_id=batch_id,
-                label=label,
-                kind=kind,
-                task_type=task_type,
-                status="succeeded",
-                preferred_profile=resolved_profile,
-                assigned_profile=profile,
-                payload=normalized,
-                result=_skipped_ledger(normalized, profile, existing),
-                depends_on=deps,
-                owner=self._owners.owner_id,
-                skip_if_exists=skip_if_exists,
-            )
-
         return PoolJob(
             job_id=resolved_job_id,
             batch_id=batch_id,
             label=label,
             kind=kind,
             task_type=task_type,
-            status="queued",
+            status="succeeded" if existing is not None else "queued",
             preferred_profile=resolved_profile,
+            assigned_profile=(resolved_profile or "cached") if existing is not None else None,
             payload=normalized,
+            result=(
+                _skipped_ledger(normalized, resolved_profile or "cached", existing)
+                if existing is not None
+                else None
+            ),
             depends_on=deps,
             owner=self._owners.owner_id,
             skip_if_exists=skip_if_exists,
@@ -233,7 +226,7 @@ class PoolJobManager:
         job = self._store.get_job(job_id)
         if job is None or job.status in _TERMINAL_STATUSES:
             return
-        spent = job.status == "running" and job.kind == "video"
+        spent = job.status == "running" and _is_potentially_billed_job(job)
         job.status = "indeterminate" if spent else "failed"
         job.may_have_spent = spent
         job.error = {
@@ -262,7 +255,7 @@ class PoolJobManager:
                 continue
             self._owners.forget(job.owner)
             job.owner = self._owners.owner_id
-            if job.status == "running" and job.kind == "video":
+            if job.status == "running" and _is_potentially_billed_job(job):
                 _mark_orphan_video_indeterminate(job)
                 self._store.save_job(job)
                 abandoned.append(job.job_id)
@@ -290,6 +283,7 @@ class PoolJobManager:
         batch_id: str | None = None,
         skip_if_exists: bool = True,
         dry_run: bool = False,
+        require_healthy: bool = False,
     ) -> dict[str, Any]:
         """Submit (or dry-run validate) a batch or dependency DAG across all healthy lanes."""
         if not items:
@@ -313,6 +307,18 @@ class PoolJobManager:
         ]
         skipped_existing = sum(1 for j in jobs if j.status == "succeeded")
         queued_count = sum(1 for j in jobs if j.status == "queued")
+        preflight = _build_batch_preflight(self._scheduler, jobs, self._settings)
+        if (
+            require_healthy
+            and not dry_run
+            and queued_count > 0
+            and not preflight["healthy_profiles"]
+        ):
+            return problem_envelope(
+                "No Healthy Profiles Available",
+                f"Batch rejected: no healthy profile. blocked={preflight['blocked_profiles']}",
+                status=503,
+            )
         if dry_run:
             return {
                 "dry_run": True,
@@ -320,6 +326,7 @@ class PoolJobManager:
                 "total": len(jobs),
                 "skipped_existing": skipped_existing,
                 "would_queue": queued_count,
+                "preflight": preflight,
                 "jobs": [j.to_brief_dict() for j in jobs],
             }
         self._persist_and_start(jobs)
@@ -328,6 +335,7 @@ class PoolJobManager:
             "total": len(jobs),
             "skipped_existing": skipped_existing,
             "queued": queued_count,
+            "preflight": preflight,
             "jobs": [j.to_public_dict() for j in jobs],
         }
 
@@ -620,14 +628,18 @@ class PoolJobManager:
         if job.depends_on and not await self._resolve_dependencies_for_run(job):
             return
 
-        # Deferred jobs carry attempts across process restarts.
         tried = _initial_tried_profiles(job)
         pinned = job.kind in ("upscale", "extend")
         max_attempts = 1 if pinned else self._settings.max_failover_attempts
-        required_credits = _required_credits(job)
+        req_credits = _required_credits(job)
+        req_caps = required_capabilities_for_job(job.task_type, job.payload)
+        reserve = (
+            (req_credits or self._settings.min_video_credits)
+            if job.kind in ("video", "extend")
+            else (req_credits or 0)
+        )
         lock_wait_left = _PROFILE_LOCK_MAX_WAIT_S
-        if job.kind == "video":
-            # Video picks by balance; a balance older than the cache TTL is read again.
+        if job.kind in ("video", "extend"):
             await self._scheduler.refresh_credits()
 
         while len(tried) < max_attempts:
@@ -636,21 +648,28 @@ class PoolJobManager:
                 job.kind,
                 preferred=job.preferred_profile if not tried else None,
                 exclude=frozenset(tried),
-                required_credits=required_credits,
+                required_credits=req_credits,
+                required_capabilities=req_caps,
+                reserve_credits=reserve,
                 pin_preferred=pinned and bool(job.preferred_profile),
             )
             if acquired is None:
                 self._fail_no_profile(job, tried)
                 return
-
             profile, egress = acquired
-            outcome = await self._execute_on_lane(job, profile, egress)
+            outcome = await self._execute_on_lane(job, profile, egress, reserved_credits=reserve)
             if outcome is None:
                 if self._should_stop_on_empty_outcome(job_id):
                     return
                 continue
             done, lock_wait_left = await self._process_lane_outcome(
-                job, profile, outcome, tried=tried, pinned=pinned, lock_wait_left=lock_wait_left
+                job,
+                profile,
+                outcome,
+                tried=tried,
+                pinned=pinned,
+                lock_wait_left=lock_wait_left,
+                capabilities=req_caps,
             )
             if done:
                 return
@@ -672,12 +691,15 @@ class PoolJobManager:
         tried: set[str],
         pinned: bool,
         lock_wait_left: float,
+        capabilities: frozenset[str] = frozenset(),
     ) -> tuple[bool, float]:
         if lock_wait_left > 0 and is_profile_locked(outcome):
             # Another process's warm browser holds this profile: wait it out, no failover spent.
             return False, await self._wait_out_profile_lock(job, profile, lock_wait_left)
         tried.add(profile)
-        decision = self._scheduler.record_attempt(profile, outcome, kind=job.kind)
+        decision = self._scheduler.record_attempt(
+            profile, outcome, kind=job.kind, capabilities=capabilities
+        )
         self._update_batch_project(job, outcome)
         if self._finish_attempt(
             job, outcome, can_retry=decision.retry_other_profile and not pinned
@@ -811,7 +833,7 @@ class PoolJobManager:
         recoverable = any(
             a.profile not in exclude
             and (not pin_preferred or a.profile == preferred)
-            and (a.disabled or not a.cookies_present or a.cooldown_reason == "auth_required")
+            and (a.disabled or not a.cookies_present or a.cooldown_reason in AUTH_BLOCK_REASONS)
             for a in accounts
         )
         if not recoverable:
@@ -832,6 +854,8 @@ class PoolJobManager:
         preferred: str | None,
         exclude: frozenset[str],
         required_credits: int | None,
+        required_capabilities: frozenset[str] = frozenset(),
+        reserve_credits: int = 0,
         pin_preferred: bool = False,
     ) -> tuple[str, str] | None:
         """Pick an idle lane via event-driven FIFO waiting (O(1) monitor, zero busy-polling).
@@ -840,7 +864,11 @@ class PoolJobManager:
         holds for up to ``no_profile_hold_s`` for one to come back instead of failing at once.
         """
         unfiltered = (
-            preferred is None and not exclude and not pin_preferred and required_credits is None
+            preferred is None
+            and not exclude
+            and not pin_preferred
+            and required_credits is None
+            and not required_capabilities
         )
         next_epoch = await self._wait_for_fifo_turn(job_id, kind, unfiltered=unfiltered)
         if next_epoch is None:
@@ -854,12 +882,15 @@ class PoolJobManager:
                 preferred=preferred,
                 exclude=exclude,
                 required_credits=required_credits,
+                required_capabilities=required_capabilities,
                 allow_busy=False,
                 pin_preferred=pin_preferred,
                 accounts=accounts,
             )
             if picked is not None:
-                egress = self._scheduler.reserve_lane(picked, kind=kind)
+                egress = self._scheduler.reserve_lane(
+                    picked, kind=kind, reserve_credits=reserve_credits
+                )
                 if self._has_free_lane_in(accounts, kind):
                     self._lane_queue.notify(all_waiters=False)
                 return picked, egress
@@ -868,6 +899,7 @@ class PoolJobManager:
                 preferred=preferred,
                 exclude=exclude,
                 required_credits=required_credits,
+                required_capabilities=required_capabilities,
                 pin_preferred=pin_preferred,
                 accounts=accounts,
             )
@@ -939,6 +971,8 @@ class PoolJobManager:
         job: PoolJob,
         profile: str,
         egress: str,
+        *,
+        reserved_credits: int = 0,
     ) -> ExecutionOutcome | None:
         lock = self._scheduler.lane_lock(profile)
         proxy = self._scheduler.resolve_profile_proxy(profile)
@@ -1024,16 +1058,103 @@ class PoolJobManager:
                 egress,
                 kind=job.kind,
                 submit_already_released=True,
+                reserved_credits=reserved_credits,
             )
 
 
+def _build_batch_preflight(
+    scheduler: AccountPoolScheduler,
+    jobs: Sequence[PoolJob],
+    settings: PlusSettings,
+) -> dict[str, Any]:
+    """Summarize account health, capability availability, and estimated budget for a batch."""
+    now = scheduler.now()
+    accounts = scheduler.snapshot_health()
+    queued = [j for j in jobs if j.status == "queued"]
+    healthy = [a for a in accounts if a.healthy]
+    eligible = [a for a in accounts if a.cookies_present and not a.disabled]
+    blocked: dict[str, str] = {}
+    for a in accounts:
+        if a.disabled:
+            blocked[a.profile] = "manually_disabled"
+        elif not a.cookies_present:
+            blocked[a.profile] = "no_cookies"
+        elif a.cooldown_until is not None and a.cooldown_until > now:
+            blocked[a.profile] = a.cooldown_reason or "cooldown"
+        elif a.egress_cooldown_until is not None and a.egress_cooldown_until > now:
+            blocked[a.profile] = a.egress_cooldown_reason or "egress_cooldown"
+    needs_upload = any(
+        CAPABILITY_UPLOAD in required_capabilities_for_job(j.task_type, j.payload) for j in queued
+    )
+    usable_vals = [
+        max(0, a.credits - a.reserved_credits)
+        for a in healthy
+        if a.credits is not None and not a.credits_stale
+    ]
+    usable_credits: int | None = sum(usable_vals) if usable_vals else None
+    est_video_credits = sum(
+        (_required_credits(j) or settings.min_video_credits)
+        for j in queued
+        if j.kind in ("video", "extend")
+    )
+    warnings: list[str] = []
+    if queued and not healthy:
+        warnings.append("No healthy profiles are currently available; jobs will wait or fail.")
+    if needs_upload and healthy:
+        upload_ready = [
+            a
+            for a in healthy
+            if not any(
+                cap == CAPABILITY_UPLOAD and until > now
+                for cap, until, _r in a.capability_cooldowns
+            )
+        ]
+        if not upload_ready:
+            warnings.append("All healthy profiles are in an upload capability cooldown.")
+    if est_video_credits > 0 and usable_credits is not None and usable_credits < est_video_credits:
+        warnings.append(
+            f"Estimated video credits ({est_video_credits}) exceed fresh usable balance "
+            f"({usable_credits})."
+        )
+    return {
+        "healthy_profiles": [a.profile for a in healthy],
+        "eligible_profiles": [a.profile for a in eligible],
+        "blocked_profiles": blocked,
+        "usable_credits": usable_credits,
+        "estimated_video_credits": est_video_credits,
+        "needs_upload": needs_upload,
+        "warnings": warnings,
+    }
+
+
+def _is_potentially_billed_job(job: PoolJob) -> bool:
+    """True for running jobs that may have spent credits if their owner crashed mid-flight."""
+    if job.kind in ("video", "extend"):
+        return True
+    if job.kind == "upscale":
+        if job.task_type == "upscale_image":
+            scale = (
+                str(
+                    job.payload.get("resolution")
+                    or job.payload.get("target_resolution")
+                    or job.payload.get("scale")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            return scale != "2k"
+        return True
+    return False
+
+
 def _mark_orphan_video_indeterminate(job: PoolJob) -> None:
-    """Mark an orphaned running video indeterminate while preserving any assigned Flow handles."""
+    """Mark an orphaned running billed job indeterminate while preserving any Flow handles."""
     media_id, project_id = lookup_orphan_queue_handles(job)
     job.status = "indeterminate"
     job.may_have_spent = True
     detail = (
-        "The gflow process running this video exited before it finished. "
+        f"The gflow process running this {job.kind} exited before it finished. "
         "Flow may have generated and charged it: check gflow data or Flow "
         "before submitting it again."
     )

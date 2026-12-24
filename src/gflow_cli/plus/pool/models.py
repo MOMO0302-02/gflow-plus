@@ -37,6 +37,11 @@ class AccountHealth:
     sticky_project_uses: int = 0
     inflight_videos: int = 0
     inflight_images: int = 0
+    credits_attempt_at: float | None = None
+    credits_stale: bool = False
+    reserved_credits: int = 0
+    capability_cooldowns: tuple[tuple[str, float, str], ...] = ()
+    about_streak: int = 0
 
     def to_dict(self, *, now: float) -> dict[str, Any]:
         remaining = 0.0
@@ -54,12 +59,30 @@ class AccountHealth:
             reason = self.egress_cooldown_reason or "egress_waf_cooldown"
         else:
             reason = None
+        credits_age_s = (
+            round(max(0.0, now - self.credits_checked_at), 1)
+            if self.credits_checked_at is not None
+            else None
+        )
+        available_credits = (
+            max(0, self.credits - self.reserved_credits) if self.credits is not None else None
+        )
+        active_caps = {
+            cap: {"remaining_s": round(until - now, 1), "reason": cap_reason}
+            for cap, until, cap_reason in self.capability_cooldowns
+            if until > now
+        }
         return {
             "profile": self.profile,
             "email": self.email,
             "is_default": self.is_default,
             "cookies_present": self.cookies_present,
             "credits": self.credits,
+            "credits_checked_at": self.credits_checked_at,
+            "credits_age_s": credits_age_s,
+            "credits_stale": self.credits_stale,
+            "reserved_credits": self.reserved_credits,
+            "available_credits": available_credits,
             "busy": self.busy,
             "inflight_videos": self.inflight_videos,
             "inflight_images": self.inflight_images,
@@ -72,6 +95,8 @@ class AccountHealth:
             "sticky_project_uses": self.sticky_project_uses,
             "cooldown_remaining_s": effective_remaining,
             "cooldown_reason": reason,
+            "capability_cooldowns": active_caps,
+            "about_streak": self.about_streak,
             "last_error": self.last_error,
             "healthy": self.healthy,
         }

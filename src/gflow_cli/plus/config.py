@@ -60,6 +60,30 @@ class PlusSettings(BaseSettings):
         ge=0.0,
         description="Cooldown after auth expiry or /about identity recheck.",
     )
+    manual_verification_cooldown_s: float = Field(
+        default=21600.0,
+        ge=0.0,
+        description=(
+            "Extended cooldown after repeated /about redirects escalate an account to "
+            "manual_verification_required."
+        ),
+    )
+    about_escalation_threshold: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Consecutive /about or auth_required failures before escalating a profile to "
+            "manual_verification_required."
+        ),
+    )
+    upload_drift_cooldown_s: float = Field(
+        default=300.0,
+        ge=0.0,
+        description=(
+            "Cooldown applied only to the 'upload' capability after an upload-menu "
+            "UiSelectorDriftError, leaving text-only generation runnable on that account."
+        ),
+    )
     transient_cooldown_s: float = Field(
         default=30.0,
         ge=0.0,

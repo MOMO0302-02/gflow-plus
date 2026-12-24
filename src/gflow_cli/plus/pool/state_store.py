@@ -50,8 +50,11 @@ CREATE TABLE IF NOT EXISTS plus_account_state (
     profile TEXT PRIMARY KEY,
     credits INTEGER,
     credits_checked_at REAL,
+    credits_attempt_at REAL,
     cooldown_until REAL,
     cooldown_reason TEXT,
+    capability_cooldowns_json TEXT NOT NULL DEFAULT '{}',
+    about_streak INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     last_used_at REAL,
     disabled INTEGER NOT NULL DEFAULT 0,
@@ -280,25 +283,32 @@ class _JobStatusOps(_StoreBase):
         deduct_credits: int | None = None,
         sticky_project_id: str | None = None,
         skipped_existing: bool = False,
+        clear_capability: str | None = None,
     ) -> None:
         """Atomically record a profile success without clobbering an active cooldown."""
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
-                "SELECT credits, cooldown_until, sticky_project_id, sticky_project_uses "
+                "SELECT credits, cooldown_until, sticky_project_id, sticky_project_uses, "
+                "capability_cooldowns_json "
                 "FROM plus_account_state WHERE profile = ?",
                 (profile,),
             ).fetchone()
             updated_credits: int | None = None
-            updated_checked_at: float | None = None
+            updated_cap_json: str | None = None
             clear_cd = True
             sticky_uses: int | None = None
             if row is not None:
                 if deduct_credits is not None and isinstance(row["credits"], int):
+                    # Local deduction estimates spend; never advance credits_checked_at so
+                    # stale cached balances still refresh once credit_cache_ttl_s expires.
                     updated_credits = max(0, row["credits"] - max(0, deduct_credits))
-                    updated_checked_at = now
                 cd_until = row["cooldown_until"]
                 clear_cd = cd_until is None or float(cd_until) <= now
+                if clear_capability:
+                    updated_cap_json = _remove_capability_cooldown_json(
+                        row["capability_cooldowns_json"], clear_capability, now=now
+                    )
                 if sticky_project_id:
                     prev_pid = row["sticky_project_id"]
                     prev_uses = int(row["sticky_project_uses"] or 0)
@@ -312,10 +322,11 @@ class _JobStatusOps(_StoreBase):
                 con,
                 profile=profile,
                 credits=updated_credits,
-                credits_checked_at=updated_checked_at,
                 last_used_at=now,
                 last_error="",
                 clear_cooldown=clear_cd,
+                capability_cooldowns_json=updated_cap_json,
+                about_streak=0 if not skipped_existing else None,
                 sticky_project_id=sticky_project_id,
                 sticky_project_updated_at=now if sticky_project_id else None,
                 sticky_project_uses=sticky_uses,
@@ -468,25 +479,24 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 con.execute(
                     "ALTER TABLE plus_jobs ADD COLUMN skip_if_exists INTEGER NOT NULL DEFAULT 1"
                 )
-            acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_account_state)")}
-            if "disabled" not in acc_cols:
-                con.execute(
-                    "ALTER TABLE plus_account_state ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"
-                )
-            if "proxy" not in acc_cols:
-                con.execute("ALTER TABLE plus_account_state ADD COLUMN proxy TEXT")
-            if "sticky_project_id" not in acc_cols:
-                con.execute("ALTER TABLE plus_account_state ADD COLUMN sticky_project_id TEXT")
-            if "sticky_project_updated_at" not in acc_cols:
-                con.execute(
-                    "ALTER TABLE plus_account_state ADD COLUMN sticky_project_updated_at REAL"
-                )
-            if "sticky_project_uses" not in acc_cols:
-                con.execute(
-                    "ALTER TABLE plus_account_state ADD COLUMN "
-                    "sticky_project_uses INTEGER NOT NULL DEFAULT 0"
-                )
+            self._upgrade_account_columns(con)
             self._upgrade_egress_columns(con)
+
+    @staticmethod
+    def _upgrade_account_columns(con: sqlite3.Connection) -> None:
+        acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_account_state)")}
+        for column, decl in (
+            ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("proxy", "TEXT"),
+            ("sticky_project_id", "TEXT"),
+            ("sticky_project_updated_at", "REAL"),
+            ("sticky_project_uses", "INTEGER NOT NULL DEFAULT 0"),
+            ("credits_attempt_at", "REAL"),
+            ("capability_cooldowns_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("about_streak", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in acc_cols:
+                con.execute(f"ALTER TABLE plus_account_state ADD COLUMN {column} {decl}")
 
     @staticmethod
     def _upgrade_egress_columns(con: sqlite3.Connection) -> None:
@@ -534,8 +544,12 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         *,
         credits: int | None = None,
         credits_checked_at: float | None = None,
+        credits_attempt_at: float | None = None,
         cooldown_until: float | None = None,
         cooldown_reason: str | None = None,
+        capability_cooldowns_json: str | None = None,
+        clear_capability_cooldowns: bool = False,
+        about_streak: int | None = None,
         last_error: str | None = None,
         last_used_at: float | None = None,
         clear_cooldown: bool = False,
@@ -553,8 +567,12 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 profile=profile,
                 credits=credits,
                 credits_checked_at=credits_checked_at,
+                credits_attempt_at=credits_attempt_at,
                 cooldown_until=cooldown_until,
                 cooldown_reason=cooldown_reason,
+                capability_cooldowns_json=capability_cooldowns_json,
+                clear_capability_cooldowns=clear_capability_cooldowns,
+                about_streak=about_streak,
                 last_error=last_error,
                 last_used_at=last_used_at,
                 clear_cooldown=clear_cooldown,
@@ -571,8 +589,10 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         """Clear cooldowns across every stored profile and egress group."""
         with self._connect() as con:
             cur = con.execute(
-                "UPDATE plus_account_state SET cooldown_until = NULL, cooldown_reason = NULL "
-                "WHERE cooldown_until IS NOT NULL OR cooldown_reason IS NOT NULL"
+                "UPDATE plus_account_state SET cooldown_until = NULL, cooldown_reason = NULL, "
+                "capability_cooldowns_json = '{}', about_streak = 0 "
+                "WHERE cooldown_until IS NOT NULL OR cooldown_reason IS NOT NULL "
+                "OR capability_cooldowns_json != '{}' OR about_streak != 0"
             )
             con.execute(
                 "UPDATE plus_egress_state "
@@ -982,14 +1002,40 @@ def _job_to_insert_row(job: PoolJob, now: str) -> tuple[Any, ...]:
     )
 
 
+def _remove_capability_cooldown_json(raw: object, capability: str, *, now: float) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return "{}"
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return "{}"
+    if not isinstance(parsed, dict):
+        return "{}"
+    kept: dict[str, dict[str, Any]] = {}
+    for key, entry in cast("dict[str, Any]", parsed).items():
+        if key == capability or not isinstance(entry, dict):
+            continue
+        until = cast("dict[str, Any]", entry).get("until")
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and float(until) > now:
+            kept[str(key)] = {
+                "until": float(until),
+                "reason": str(cast("dict[str, Any]", entry).get("reason") or ""),
+            }
+    return json.dumps(kept, separators=(",", ":"))
+
+
 def _upsert_account_row_in_tx(
     con: sqlite3.Connection,
     *,
     profile: str,
     credits: int | None = None,
     credits_checked_at: float | None = None,
+    credits_attempt_at: float | None = None,
     cooldown_until: float | None = None,
     cooldown_reason: str | None = None,
+    capability_cooldowns_json: str | None = None,
+    clear_capability_cooldowns: bool = False,
+    about_streak: int | None = None,
     last_error: str | None = None,
     last_used_at: float | None = None,
     clear_cooldown: bool = False,
@@ -1006,20 +1052,32 @@ def _upsert_account_row_in_tx(
     proj_val = None if clear_sticky_project else sticky_project_id
     proj_ts_val = None if clear_sticky_project else sticky_project_updated_at
     proj_uses_val = 0 if clear_sticky_project else sticky_project_uses
+    clear_caps = clear_cooldown or clear_capability_cooldowns
+    cap_val = "{}" if clear_caps else capability_cooldowns_json
+    streak_val = 0 if clear_cooldown else about_streak
     con.execute(
         """
         INSERT INTO plus_account_state (
-            profile, credits, credits_checked_at, cooldown_until,
-            cooldown_reason, last_error, last_used_at, disabled, proxy,
+            profile, credits, credits_checked_at, credits_attempt_at,
+            cooldown_until, cooldown_reason, capability_cooldowns_json,
+            about_streak, last_error, last_used_at, disabled, proxy,
             sticky_project_id, sticky_project_updated_at, sticky_project_uses
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, COALESCE(?, 0))
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0),
+            ?, ?, COALESCE(?, 0), ?, ?, ?, COALESCE(?, 0)
+        )
         ON CONFLICT(profile) DO UPDATE SET
             credits = COALESCE(excluded.credits, credits),
             credits_checked_at = COALESCE(excluded.credits_checked_at, credits_checked_at),
+            credits_attempt_at = COALESCE(excluded.credits_attempt_at, credits_attempt_at),
             cooldown_until = CASE WHEN ? THEN NULL
                 ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
             cooldown_reason = CASE WHEN ? THEN NULL
                 ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
+            capability_cooldowns_json = CASE WHEN ? THEN '{}'
+                ELSE COALESCE(?, capability_cooldowns_json) END,
+            about_streak = CASE WHEN ? THEN 0
+                ELSE COALESCE(?, about_streak) END,
             last_error = COALESCE(excluded.last_error, last_error),
             last_used_at = COALESCE(excluded.last_used_at, last_used_at),
             disabled = COALESCE(?, disabled),
@@ -1038,8 +1096,11 @@ def _upsert_account_row_in_tx(
             profile,
             credits,
             credits_checked_at,
+            credits_attempt_at,
             None if clear_cooldown else cooldown_until,
             None if clear_cooldown else cooldown_reason,
+            cap_val,
+            streak_val,
             last_error,
             last_used_at,
             disabled_val,
@@ -1049,6 +1110,10 @@ def _upsert_account_row_in_tx(
             proj_uses_val,
             clear_cooldown,
             clear_cooldown,
+            clear_caps,
+            cap_val,
+            clear_cooldown,
+            streak_val,
             disabled_val,
             clear_proxy,
             clear_sticky_project,

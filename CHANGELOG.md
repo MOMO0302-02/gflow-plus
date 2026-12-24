@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-24
+
+### 中文更新说明
+
+#### 余额可信度、并发预算预留与账号状态机（P0）
+- **停止本地扣费与读取失败伪造刷新时间**：`state_store.apply_account_success_tx` 仍会按预估积分本地扣减，但不再推进 `credits_checked_at`；`scheduler._cool_down_after_read_failure` 仅写入新增字段 `credits_attempt_at`，确保过期余额缓存始终可见且能按 TTL 刷新。
+- **区分可用余额与停用账号缓存**：`health_report()` 的 `total_credits` 不再计入停用账号，新增 `usable_credits`（仅统计健康且缓存未过期账号减去在途预留）、`disabled_cached_credits` 以及 `AccountHealth` 上的 `credits_age_s`、`credits_stale`、`reserved_credits`、`available_credits`。
+- **在途视频预算预留与偏好号余额检查**：`reserve_lane` / `release_lane` 新增 `reserve_credits` 跟踪并发在途预算，防止同一低余额账号被并发视频任务超额分配；`pick_profile` 在返回 `preferred` 之前校验余额，`pin_preferred=False` 时自动切到有余额账号。
+- **`/about` 二次升级与手动核验保护**：从 `_COOLDOWNS_A_READ_CLEARS` 移除 `"auth_required"`，普通余额读取不再清除编辑器 `/about` 冷却；新增 `about_streak` 计数，连续触发 `/about` 达到 `about_escalation_threshold`（默认 2）自动升级为 `manual_verification_required`（`manual_verification_cooldown_s`，默认 6 小时），仅在真实生成成功后清零 `about_streak`。
+- **上传能力粒度冷却**：上传菜单相关的 `UiSelectorDriftError` 仅冷却 `"upload"` 能力（`upload_drift_cooldown_s`，默认 5 分钟），不影响同一账号继续执行 `t2i`/`t2v` 纯文本任务；上传成功后自动清除该能力冷却。
+
+#### 单图快速失败、付费崩溃保护与严格孤儿匹配（P0）
+- **移植单图错误行快速失败（`#2168`）**：新增 `src/gflow_cli/api/transports/_mc_error_watch.py` 并接入 `SubmitObserveMixin.submit_images_and_observe`（仅限 `request.count == 1` 且 `body_lost` 未触发时），在不缩短 `IMAGE_REPLY_BUDGET_S = 180.0` 的前提下提前结束已显示错误行的请求（保留 `exit 9`、`charged=maybe`、`reconcile` 语义）。
+- **扩大崩溃保护范围**：`recover_orphans()` 与 `_finished()` 对所有可能扣费的运行中任务（`video`、`extend`、视频放大及 4k/8k/未指明规格的图片放大）标记 `indeterminate` 与 `may_have_spent=True`，避免崩溃重启重复扣费；2k 免费图片放大与普通图片仍可自动重启。
+- **收紧孤儿队列匹配**：`media_recovery.lookup_orphan_queue_handles` 保留 `task_id` 精确匹配，对 `output_file` 与时间窗口内 `prompt` 存在多条歧义候选时直接拒绝猜测并记录告警。
+
+#### 可观测性、批次预检、多窗口风控与上游边界（P1/P2）
+- **真实吞吐与耗时浪费统计**：`progress.py` 排除 `recovered=1` 避免恢复下载虚增生成速度，新增 `effective_succeeded`、`skipped_existing`、`recovered`、`first_try_success_rate`、`attempt_waste`。
+- **批次预检与多窗口风险**：`submit_batch` 返回 `preflight` 健康/能力/预算摘要并支持 `require_healthy=True` 在无健康账号时整批快速拒收（503）；`health_report` 新增只读 `risk_windows`（1h/24h 拒绝率与跨账号异常标记）。
+- **内部适配器与上游差异分类器**：新增 `src/gflow_cli/plus/pool/flow_adapter.py`、`docs/plus/UPSTREAM_PATCH_BOUNDARY.md`、`scripts/dev/classify_upstream_diff.py` 以及契约测试 `tests/plus/test_flow_adapter_contract.py`。
+
+### English Release Notes
+
+#### Credit Trust, In-Flight Reservation & Account State Machine (P0)
+- **Stop advancing `credits_checked_at` on local deduction or read failure**: `apply_account_success_tx` keeps local spend deduction without resetting `credits_checked_at`; `_cool_down_after_read_failure` records `credits_attempt_at` only so stale balances remain visibly stale.
+- **Exclude disabled accounts from usable credit totals**: `health_report()` excludes disabled profiles from `total_credits` and exposes `usable_credits` (fresh healthy balances minus in-flight reservations) and `disabled_cached_credits`, plus per-account `credits_age_s`, `credits_stale`, `reserved_credits`, and `available_credits`.
+- **In-flight credit reservation & preferred-profile credit checks**: `reserve_lane`/`release_lane` track `reserved_credits` across concurrent video/extend jobs; `pick_profile` verifies required credits before returning `preferred` and fails over when `pin_preferred=False`.
+- **`/about` escalation & auth cooldown separation**: removed `"auth_required"` from `_COOLDOWNS_A_READ_CLEARS`; repeated `/about` failures (`about_streak >= about_escalation_threshold`, default `2`) escalate to `manual_verification_required` (`manual_verification_cooldown_s`, default `6h`), cleared only after real editor success or explicit cooldown reset.
+- **Upload capability cooldown**: upload-menu `UiSelectorDriftError` cools only the `"upload"` capability (`upload_drift_cooldown_s`, default `5m`), keeping text-only `t2i`/`t2v` runnable on the same account.
+
+#### Fast-Fail Single-Image Watch, Paid Crash Safety & Strict Orphan Matching (P0)
+- **Agent composer error-row watch (`#2168`)**: added `src/gflow_cli/api/transports/_mc_error_watch.py` and wired it into `submit_images_and_observe` for single-image submits when `body_lost` has not fired, keeping `IMAGE_REPLY_BUDGET_S = 180.0` intact.
+- **Broader paid-job orphan protection**: `recover_orphans()` and `_finished()` mark running `video`, `extend`, video upscales, and non-2k/unspecified image upscales `indeterminate` (`may_have_spent=True`).
+- **Ambiguity-safe orphan lookup**: `lookup_orphan_queue_handles` refuses ambiguous duplicate-prompt / multi-match candidates while preserving exact `task_id` matching.
+
+#### Observability, Batch Pre-Flight, Risk Windows & Adapter Boundary (P1/P2)
+- **Effective throughput & waste metrics**: `progress.py` excludes `recovered` results from generation throughput and adds `effective_succeeded`, `skipped_existing`, `recovered`, `first_try_success_rate`, and `attempt_waste`.
+- **Batch pre-flight & risk windows**: `submit_batch` returns a `preflight` summary and supports `require_healthy=True` (503 refusal when no healthy profile exists); `health_report` adds read-only 1h/24h `risk_windows` and `cross_account_incident`.
+- **Adapter boundary & upstream diff classifier**: added `src/gflow_cli/plus/pool/flow_adapter.py`, `docs/plus/UPSTREAM_PATCH_BOUNDARY.md`, `scripts/dev/classify_upstream_diff.py`, and `tests/plus/test_flow_adapter_contract.py`.
+
 ## [1.15.0] - 2026-12-24
 
 ### 中文更新说明

@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from gflow_cli.plus.pool._health_metrics import AUTH_BLOCK_REASONS
 from gflow_cli.plus.pool.models import JobKind
 
 
@@ -159,7 +160,7 @@ def probe_scheduler_availability(
     any_eligible = any(
         not a.disabled
         and a.cookies_present
-        and not (a.cooldown_reason == "auth_required" and (a.cooldown_until or 0.0) > now)
+        and not (a.cooldown_reason in AUTH_BLOCK_REASONS and (a.cooldown_until or 0.0) > now)
         for a in accounts
     )
     has_free = any(

@@ -61,6 +61,7 @@ from gflow_cli.api.transports._mc_common import (
     request_body,
     url_rpcids,
 )
+from gflow_cli.api.transports._mc_error_watch import watch_composer_error
 from gflow_cli.api.transports._mc_mention import MentionMixin
 from gflow_cli.api.transports._mc_page_guards import insert_prompt_text
 from gflow_cli.api.transports._mc_refusal import _submit_refusal
@@ -993,26 +994,29 @@ class SubmitObserveMixin(MentionMixin):
             await self._await_submit_enabled(
                 page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
             )
-            await self._click_submit(page, submit, before_click=before_click)
-            if baseline is not None:
-                grid_task = asyncio.create_task(
-                    _watch_async_image_grid(
-                        page=page,
-                        request=request,
-                        baseline=baseline,
-                        exclude_media_ids=exclude_media_ids,
-                        result=result,
-                        route_error=route_error,
-                        body_lost=body_lost,
-                        ogiz0b_seen=ogiz0b_seen,
-                        async_activity=async_activity,
+            async with watch_composer_error(
+                page, watch=request.count == 1, lost=body_lost.done
+            ) as composer_err:
+                await self._click_submit(page, submit, before_click=before_click)
+                if baseline is not None:
+                    grid_task = asyncio.create_task(
+                        _watch_async_image_grid(
+                            page=page,
+                            request=request,
+                            baseline=baseline,
+                            exclude_media_ids=exclude_media_ids,
+                            result=result,
+                            route_error=route_error,
+                            body_lost=body_lost,
+                            ogiz0b_seen=ogiz0b_seen,
+                            async_activity=async_activity,
+                        )
                     )
+                done, _ = await asyncio.wait(
+                    {result, route_error, body_lost, composer_err},
+                    timeout=IMAGE_REPLY_BUDGET_S,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            done, _ = await asyncio.wait(
-                {result, route_error, body_lost},
-                timeout=IMAGE_REPLY_BUDGET_S,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
             return await _resolve_image_observe_outcome(
                 page=page,
                 request=request,
@@ -1020,6 +1024,7 @@ class SubmitObserveMixin(MentionMixin):
                 result=result,
                 route_error=route_error,
                 body_lost=body_lost,
+                composer_err=composer_err,
                 unguarded_problem=unguarded_problem,
                 baseline=baseline,
                 exclude_media_ids=exclude_media_ids,
@@ -1313,6 +1318,7 @@ async def _resolve_image_observe_outcome(
     result: asyncio.Future[list[GeneratedImage]],
     route_error: asyncio.Future[WireFormatError],
     body_lost: asyncio.Future[None],
+    composer_err: asyncio.Future[TransportTimeoutError] | None = None,
     unguarded_problem: list[WireFormatError],
     baseline: set[str] | None,
     exclude_media_ids: Collection[str],
@@ -1325,6 +1331,8 @@ async def _resolve_image_observe_outcome(
         effective_baseline = None if baseline is None else {*baseline, *exclude_media_ids}
         return await _recover_images(page, request, effective_baseline)
     if result not in done:
+        if composer_err is not None and composer_err.done():
+            raise composer_err.result()
         raise _outcome_unknown(
             f"migrated host: no {IMAGE_SUBMIT_RPC} image result within "
             f"{IMAGE_REPLY_BUDGET_S:.0f}s of clicking submit"

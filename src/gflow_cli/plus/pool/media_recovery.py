@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,6 +34,7 @@ from gflow_cli.errors import (
     WireFormatError,
 )
 from gflow_cli.paths import correct_image_extension, validate_job_id
+from gflow_cli.plus.pool import flow_adapter
 from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
 from gflow_cli.plus.pool.models import PoolJob
 from gflow_cli.plus.pool.state_store import open_readonly_sqlite
@@ -78,15 +80,77 @@ def _extract_handles_from_row(row: sqlite3.Row) -> tuple[str | None, str | None]
     return media_id, project_id
 
 
-def _row_matches_job(row: sqlite3.Row, job: PoolJob) -> bool:
-    pl = _parse_json_dict(row["payload_json"])
-    if not pl:
-        return False
-    job_out = job.payload.get("output_file")
-    if job_out and pl.get("output_file") == job_out:
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _row_within_job_window(row: sqlite3.Row, job: PoolJob) -> bool:
+    job_start = _parse_iso_utc(job.created_at)
+    job_end = _parse_iso_utc(job.updated_at) or job_start
+    row_ts = _parse_iso_utc(row["created_at"]) or _parse_iso_utc(row["updated_at"])
+    if job_start is None or job_end is None or row_ts is None:
         return True
+    return (job_start - timedelta(seconds=60)) <= row_ts <= (job_end + timedelta(seconds=1800))
+
+
+def _unique_handles(rows: list[sqlite3.Row]) -> tuple[str | None, str | None] | None:
+    handles: list[tuple[str | None, str | None]] = []
+    for row in rows:
+        mid, pid = _extract_handles_from_row(row)
+        if mid or pid:
+            handles.append((mid, pid))
+    if not handles:
+        return None
+    distinct = set(handles)
+    if len(distinct) == 1:
+        return handles[0]
+    return ("", "")  # sentinel meaning ambiguous
+
+
+def _match_orphan_rows(rows: list[sqlite3.Row], job: PoolJob) -> tuple[str | None, str | None]:
+    job_out = job.payload.get("output_file")
+    if job_out:
+        out_matches = [
+            row
+            for row in rows
+            if _parse_json_dict(row["payload_json"]).get("output_file") == job_out
+        ]
+        resolved_out = _unique_handles(out_matches)
+        if resolved_out == ("", ""):
+            log.warning(
+                "plus.media_recovery.ambiguous_orphan_match",
+                job_id=job.job_id,
+                reason="multiple_output_file_matches",
+            )
+            return None, None
+        if resolved_out is not None:
+            return resolved_out
+
     job_prompt = job.payload.get("prompt")
-    return bool(job_prompt and pl.get("prompt") == job_prompt)
+    if not job_prompt:
+        return None, None
+    prompt_matches = [
+        row
+        for row in rows
+        if _parse_json_dict(row["payload_json"]).get("prompt") == job_prompt
+        and _row_within_job_window(row, job)
+    ]
+    resolved_prompt = _unique_handles(prompt_matches)
+    if resolved_prompt == ("", ""):
+        log.warning(
+            "plus.media_recovery.ambiguous_orphan_match",
+            job_id=job.job_id,
+            reason="multiple_prompt_matches",
+            candidates=len(prompt_matches),
+        )
+        return None, None
+    return resolved_prompt if resolved_prompt is not None else (None, None)
 
 
 def lookup_orphan_queue_handles(
@@ -94,7 +158,10 @@ def lookup_orphan_queue_handles(
     *,
     db_path: Path | None = None,
 ) -> tuple[str | None, str | None]:
-    """Read-only lookup of ``(media_id, project_id)`` from ``gflow.db`` ``generation_queue``."""
+    """Read-only lookup of ``(media_id, project_id)`` from ``gflow.db`` ``generation_queue``.
+
+    Refuses ambiguous duplicate-prompt matches so an unrelated paid clip is never claimed.
+    """
     settings = get_settings()
     resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
     if not resolved_db.is_file():
@@ -115,24 +182,18 @@ def lookup_orphan_queue_handles(
         if not job.assigned_profile:
             return None, None
         rows = con.execute(
-            "SELECT flow_media_id, checkpoint_json, payload_json "
+            "SELECT flow_media_id, checkpoint_json, payload_json, created_at, updated_at "
             "FROM generation_queue "
             "WHERE profile_name = ? AND task_type = ? "
             "AND status IN ('processing', 'indeterminate', 'completed', 'failed') "
-            "ORDER BY updated_at DESC LIMIT 10",
+            "ORDER BY updated_at DESC LIMIT 25",
             (job.assigned_profile, job.task_type),
         ).fetchall()
     except sqlite3.Error:
         return None, None
     finally:
         con.close()
-
-    for row in rows:
-        if _row_matches_job(row, job):
-            mid, pid = _extract_handles_from_row(row)
-            if mid or pid:
-                return mid, pid
-    return None, None
+    return _match_orphan_rows(rows, job)
 
 
 def _settings_with_proxy(settings: Settings, proxy: str | None) -> Settings:
@@ -228,8 +289,6 @@ async def download_media_via_pool(
     scheduler: AccountPoolScheduler | None = None,
 ) -> base_recovery.DownloadedMedia:
     """Recover a video by ``media_id`` using the profile's lane lock and ``WarmBrowserPool``."""
-    from gflow_cli._cli_helpers import _make_provider_dir  # pyright: ignore[reportPrivateUsage]
-    from gflow_cli.api.transports.migrated_recover import recover_clip
     from gflow_cli.plus.pool.manager import get_pool_manager
 
     asset, resolved_profile, resolved_project = _resolve_target_for_download(
@@ -243,7 +302,7 @@ async def download_media_via_pool(
     proxy = active_scheduler.resolve_profile_proxy(resolved_profile)
     effective_settings = _settings_with_proxy(settings, proxy)
     target_dir = out_file.parent if out_file is not None else (out_dir or settings.output_dir)
-    profile_dir = _make_provider_dir(resolved_profile)
+    profile_dir = flow_adapter.make_provider_dir(resolved_profile)
 
     async with active_scheduler.lane_lock(resolved_profile):
         active_scheduler.mark_busy(resolved_profile, True)
@@ -260,7 +319,7 @@ async def download_media_via_pool(
                 ) as client,
                 _recovery_page(active_scheduler, resolved_profile, client) as page,
             ):
-                clip = await recover_clip(
+                clip = await flow_adapter.recover_video_clip(
                     page,
                     project_id=resolved_project,
                     media_id=media_id,
@@ -432,13 +491,7 @@ def _existing_local_copy(target: _RecoveryTarget) -> Path | None:
 async def _recover_image_via_pool(
     target: _RecoveryTarget, *, scheduler: AccountPoolScheduler
 ) -> tuple[Path, int]:
-    from gflow_cli._cli_helpers import _make_provider_dir  # pyright: ignore[reportPrivateUsage]
-    from gflow_cli.api.transports import agent_only_composer as agent
     from gflow_cli.api.transports._common import get_signed_media
-    from gflow_cli.api.transports._mc_common import _grid_images  # pyright: ignore[reportPrivateUsage]
-    from gflow_cli.api.transports.ui_automation import (
-        _is_allowed_download_host,  # pyright: ignore[reportPrivateUsage]
-    )
 
     if not target.project_id:
         raise DataStoreError(
@@ -456,7 +509,7 @@ async def _recover_image_via_pool(
         if target.out_file is not None
         else (target.out_dir or settings.output_dir)
     )
-    profile_dir = _make_provider_dir(target.profile)
+    profile_dir = flow_adapter.make_provider_dir(target.profile)
     async with scheduler.lane_lock(target.profile):
         scheduler.mark_busy(target.profile, True)
         try:
@@ -477,7 +530,7 @@ async def _recover_image_via_pool(
                     wait_until="domcontentloaded",
                     timeout=90_000,
                 )
-                grid = (await _grid_images(page)) or {}
+                grid = (await flow_adapter.read_grid_images(page)) or {}
                 raw_src = grid.get(target.media_id)
                 if not raw_src:
                     raise WireFormatError(
@@ -487,8 +540,8 @@ async def _recover_image_via_pool(
                         ),
                         route="plus.recover_media",
                     )
-                url = agent._full_size_src(raw_src)  # pyright: ignore[reportPrivateUsage]
-                if not _is_allowed_download_host(url):
+                url = flow_adapter.full_size_image_src(raw_src)
+                if not flow_adapter.is_allowed_download_host(url):
                     raise WireFormatError(
                         detail="Refusing to download image from non-Google host.",
                         route="plus.recover_media",

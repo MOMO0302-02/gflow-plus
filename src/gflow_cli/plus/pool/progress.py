@@ -176,6 +176,7 @@ def _query_profile_metrics(
         WHERE status = 'succeeded'
           AND updated_at >= ?
           AND COALESCE(json_extract(result_json, '$.skipped_existing'), 0) = 0
+          AND COALESCE(json_extract(result_json, '$.recovered'), 0) = 0
           AND ({where_sql})
         GROUP BY profile
         ORDER BY s15 DESC, s60 DESC, profile ASC
@@ -191,6 +192,7 @@ def _query_profile_metrics(
         WHERE status = 'succeeded'
           AND updated_at >= ?
           AND COALESCE(json_extract(result_json, '$.skipped_existing'), 0) = 0
+          AND COALESCE(json_extract(result_json, '$.recovered'), 0) = 0
           AND ({where_sql})
         ORDER BY updated_at DESC
         LIMIT ?
@@ -261,6 +263,114 @@ def _query_running_jobs(
     return running
 
 
+def _is_synthetic_result(raw_res: object) -> bool:
+    if not isinstance(raw_res, str) or not raw_res.strip():
+        return False
+    try:
+        res_obj = json.loads(raw_res)
+    except ValueError:
+        return False
+    if not isinstance(res_obj, dict):
+        return False
+    res_dict = cast("dict[str, Any]", res_obj)
+    return bool(res_dict.get("skipped_existing") or res_dict.get("recovered"))
+
+
+def _sum_attempt_durations(att_list: list[Any]) -> tuple[float, float]:
+    ok_s = 0.0
+    fail_s = 0.0
+    for entry in att_list:
+        if not isinstance(entry, dict):
+            continue
+        att = cast("dict[str, Any]", entry)
+        started = _parse_iso(att.get("started_at"))
+        finished = _parse_iso(att.get("finished_at"))
+        if started is None or finished is None or finished < started:
+            continue
+        dur = (finished - started).total_seconds()
+        if att.get("status") == "succeeded":
+            ok_s += dur
+        else:
+            fail_s += dur
+    return ok_s, fail_s
+
+
+def _parse_attempt_list(raw_attempts: object) -> list[Any]:
+    if not isinstance(raw_attempts, str) or not raw_attempts.strip():
+        return []
+    try:
+        parsed = json.loads(raw_attempts)
+    except ValueError:
+        return []
+    return cast("list[Any]", parsed) if isinstance(parsed, list) else []
+
+
+def _query_quality_metrics(
+    con: sqlite3.Connection, where_sql: str, params: list[Any]
+) -> dict[str, Any]:
+    """Compute effective throughput counts, first-try rate, and attempt time waste."""
+    row = con.execute(
+        f"""
+        SELECT
+            SUM(CASE WHEN COALESCE(json_extract(result_json, '$.skipped_existing'), 0) = 0
+                      AND COALESCE(json_extract(result_json, '$.recovered'), 0) = 0
+                     THEN 1 ELSE 0 END) AS effective_succeeded,
+            SUM(CASE WHEN COALESCE(json_extract(result_json, '$.skipped_existing'), 0) = 1
+                     THEN 1 ELSE 0 END) AS skipped_existing,
+            SUM(CASE WHEN COALESCE(json_extract(result_json, '$.recovered'), 0) = 1
+                     THEN 1 ELSE 0 END) AS recovered
+        FROM plus_jobs
+        WHERE status = 'succeeded' AND ({where_sql})
+        """,  # noqa: S608
+        tuple(params),
+    ).fetchone()
+    effective_succeeded = int(row["effective_succeeded"] or 0) if row is not None else 0
+    skipped_existing = int(row["skipped_existing"] or 0) if row is not None else 0
+    recovered = int(row["recovered"] or 0) if row is not None else 0
+
+    sample_rows = con.execute(
+        f"""
+        SELECT status, result_json, attempts_json
+        FROM plus_jobs
+        WHERE ({where_sql})
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,  # noqa: S608
+        (*params, _MAX_DURATION_SAMPLE),
+    ).fetchall()
+    first_try_hits = 0
+    effective_sample = 0
+    succeeded_exec_s = 0.0
+    failed_exec_s = 0.0
+    for sr in sample_rows:
+        att_list = _parse_attempt_list(sr["attempts_json"])
+        if not att_list:
+            continue
+        if str(sr["status"]) == "succeeded" and not _is_synthetic_result(sr["result_json"]):
+            effective_sample += 1
+            if len(att_list) == 1:
+                first_try_hits += 1
+        ok_s, fail_s = _sum_attempt_durations(att_list)
+        succeeded_exec_s += ok_s
+        failed_exec_s += fail_s
+    total_exec_s = succeeded_exec_s + failed_exec_s
+    return {
+        "effective_succeeded": effective_succeeded,
+        "skipped_existing": skipped_existing,
+        "recovered": recovered,
+        "first_try_success_rate": (
+            round(first_try_hits / effective_sample, 4) if effective_sample > 0 else None
+        ),
+        "attempt_waste": {
+            "succeeded_exec_s": round(succeeded_exec_s, 1),
+            "failed_exec_s": round(failed_exec_s, 1),
+            "failed_exec_ratio": (
+                round(failed_exec_s / total_exec_s, 4) if total_exec_s > 0 else None
+            ),
+        },
+    }
+
+
 def _empty_progress(
     batch_id: str | None, label: str | None, since_hours: float | None = None
 ) -> dict[str, Any]:
@@ -274,6 +384,15 @@ def _empty_progress(
         "total": 0,
         "remaining": 0,
         "counts": dict.fromkeys(_ALL_STATUSES, 0),
+        "effective_succeeded": 0,
+        "skipped_existing": 0,
+        "recovered": 0,
+        "first_try_success_rate": None,
+        "attempt_waste": {
+            "succeeded_exec_s": 0.0,
+            "failed_exec_s": 0.0,
+            "failed_exec_ratio": None,
+        },
         "recent_rate_per_min": 0.0,
         "succeeded_15m": 0,
         "succeeded_60m": 0,
@@ -308,6 +427,7 @@ def build_progress_report(
     try:
         con.row_factory = sqlite3.Row
         counts = _query_counts(con, where_sql, params)
+        quality = _query_quality_metrics(con, where_sql, params)
         top_failures = _query_top_failures(con, where_sql, params)
         profiles = _query_profile_metrics(con, where_sql, params, cut_15m=cut_15m, cut_60m=cut_60m)
         running_jobs = _query_running_jobs(
@@ -341,6 +461,7 @@ def build_progress_report(
         "total": total,
         "remaining": remaining,
         "counts": counts,
+        **quality,
         "recent_rate_per_min": round(recent_rate, 2),
         "succeeded_15m": s15,
         "succeeded_60m": s60,
