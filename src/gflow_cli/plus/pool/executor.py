@@ -156,6 +156,30 @@ def lookup_media_owner(
     return profile_name, project_id
 
 
+def _query_media_local_paths(
+    con: sqlite3.Connection,
+    media_id: str,
+    *,
+    exclude_superseded: bool = False,
+) -> list[str]:
+    """2-step lookup on ``gflow.db`` avoiding the full ``local_files`` join scan."""
+    asset_rows = con.execute(
+        "SELECT id FROM assets WHERE flow_media_id = ?",
+        (media_id,),
+    ).fetchall()
+    asset_ids = [row[0] for row in asset_rows if row and row[0] is not None]
+    if not asset_ids:
+        return []
+    marks = ",".join("?" * len(asset_ids))
+    superseded_clause = " AND superseded_at IS NULL" if exclude_superseded else ""
+    rows = con.execute(
+        f"SELECT path FROM local_files WHERE asset_id IN ({marks}){superseded_clause} "  # noqa: S608
+        "ORDER BY id DESC",
+        tuple(asset_ids),
+    ).fetchall()
+    return [str(row[0]) for row in rows if row and row[0]]
+
+
 def lookup_media_local_path(
     media_id: str,
     *,
@@ -166,25 +190,17 @@ def lookup_media_local_path(
     resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
     if not resolved_db.is_file():
         return None
-    con = open_readonly_sqlite(resolved_db)
+    con: sqlite3.Connection | None = None
     try:
-        rows = con.execute(
-            """
-            SELECT lf.path
-            FROM local_files lf
-            JOIN assets a ON a.id = lf.asset_id
-            WHERE a.flow_media_id = ?
-            ORDER BY lf.id DESC
-            """,
-            (media_id,),
-        ).fetchall()
-    except sqlite3.OperationalError:
+        con = open_readonly_sqlite(resolved_db)
+        paths = _query_media_local_paths(con, media_id)
+    except sqlite3.Error:
         return None
     finally:
-        con.close()
-    for row in rows:
-        raw = str(row[0]) if row and row[0] else ""
-        if raw and (candidate := Path(raw)).is_file() and candidate.stat().st_size > 0:
+        if con is not None:
+            con.close()
+    for raw in paths:
+        if (candidate := Path(raw)).is_file() and candidate.stat().st_size > 0:
             return candidate
     return None
 
@@ -1013,18 +1029,9 @@ def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
     except sqlite3.Error:
         return ()
     try:
-        rows = con.execute(
-            """
-            SELECT lf.path
-            FROM local_files lf
-            JOIN assets a ON a.id = lf.asset_id
-            WHERE a.flow_media_id = ? AND lf.superseded_at IS NULL
-            ORDER BY lf.id DESC
-            """,
-            (task.flow_media_id,),
-        ).fetchall()
+        paths = _query_media_local_paths(con, task.flow_media_id, exclude_superseded=True)
     except sqlite3.Error:
         return ()
     finally:
         con.close()
-    return tuple(str(r[0]) for r in rows if r[0])
+    return tuple(paths)

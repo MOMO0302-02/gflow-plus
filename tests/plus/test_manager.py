@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import sqlite3
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -67,34 +65,6 @@ def _make_manager(tmp_path: Path, executor: Any, **overrides: Any) -> PoolJobMan
         jitter_range=lambda _spec: (0.0, 0.0),
     )
     return PoolJobManager(scheduler=scheduler, executor=executor, settings=settings, store=store)
-
-
-@contextlib.contextmanager
-def _reuse_store_connection(store: PlusStateStore) -> Iterator[None]:
-    """Reuse one WAL connection in high-volume tests to avoid NTFS close-checkpoint stalls."""
-    con = sqlite3.connect(store.db_path, timeout=10.0)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA synchronous=NORMAL")
-    orig_connect = store._connect
-
-    @contextlib.contextmanager
-    def _pooled_connect(
-        *, init_wal: bool = False, readonly: bool = False
-    ) -> Iterator[sqlite3.Connection]:
-        if init_wal:
-            con.execute("PRAGMA journal_mode=WAL")
-        if readonly:
-            yield con
-        else:
-            with con:
-                yield con
-
-    store._connect = _pooled_connect  # type: ignore[method-assign]
-    try:
-        yield
-    finally:
-        store._connect = orig_connect  # type: ignore[method-assign]
-        con.close()
 
 
 @pytest.mark.asyncio
@@ -434,43 +404,40 @@ async def test_hundreds_of_queued_jobs_do_not_starve_event_loop(
         return ExecutionOutcome(status="succeeded", profile=profile, media_id=f"m-{profile}")
 
     manager = _make_manager(tmp_path, gated_exec)
-    with _reuse_store_connection(manager.store):
-        manager.scheduler.set_disabled("acc_b", disabled=True)
-        manager.scheduler.set_disabled("acc_c", disabled=True)
-        orig_snapshot = manager.scheduler.snapshot_health
-        snapshot_calls = 0
+    manager.scheduler.set_disabled("acc_b", disabled=True)
+    manager.scheduler.set_disabled("acc_c", disabled=True)
+    orig_snapshot = manager.scheduler.snapshot_health
+    snapshot_calls = 0
 
-        def counting_snapshot() -> Any:
-            nonlocal snapshot_calls
-            snapshot_calls += 1
-            return orig_snapshot()
+    def counting_snapshot() -> Any:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot()
 
-        manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
+    manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
 
-        submitted = await manager.submit_batch(
-            [{"kind": "image", "prompt": f"shot {i}"} for i in range(400)]
-        )
-        await asyncio.wait_for(started_first.wait(), timeout=2.0)
+    submitted = await manager.submit_batch(
+        [{"kind": "image", "prompt": f"shot {i}"} for i in range(400)]
+    )
+    await asyncio.wait_for(started_first.wait(), timeout=2.0)
 
-        # While 399 jobs wait behind the 1 busy lane, snapshot_health must be O(1) (shared monitor),
-        # NOT 399x per tick, and event-loop timers must wake on time without starvation.
-        calls_before = snapshot_calls
-        max_lag = 0.0
-        for _ in range(4):
-            t0 = time.perf_counter()
-            await asyncio.sleep(0.05)
-            max_lag = max(max_lag, time.perf_counter() - t0 - 0.05)
-        calls_during_wait = snapshot_calls - calls_before
+    # While 399 jobs wait behind the 1 busy lane, snapshot_health must be O(1) (shared monitor),
+    # NOT 399x per tick, and event-loop timers must wake on time without starvation.
+    calls_before = snapshot_calls
+    max_lag = 0.0
+    for _ in range(4):
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.05)
+        max_lag = max(max_lag, time.perf_counter() - t0 - 0.05)
+    calls_during_wait = snapshot_calls - calls_before
 
-        assert max_lag < 0.2, f"event loop starved under 399 queued jobs: lag={max_lag:.3f}s"
-        assert calls_during_wait <= 12, (
-            f"busy-polling detected: {calls_during_wait} snapshots in 200ms"
-        )
+    assert max_lag < 0.2, f"event loop starved under 399 queued jobs: lag={max_lag:.3f}s"
+    assert calls_during_wait <= 12, f"busy-polling detected: {calls_during_wait} snapshots in 200ms"
 
-        gate.set()
-        waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
-        assert waited["done"] is True
-        assert waited["counts"]["succeeded"] == 400
+    gate.set()
+    waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
+    assert waited["done"] is True
+    assert waited["counts"]["succeeded"] == 400
 
 
 @pytest.mark.asyncio
@@ -890,29 +857,28 @@ async def test_hundreds_of_jobs_holding_for_a_profile_do_not_busy_poll(
         return ExecutionOutcome(status="succeeded", profile=profile)
 
     manager = _make_manager(tmp_path, fake_exec, no_profile_hold_s=60.0)
-    with _reuse_store_connection(manager.store):
-        for name in ("acc_a", "acc_b", "acc_c"):
-            manager.scheduler.set_disabled(name, disabled=True)
-        orig_snapshot = manager.scheduler.snapshot_health
-        calls = 0
+    for name in ("acc_a", "acc_b", "acc_c"):
+        manager.scheduler.set_disabled(name, disabled=True)
+    orig_snapshot = manager.scheduler.snapshot_health
+    calls = 0
 
-        def counting_snapshot() -> Any:
-            nonlocal calls
-            calls += 1
-            return orig_snapshot()
+    def counting_snapshot() -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_snapshot()
 
-        manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
-        submitted = await manager.submit_batch(
-            [{"kind": "image", "prompt": f"shot {i}"} for i in range(150)]
-        )
-        for _ in range(200):  # every job scans the accounts once, then holds
-            if calls >= 150:
-                break
-            await asyncio.sleep(0.01)
-        before = calls
-        await asyncio.sleep(0.3)
-        assert calls - before <= 12, f"busy-polling while holding: {calls - before} snapshots"
+    manager.scheduler.snapshot_health = counting_snapshot  # type: ignore[method-assign]
+    submitted = await manager.submit_batch(
+        [{"kind": "image", "prompt": f"shot {i}"} for i in range(150)]
+    )
+    for _ in range(200):  # every job scans the accounts once, then holds
+        if calls >= 150:
+            break
+        await asyncio.sleep(0.01)
+    before = calls
+    await asyncio.sleep(0.3)
+    assert calls - before <= 12, f"busy-polling while holding: {calls - before} snapshots"
 
-        manager.scheduler.set_disabled("acc_a", disabled=False)
-        waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
-        assert waited["counts"]["succeeded"] == 150
+    manager.scheduler.set_disabled("acc_a", disabled=False)
+    waited = await manager.wait_jobs(batch_id=submitted["batch_id"], timeout_s=15.0)
+    assert waited["counts"]["succeeded"] == 150

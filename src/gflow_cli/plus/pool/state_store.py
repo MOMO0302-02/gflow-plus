@@ -6,13 +6,16 @@ and migrations are never touched.
 
 from __future__ import annotations
 
+import atexit
 import json
 import sqlite3
+import threading
+import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Self, TypeVar, cast
 
 from gflow_cli.plus.pool.models import JobKind, JobStatus, PoolJob
 
@@ -45,6 +48,9 @@ CREATE INDEX IF NOT EXISTS idx_plus_jobs_status ON plus_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_status_updated ON plus_jobs(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch_status ON plus_jobs(batch_id, status);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_label ON plus_jobs(label);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_created_at ON plus_jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_status_created ON plus_jobs(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plus_jobs_updated_at ON plus_jobs(updated_at DESC, attempts_json);
 
 CREATE TABLE IF NOT EXISTS plus_account_state (
     profile TEXT PRIMARY KEY,
@@ -107,40 +113,123 @@ def open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Conn
     return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
 
 
-@contextmanager
-def _open(
-    db_path: Path, *, init_wal: bool = False, readonly: bool = False
-) -> Generator[sqlite3.Connection]:
-    """One short-lived SQLite connection that is always closed afterwards.
+_OPEN_HOLDERS_LOCK = threading.Lock()
+_OPEN_HOLDERS: set[_ConnectionHolder] = set()
 
-    ``with sqlite3.connect(...)`` only commits; the connection lives on until GC, which
-    leaks handles in a long-running MCP server and prints a ResourceWarning wherever
-    the collector happens to run. WAL mode persists in the database header once set
-    during ``__init__``, so ordinary reads skip ``PRAGMA journal_mode=WAL`` and avoid
-    unnecessary write-lock contention.
+
+class _ConnectionHolder:
+    """Owns one persistent WAL SQLite connection without referencing ``PlusStateStore``.
+
+    Keeping the handle outside the store object lets ``weakref.finalize`` and ``atexit``
+    close connections deterministically on GC or process exit with zero reference cycles.
     """
-    con = sqlite3.connect(db_path, timeout=10.0)
-    try:
-        con.row_factory = sqlite3.Row
-        if init_wal:
-            con.execute("PRAGMA journal_mode=WAL")
-        if readonly:
-            yield con
-        else:
-            con.execute("PRAGMA synchronous=NORMAL")
-            with con:
-                yield con
-    finally:
-        con.close()
+
+    __slots__ = ("con", "db_path", "lock", "tx_depth")
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.lock = threading.RLock()
+        self.con: sqlite3.Connection | None = None
+        self.tx_depth = 0
+
+    def ensure(self, *, init_wal: bool = False) -> sqlite3.Connection:
+        with self.lock:
+            con = self.con
+            if con is None:
+                con = sqlite3.connect(
+                    self.db_path,
+                    timeout=10.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    con.row_factory = sqlite3.Row
+                    con.execute("PRAGMA synchronous=NORMAL")
+                    if init_wal:
+                        con.execute("PRAGMA journal_mode=WAL")
+                except BaseException:
+                    con.close()
+                    raise
+                self.con = con
+                with _OPEN_HOLDERS_LOCK:
+                    _OPEN_HOLDERS.add(self)
+            elif init_wal and not con.in_transaction:
+                con.execute("PRAGMA journal_mode=WAL")
+            return con
+
+    def close(self) -> None:
+        with self.lock:
+            con = self.con
+            self.con = None
+            self.tx_depth = 0
+            if con is None:
+                return
+            with _OPEN_HOLDERS_LOCK:
+                _OPEN_HOLDERS.discard(self)
+            with suppress(sqlite3.Error):
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+            with suppress(sqlite3.Error):
+                con.close()
+
+
+def _close_all_open_stores() -> None:
+    with _OPEN_HOLDERS_LOCK:
+        holders = list(_OPEN_HOLDERS)
+    for holder in holders:
+        holder.close()
+
+
+atexit.register(_close_all_open_stores)
 
 
 class _StoreBase:
     _db_path: Path
+    _conn_holder: _ConnectionHolder
+    _finalizer: weakref.finalize[[], Any]
 
+    def _init_connection_holder(self, db_path: Path) -> None:
+        holder = _ConnectionHolder(db_path)
+        self._conn_holder = holder
+        self._finalizer = weakref.finalize(self, holder.close)
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection and release OS file handles."""
+        self._conn_holder.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @contextmanager
     def _connect(
         self, *, init_wal: bool = False, readonly: bool = False
-    ) -> AbstractContextManager[sqlite3.Connection]:
-        return _open(self._db_path, init_wal=init_wal, readonly=readonly)
+    ) -> Generator[sqlite3.Connection]:
+        """Serialize access to the persistent autocommit WAL connection under ``RLock``.
+
+        ``isolation_level=None`` keeps reads in autocommit mode so every ``SELECT`` sees
+        cross-instance/cross-process WAL commits immediately and never pins a snapshot.
+        Explicit ``BEGIN IMMEDIATE`` blocks commit on clean exit and roll back on error.
+        """
+        holder = self._conn_holder
+        with holder.lock:
+            con = holder.ensure(init_wal=init_wal)
+            outermost = holder.tx_depth == 0
+            holder.tx_depth += 1
+            try:
+                yield con
+            except BaseException:
+                if outermost and holder.con is con and con.in_transaction:
+                    with suppress(sqlite3.Error):
+                        con.execute("ROLLBACK")
+                raise
+            else:
+                if outermost and holder.con is con and con.in_transaction:
+                    con.execute("ROLLBACK" if readonly else "COMMIT")
+            finally:
+                holder.tx_depth = max(0, holder.tx_depth - 1)
 
 
 class _EgressPacingOps(_StoreBase):
@@ -425,6 +514,7 @@ class _JobStatusOps(_StoreBase):
         now = utc_now_iso()
         changed = 0
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             for orig_id, new_id in replacements.items():
                 cur = con.execute(
                     "UPDATE plus_jobs SET superseded_by = ?, updated_at = ? "
@@ -503,23 +593,29 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect(init_wal=True) as con:
-            con.executescript(_SCHEMA_SQL)
-            columns = {r["name"] for r in con.execute("PRAGMA table_info(plus_jobs)")}
-            if "owner" not in columns:
-                con.execute("ALTER TABLE plus_jobs ADD COLUMN owner TEXT")
-            if "depends_on_json" not in columns:
-                con.execute(
-                    "ALTER TABLE plus_jobs ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "superseded_by" not in columns:
-                con.execute("ALTER TABLE plus_jobs ADD COLUMN superseded_by TEXT")
-            if "skip_if_exists" not in columns:
-                con.execute(
-                    "ALTER TABLE plus_jobs ADD COLUMN skip_if_exists INTEGER NOT NULL DEFAULT 1"
-                )
-            self._upgrade_account_columns(con)
-            self._upgrade_egress_columns(con)
+        self._init_connection_holder(db_path)
+        try:
+            with self._connect(init_wal=True) as con:
+                con.executescript(_SCHEMA_SQL)
+                columns = {r["name"] for r in con.execute("PRAGMA table_info(plus_jobs)")}
+                if "owner" not in columns:
+                    con.execute("ALTER TABLE plus_jobs ADD COLUMN owner TEXT")
+                if "depends_on_json" not in columns:
+                    con.execute(
+                        "ALTER TABLE plus_jobs ADD COLUMN "
+                        "depends_on_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if "superseded_by" not in columns:
+                    con.execute("ALTER TABLE plus_jobs ADD COLUMN superseded_by TEXT")
+                if "skip_if_exists" not in columns:
+                    con.execute(
+                        "ALTER TABLE plus_jobs ADD COLUMN skip_if_exists INTEGER NOT NULL DEFAULT 1"
+                    )
+                self._upgrade_account_columns(con)
+                self._upgrade_egress_columns(con)
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
     def _upgrade_account_columns(con: sqlite3.Connection) -> None:
@@ -627,6 +723,7 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
     def clear_all_cooldowns(self) -> int:
         """Clear cooldowns across every stored profile and egress group."""
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             cur = con.execute(
                 "UPDATE plus_account_state SET cooldown_until = NULL, cooldown_reason = NULL, "
                 "capability_cooldowns_json = '{}', about_streak = 0 "
@@ -726,6 +823,7 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         """Delete state rows whose profile no longer exists on disk and return their names."""
         keep = set(valid_profiles)
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             rows = con.execute("SELECT profile FROM plus_account_state").fetchall()
             stale = sorted(str(r["profile"]) for r in rows if str(r["profile"]) not in keep)
             if stale:
@@ -745,7 +843,11 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         now = utc_now_iso()
         rows = [_job_to_insert_row(job, now) for job in jobs]
         with self._connect() as con:
-            con.executemany(_INSERT_JOB_SQL, rows)
+            if len(rows) == 1:
+                con.execute(_INSERT_JOB_SQL, rows[0])
+            else:
+                con.execute("BEGIN IMMEDIATE")
+                con.executemany(_INSERT_JOB_SQL, rows)
 
     def create_job(self, job: PoolJob) -> PoolJob:
         self.create_jobs([job])

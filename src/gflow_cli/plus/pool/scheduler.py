@@ -6,7 +6,7 @@ import asyncio
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -224,6 +224,23 @@ def _match_preferred(
     return next((item.profile for item in candidates if item.profile == preferred), None)
 
 
+def _resolve_sticky_egress(
+    *,
+    enabled: bool,
+    candidates: Sequence[AccountHealth],
+    egress_states: Mapping[str, dict[str, Any]] | None,
+    in_memory: Mapping[str, str],
+    store: PlusStateStore,
+) -> Mapping[str, dict[str, Any]]:
+    if not enabled:
+        return {}
+    if egress_states is not None:
+        return egress_states
+    if all(in_memory.get(a.egress_group) for a in candidates):
+        return {}
+    return store.list_egress_states()
+
+
 class _LaneRoutingMixin:
     """Proxy resolution, egress grouping, and sticky-project routing for lanes."""
 
@@ -341,6 +358,7 @@ class _LaneScheduler(_LaneRoutingMixin):
         self._egress_last_submit: dict[str, float] = {}
         self._egress_last_finish: dict[str, float] = {}
         self._egress_last_profile: dict[str, str] = {}
+        self._last_snapshot_egress: dict[str, dict[str, Any]] | None = None
         self._used_lanes: set[str] = set()
         self._stagger_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
@@ -834,6 +852,7 @@ class AccountPoolScheduler(_LaneScheduler):
         now = self._clock()
         states = self._store.list_account_states()
         egress_states = self._store.list_egress_states()
+        self._last_snapshot_egress = egress_states
         eligible = self._eligible_profiles()
         resolved_routes: list[
             tuple[profile_store.ProfileMeta, dict[str, Any], str | None, str]
@@ -1044,8 +1063,13 @@ class AccountPoolScheduler(_LaneScheduler):
 
     def health_report(self, *, compact: bool = False) -> dict[str, Any]:
         now = self._clock()
+        self._last_snapshot_egress = None
         accounts = self.snapshot_health()
-        egress_states = self._store.list_egress_states()
+        egress_states = (
+            self._last_snapshot_egress
+            if self._last_snapshot_egress is not None
+            else self._store.list_egress_states()
+        )
         healthy_accounts = [a for a in accounts if a.healthy]
         known_credits = [a.credits for a in accounts if a.credits is not None and not a.disabled]
         usable_credits = [
@@ -1054,9 +1078,12 @@ class AccountPoolScheduler(_LaneScheduler):
             if a.credits is not None and not a.credits_stale
         ]
         disabled_cached = [a.credits for a in accounts if a.disabled and a.credits is not None]
-        egress_summary = self._build_egress_summary(accounts, egress_states, now)
-        recommended_image = self.pick_profile("image", accounts=accounts)
-        recommended_video = self.pick_profile("video", accounts=accounts)
+        recommended_image = self.pick_profile(
+            "image", accounts=accounts, egress_states=egress_states
+        )
+        recommended_video = self.pick_profile(
+            "video", accounts=accounts, egress_states=egress_states
+        )
         total_credits = sum(known_credits) if known_credits else None
         usable_total = sum(usable_credits) if usable_credits else None
         if compact:
@@ -1070,6 +1097,7 @@ class AccountPoolScheduler(_LaneScheduler):
                 warm_browsers=self._browser_pool.warm_profiles(),
                 now=now,
             )
+        egress_summary = self._build_egress_summary(accounts, egress_states, now)
         shared_single_ip = (
             len(egress_summary) == 1
             and len(accounts) > 1
@@ -1338,6 +1366,7 @@ class AccountPoolScheduler(_LaneScheduler):
         allow_busy: bool = False,
         pin_preferred: bool = False,
         accounts: Sequence[AccountHealth] | None = None,
+        egress_states: Mapping[str, dict[str, Any]] | None = None,
     ) -> str | None:
         """Select the best available profile for a job.
 
@@ -1349,7 +1378,14 @@ class AccountPoolScheduler(_LaneScheduler):
           down or runs low on credits.
         """
         now = self._clock()
-        snapshot = accounts if accounts is not None else self.snapshot_health()
+        if accounts is None:
+            self._last_snapshot_egress = None
+            snapshot = self.snapshot_health()
+            resolved_egress: Mapping[str, dict[str, Any]] | None = (
+                self._last_snapshot_egress if egress_states is None else egress_states
+            )
+        else:
+            snapshot, resolved_egress = accounts, egress_states
         candidates = [
             a
             for a in snapshot
@@ -1384,14 +1420,18 @@ class AccountPoolScheduler(_LaneScheduler):
         if not candidates:
             return None
 
-        egress_states = (
-            self._store.list_egress_states() if self._settings.sticky_profile_per_egress else {}
+        sticky_egress = _resolve_sticky_egress(
+            enabled=self._settings.sticky_profile_per_egress,
+            candidates=candidates,
+            egress_states=resolved_egress,
+            in_memory=self._egress_last_profile,
+            store=self._store,
         )
 
         def _sticky_rank(acc: AccountHealth) -> int:
             if not self._settings.sticky_profile_per_egress:
                 return 0
-            sticky = self._egress_last_profile.get(acc.egress_group) or egress_states.get(
+            sticky = self._egress_last_profile.get(acc.egress_group) or sticky_egress.get(
                 acc.egress_group, {}
             ).get("last_profile")
             if not sticky:
