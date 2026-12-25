@@ -2,60 +2,125 @@
 
 from __future__ import annotations
 
-import asyncio
+import importlib
 import json
 import os
 import re
 import sys
+import time
 import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
 import click
-import structlog
-from pydantic import ValidationError as PydanticValidationError
-from rich.console import Console
-from rich.markup import escape
-from rich.table import Table
 
-from gflow_cli import __version__, json_output, profile_store, telemetry, telemetry_upload
-from gflow_cli import auth as auth_mod
-from gflow_cli._cli_helpers import (
-    OutputFormat,
-    _handle_gflow_error,  # pyright: ignore[reportPrivateUsage]
-    command_tree,
-    help_json_path,
-    output_format_option,
-    spends_credits,
-)
-from gflow_cli.cli_audio import audio as _audio_group
-from gflow_cli.cli_cancel import cancel as _cancel_command
-from gflow_cli.cli_capabilities import capabilities as _capabilities_command
-from gflow_cli.cli_character import character as _character_group
-from gflow_cli.cli_credits import credits as _credits_group
-from gflow_cli.cli_data import data as _data_group
-from gflow_cli.cli_docs import docs as _docs_command
-from gflow_cli.cli_doctor import doctor as _doctor_command
-from gflow_cli.cli_gen import image_gen as _image_gen_command
-from gflow_cli.cli_gen import video_gen as _video_gen_command
-from gflow_cli.cli_image import image as _image_group
-from gflow_cli.cli_instructions import instructions as _instructions_group
-from gflow_cli.cli_media import media as _media_group
-from gflow_cli.cli_models import models as _models_command
-from gflow_cli.cli_movie import movie as _movie_group
-from gflow_cli.cli_project import project as _project_group
-from gflow_cli.cli_request_key import request_key as _request_key_command
-from gflow_cli.cli_run import run as _run_command
-from gflow_cli.cli_scene import scene as _scene_group
-from gflow_cli.cli_telemetry import telemetry as _telemetry_group
-from gflow_cli.cli_tools import tools as _tools_group
-from gflow_cli.cli_video import video as _video_group
-from gflow_cli.config import get_settings, warn_if_removed_gemini_key_set
-from gflow_cli.observability import DEBUG_LEVEL, configure_logging
-from gflow_cli.plus.cli_plus import plus as _plus_group
+from gflow_cli import __version__
 
-logger = structlog.get_logger(__name__)
-console = Console()
+if TYPE_CHECKING:
+    from rich.console import Console
+
+    from gflow_cli import profile_store as _profile_store_mod
+    from gflow_cli.config import LogFormat, LogLevel
+
+_CommandT = TypeVar("_CommandT", bound=click.Command)
+_LazyLoader = Callable[[], click.Command]
+_SPENDS_CREDITS_ATTR = "gflow_spends_credits"
+
+
+def _spends_credits(value: bool) -> Callable[[_CommandT], _CommandT]:
+    def mark(cmd: _CommandT) -> _CommandT:
+        setattr(cmd, _SPENDS_CREDITS_ATTR, value)
+        return cmd
+
+    return mark
+
+
+def configure_logging(log_format: LogFormat, log_level: LogLevel) -> None:
+    """Process-boundary logging hook (kept at module scope for test monkeypatching)."""
+    from gflow_cli.observability import configure_logging as _configure
+
+    _configure(log_format, log_level)
+
+
+def _console() -> Console:
+    cached = globals().get("console")
+    if cached is not None:
+        return cast("Console", cached)
+    from rich.console import Console as RichConsole
+
+    inst = RichConsole()
+    globals()["console"] = inst
+    return inst
+
+
+def _asyncio() -> Any:
+    cached = globals().get("asyncio")
+    if cached is not None:
+        return cached
+    import asyncio as _asyncio_mod
+
+    globals()["asyncio"] = _asyncio_mod
+    return _asyncio_mod
+
+
+def _profile_store() -> Any:
+    cached = globals().get("profile_store")
+    if cached is not None:
+        return cached
+    from gflow_cli import profile_store as _ps
+
+    globals()["profile_store"] = _ps
+    return _ps
+
+
+def _auth_mod() -> Any:
+    cached = globals().get("auth_mod")
+    if cached is not None:
+        return cached
+    from gflow_cli import auth as _auth
+
+    globals()["auth_mod"] = _auth
+    return _auth
+
+
+def _logger() -> Any:
+    cached = globals().get("logger")
+    if cached is not None:
+        return cached
+    import structlog
+
+    log = structlog.get_logger(__name__)
+    globals()["logger"] = log
+    return log
+
+
+def __getattr__(name: str) -> Any:
+    if name == "asyncio":
+        return _asyncio()
+    if name == "console":
+        return _console()
+    if name == "profile_store":
+        return _profile_store()
+    if name == "auth_mod":
+        return _auth_mod()
+    if name == "logger":
+        return _logger()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _escape(text: str) -> str:
+    from rich.markup import escape
+
+    return escape(text)
+
+
+def _telemetry_env_disabled() -> bool:
+    raw = os.environ.get("GFLOW_CLI_TELEMETRY")
+    if raw is not None and raw.strip().lower() not in ("1", "true", "on", ""):
+        return True
+    dnt = os.environ.get("DO_NOT_TRACK")
+    return dnt is not None and dnt.strip().lower() not in ("", "0", "false")
 
 
 def _default_marker_glyph(encoding: str | None) -> str:
@@ -88,13 +153,16 @@ def _profile_name_from_account(account: str) -> str | None:
     return slug or None
 
 
-def _render_profiles_table(profiles: list[profile_store.ProfileMeta]) -> None:
+def _render_profiles_table(profiles: list[_profile_store_mod.ProfileMeta]) -> None:
     """Pretty-print the profile inventory."""
+    con = _console()
     if not profiles:
-        console.print("[yellow]No profiles found.[/yellow]")
+        con.print("[yellow]No profiles found.[/yellow]")
         return
-    root = auth_mod.default_profile_root()
-    console.print(f"\n[bold]Profiles in[/bold] {root}\n")
+    from rich.table import Table
+
+    root = _auth_mod().default_profile_root()
+    con.print(f"\n[bold]Profiles in[/bold] {root}\n")
     marker_glyph = _default_marker_glyph(getattr(sys.stdout, "encoding", None))
     table = Table(show_header=True, header_style="bold cyan")
     table.add_column("Default", justify="center")
@@ -109,25 +177,184 @@ def _render_profiles_table(profiles: list[profile_store.ProfileMeta]) -> None:
         session = "[green]present[/green]" if p.cookies_present else "[red]missing[/red]"
         last = p.last_used_at.strftime("%Y-%m-%d %H:%M:%S") if p.last_used_at else "-"
         table.add_row(marker, p.name, account, session, last, str(p.profile_dir))
-    console.print(table)
-    console.print("\nUse [bold]gflow auth use <name>[/bold] to set the default profile.")
-    console.print(
+    con.print(table)
+    con.print("\nUse [bold]gflow auth use <name>[/bold] to set the default profile.")
+    con.print(
         "Use [bold]gflow auth login --profile <name>[/bold] to add or refresh a profile.\n",
     )
 
 
-class _RootGroup(telemetry.CountingGroup):
-    """Answers ``--help --json`` anywhere in the tree before Click's eager --help prints."""
+class _LazyCommands(dict[str, click.Command]):
+    """Dict-compatible lazy command table preserving full Click introspection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._loaders: dict[str, _LazyLoader] = {}
+        self._order: list[str] = []
+
+    def register_lazy(self, name: str, loader: _LazyLoader) -> None:
+        if name not in self._order:
+            self._order.append(name)
+        self._loaders[name] = loader
+
+    def _resolve(self, name: str) -> click.Command:
+        if super().__contains__(name):
+            return super().__getitem__(name)
+        loader = self._loaders.pop(name, None)
+        if loader is None:
+            raise KeyError(name)
+        cmd = loader()
+        super().__setitem__(name, cmd)
+        return cmd
+
+    def _materialize_all(self) -> None:
+        if not self._loaders:
+            return
+        for name in list(self._order):
+            if name in self._loaders:
+                self._resolve(name)
+        ordered = [
+            (name, super().__getitem__(name)) for name in self._order if super().__contains__(name)
+        ]
+        extra = [(k, v) for k, v in super().items() if k not in self._order]
+        super().clear()
+        for k, v in ordered + extra:
+            super().__setitem__(k, v)
+
+    def __setitem__(self, key: str, value: click.Command) -> None:
+        self._loaders.pop(key, None)
+        if key not in self._order:
+            self._order.append(key)
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        had_loader = self._loaders.pop(key, None) is not None
+        if key in self._order:
+            self._order.remove(key)
+        if super().__contains__(key):
+            super().__delitem__(key)
+        elif not had_loader:
+            raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) or (isinstance(key, str) and key in self._loaders)
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def __getitem__(self, key: str) -> click.Command:
+        return self._resolve(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if key in self._loaders:
+            return self._resolve(key)
+        return default
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._order)
+
+    def keys(self) -> Any:  # type: ignore[override]
+        return dict.fromkeys(self._order).keys()
+
+    def items(self) -> Any:  # type: ignore[override]
+        self._materialize_all()
+        return super().items()
+
+    def values(self) -> Any:  # type: ignore[override]
+        self._materialize_all()
+        return super().values()
+
+    def copy(self) -> dict[str, click.Command]:
+        self._materialize_all()
+        return super().copy()
+
+
+class _RootGroup(click.Group):
+    """Lazy root Click group supporting ``--help --json`` and telemetry counting."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        lazy = _LazyCommands()
+        for name, cmd in self.commands.items():
+            lazy[name] = cmd
+        self.commands = lazy
+
+    def register_lazy(self, name: str, loader: _LazyLoader) -> None:
+        if isinstance(self.commands, _LazyCommands):
+            self.commands.register_lazy(name, loader)
+        else:
+            self.commands[name] = loader()
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        return sorted(self.commands)
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        return self.commands.get(cmd_name)
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        # Shell completion parses resiliently; like Click's own --help, stay out of it.
-        path = None if ctx.resilient_parsing else help_json_path(self, args)
-        if path is not None:
-            tree = command_tree(self, path)
-            if tree["commands"]:  # a hidden-only prefix falls through to Click's usage error
-                json_output.emit(tree)
-                ctx.exit(0)
+        ctx.meta["telemetry_argv"] = list(args)
+        # Fast gate: --help --json can only trigger when both tokens are present.
+        if (
+            not ctx.resilient_parsing
+            and "--json" in args
+            and any(a in ("--help", "-h") or a in ctx.help_option_names for a in args)
+        ):
+            from gflow_cli import json_output
+            from gflow_cli._cli_helpers import command_tree, help_json_path
+
+            path = help_json_path(self, args)
+            if path is not None:
+                tree = command_tree(self, path)
+                if tree["commands"]:  # a hidden-only prefix falls through to Click's usage error
+                    json_output.emit(tree)
+                    ctx.exit(0)
         return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: click.Context) -> object:
+        if _telemetry_env_disabled():
+            return super().invoke(ctx)
+        from gflow_cli import telemetry
+
+        argv = ctx.meta.get("telemetry_argv", [])
+        command, flags = telemetry.leaf_and_flags(self, argv)
+        started = time.monotonic()
+        outcome = "0"
+        try:
+            return super().invoke(ctx)
+        except BaseException as exc:
+            outcome = telemetry._invocation_outcome(exc)  # pyright: ignore[reportPrivateUsage]
+            raise
+        finally:
+            telemetry._record_cli_invocation(  # pyright: ignore[reportPrivateUsage]
+                self, ctx, argv, command, flags, outcome, started
+            )
+
+
+def _load_attr(module_path: str, attr_name: str) -> click.Command:
+    mod = importlib.import_module(module_path)
+    return cast("click.Command", getattr(mod, attr_name))
+
+
+def _lazy_module_loader(module_path: str, attr_name: str) -> _LazyLoader:
+    def _load() -> click.Command:
+        return _load_attr(module_path, attr_name)
+
+    return _load
+
+
+def _load_bridged_group(
+    group_module: str,
+    group_attr: str,
+    gen_attr: str,
+) -> click.Command:
+    group = cast("click.Group", _load_attr(group_module, group_attr))
+    gen_cmd = _load_attr("gflow_cli.cli_gen", gen_attr)
+    for alias in ("generate", "gen"):  # bridge verbs (#1193), kept in cli_gen; `gen` is an alias
+        if alias not in group.commands:
+            group.add_command(gen_cmd, name=alias)
+    return group
 
 
 @click.group(cls=_RootGroup)
@@ -143,7 +370,11 @@ class _RootGroup(telemetry.CountingGroup):
 @click.pass_context
 def main(ctx: click.Context, verbose: bool, env_file: Path | None = None) -> None:
     """gflow — drive Google Flow Veo I2V from the terminal."""
-    from gflow_cli.config import set_env_file
+    import structlog
+    from pydantic import ValidationError as PydanticValidationError
+
+    from gflow_cli.config import get_settings, set_env_file, warn_if_removed_gemini_key_set
+    from gflow_cli.observability import DEBUG_LEVEL
 
     if env_file is not None:
         set_env_file(env_file)
@@ -165,12 +396,13 @@ def main(ctx: click.Context, verbose: bool, env_file: Path | None = None) -> Non
 
         first = exc.errors()[0]
         field = ".".join(str(p) for p in first.get("loc", ())) or "(unknown)"
-        console.print(
+        con = _console()
+        con.print(
             f"[red]{ConfigurationError.title}:[/red] "
             f"GFLOW_CLI_{field.upper()} — "
             f"{first.get('msg', 'invalid value').removeprefix('Value error, ')}"
         )
-        console.print("[dim]Set a valid value, or unset it to use the default.[/dim]")
+        con.print("[dim]Set a valid value, or unset it to use the default.[/dim]")
         sys.exit(11)
     configure_logging(settings.log_format, settings.log_level)
     structlog.contextvars.clear_contextvars()
@@ -202,18 +434,21 @@ def main(ctx: click.Context, verbose: bool, env_file: Path | None = None) -> Non
             fg="yellow",
         )
     if ctx.invoked_subcommand and ctx.invoked_subcommand != "telemetry":
-        notice_at_command = sys.argv[1:3]
-        if notice_at_command not in (["auth", "login"], ["mcp", "setup"]):
-            telemetry.maybe_show_notice()
-        telemetry_upload.maybe_upload()
+        if not _telemetry_env_disabled():
+            from gflow_cli import telemetry, telemetry_upload
+
+            notice_at_command = sys.argv[1:3]
+            if notice_at_command not in (["auth", "login"], ["mcp", "setup"]):
+                telemetry.maybe_show_notice()
+            telemetry_upload.maybe_upload()
     ctx.ensure_object(dict)
 
 
 # --- auth -------------------------------------------------------------------
 
 
-@spends_credits(False)
-@main.group(invoke_without_command=True)
+@_spends_credits(False)
+@click.group(name="auth", invoke_without_command=True)
 @click.pass_context
 def auth(ctx: click.Context) -> None:
     """Manage Google sessions for Flow.
@@ -223,9 +458,9 @@ def auth(ctx: click.Context) -> None:
     """
     if ctx.invoked_subcommand is not None:
         return
-    profiles = profile_store.list_profiles()
+    profiles = _profile_store().list_profiles()
     if not profiles:
-        console.print("[yellow]No profiles found.[/yellow] Launching first-time login...\n")
+        _console().print("[yellow]No profiles found.[/yellow] Launching first-time login...\n")
         ctx.invoke(auth_login)
         return
     _render_profiles_table(profiles)
@@ -233,8 +468,8 @@ def auth(ctx: click.Context) -> None:
 
 def _maybe_rename_first_profile(
     profile: str | None,
-    profiles: list[profile_store.ProfileMeta],
-) -> list[profile_store.ProfileMeta]:
+    profiles: list[_profile_store_mod.ProfileMeta],
+) -> list[_profile_store_mod.ProfileMeta]:
     """Auto-rename an opaque 'default' profile to the email local-part on first login.
 
     Only fires when no explicit ``--profile`` was given, there is exactly one
@@ -251,22 +486,24 @@ def _maybe_rename_first_profile(
     local_part = _profile_name_from_account(profiles[0].google_account)
     if not local_part or local_part == "default":
         return profiles
+    con = _console()
+    ps = _profile_store()
     try:
-        profile_store.rename_profile("default", local_part)
-        profiles = profile_store.list_profiles()
-        console.print(
+        ps.rename_profile("default", local_part)
+        profiles = ps.list_profiles()
+        con.print(
             f"[dim]Renamed profile from [bold]default[/bold] to "
             f"[bold]{local_part}[/bold] (derived from Google account).[/dim]",
         )
     except FileExistsError:
-        console.print(
+        con.print(
             f"[dim]Profile [bold]{local_part}[/bold] already exists — "
             "keeping name [bold]default[/bold].[/dim]",
         )
     return profiles
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @auth.command("login")
 @click.option(
     "--profile",
@@ -298,6 +535,7 @@ def auth_login(
     music: bool = False,
 ) -> None:
     """One-time interactive sign-in. Opens a browser window."""
+    from gflow_cli import telemetry
     from gflow_cli.errors import GFlowError, exit_code_for
 
     if music and account:
@@ -312,15 +550,17 @@ def auth_login(
         _run_music_login(name, selected_browser)
         return
 
+    con = _console()
+    ps = _profile_store()
     try:
-        pdir = asyncio.run(auth_mod.login(name, browser=selected_browser))
+        pdir = _asyncio().run(_auth_mod().login(name, browser=selected_browser))
         if account:
             from gflow_cli.errors import FlowAccountChooserError
 
-            actual_account = profile_store.read_account_file(pdir)
+            actual_account = ps.read_account_file(pdir)
             if actual_account is None or actual_account.lower() != account.strip().lower():
                 held = actual_account or "nothing recorded"
-                logger.warning(
+                _logger().warning(
                     "auth.account_assert_failed",
                     # Not the addresses: redact_sensitive_text maps every address to
                     # one constant, so those two fields were identical tokens and no
@@ -339,40 +579,41 @@ def auth_login(
     except GFlowError as e:
         # Escape: Rich silently drops an unrecognised `[...]` tag, which would
         # eat the extra out of any "install gflow-cli[extra]" hint (#813).
-        console.print(f"[red]{escape(str(e))}[/red]")
+        con.print(f"[red]{_escape(str(e))}[/red]")
         if e.remediation:
-            console.print(f"[dim]{escape(e.remediation)}[/dim]")
+            con.print(f"[dim]{_escape(e.remediation)}[/dim]")
         sys.exit(exit_code_for(e))
     except Exception as e:
-        console.print(f"[red]Unexpected error during login: {escape(str(e))}[/red]")
+        con.print(f"[red]Unexpected error during login: {_escape(str(e))}[/red]")
         sys.exit(1)
-    console.print(f"[green]Session saved.[/green] Profile dir: {pdir}")
+    con.print(f"[green]Session saved.[/green] Profile dir: {pdir}")
     telemetry.maybe_show_notice()
 
     # Auto-rename an opaque "default" profile to the email local-part on first
     # login so the profile inventory is immediately human-readable. Only fires
     # when no explicit --profile was given (profile is None), so `gflow auth
     # login --profile default` never silently renames the user's named profile.
-    profiles = profile_store.list_profiles()
+    profiles = ps.list_profiles()
     profiles = _maybe_rename_first_profile(profile, profiles)
 
     # If this was the very first profile, set it as default automatically so
     # subsequent commands work without explicit --profile / GFLOW_CLI_PROFILE.
     if len(profiles) == 1:
-        profile_store.set_default_profile(profiles[0].name)
-        console.print(f"[dim]Set [bold]{profiles[0].name}[/bold] as default profile.[/dim]")
+        ps.set_default_profile(profiles[0].name)
+        con.print(f"[dim]Set [bold]{profiles[0].name}[/bold] as default profile.[/dim]")
 
 
 def _announce_login_browser(selected_browser: str) -> None:
     """Print which browser strategy ``gflow auth login`` will launch."""
     from gflow_cli.browser_manager import is_chrome_available
 
+    con = _console()
     if selected_browser == "internal":
-        console.print("Launching internal Chromium...")
+        con.print("Launching internal Chromium...")
     elif selected_browser == "chrome":
-        console.print("Launching real Chrome...")
+        con.print("Launching real Chrome...")
     else:
-        console.print(
+        con.print(
             "Launching real Chrome..."
             if is_chrome_available()
             else "Launching internal Chromium...",
@@ -381,24 +622,26 @@ def _announce_login_browser(selected_browser: str) -> None:
 
 def _run_music_login(name: str, selected_browser: str) -> None:
     """Sign in to www.flowmusic.app in profile *name* and persist the session."""
+    from gflow_cli import telemetry
     from gflow_cli.errors import GFlowError, exit_code_for
 
-    console.print("Sign in with Google on www.flowmusic.app in the opened browser window...")
+    con = _console()
+    con.print("Sign in with Google on www.flowmusic.app in the opened browser window...")
     try:
-        pdir = asyncio.run(auth_mod.login_flow_music(name, browser=selected_browser))
+        pdir = _asyncio().run(_auth_mod().login_flow_music(name, browser=selected_browser))
     except GFlowError as e:
-        console.print(f"[red]{escape(str(e))}[/red]")
+        con.print(f"[red]{_escape(str(e))}[/red]")
         if e.remediation:
-            console.print(f"[dim]{escape(e.remediation)}[/dim]")
+            con.print(f"[dim]{_escape(e.remediation)}[/dim]")
         sys.exit(exit_code_for(e))
     except Exception as e:
-        console.print(f"[red]Unexpected error during Flow Music login: {escape(str(e))}[/red]")
+        con.print(f"[red]Unexpected error during Flow Music login: {_escape(str(e))}[/red]")
         sys.exit(1)
-    console.print(f"[green]Flow Music session saved.[/green] Profile dir: {pdir}")
+    con.print(f"[green]Flow Music session saved.[/green] Profile dir: {pdir}")
     telemetry.maybe_show_notice()
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @auth.command("status")
 @click.option("--profile", default=None)
 def auth_status(profile: str | None) -> None:
@@ -407,17 +650,22 @@ def auth_status(profile: str | None) -> None:
     Probes the Flow session endpoint with the profile's cookies (no browser,
     no credits). Exits 0 when the session is verified, 1 otherwise.
     """
-    name = profile or _resolve_or_exit()
-    s = auth_mod.status(name)
-    for k, v in s.items():
-        console.print(f"  {k}: {v}")
-    # Surface the active browser engine so a two-engine setup is debuggable.
+    from gflow_cli._cli_helpers import (
+        _handle_gflow_error,  # pyright: ignore[reportPrivateUsage]
+    )
     from gflow_cli.config import get_settings
 
-    console.print(f"  browser_engine: {get_settings().browser_engine}")
+    con = _console()
+    am = _auth_mod()
+    name = profile or _resolve_or_exit()
+    s = am.status(name)
+    for k, v in s.items():
+        con.print(f"  {k}: {v}")
+    # Surface the active browser engine so a two-engine setup is debuggable.
+    con.print(f"  browser_engine: {get_settings().browser_engine}")
 
     if not (s["exists"] and s["cookies_present"]):
-        console.print(
+        con.print(
             f"[yellow]Profile '{name}' has no session.[/yellow] "
             f"Run [bold]gflow auth login --profile {name}[/bold].",
         )
@@ -427,12 +675,12 @@ def auth_status(profile: str | None) -> None:
     # it (issue #471). Fail-closed: only a verified session exits 0.
     from gflow_cli.auth import verification
 
-    console.print("[dim]Probing Flow session (may take up to ~2 min on a slow network)...[/dim]")
+    con.print("[dim]Probing Flow session (may take up to ~2 min on a slow network)...[/dim]")
     from gflow_cli.errors import ProfileLockedError
 
     try:
-        status_result = asyncio.run(
-            verification.verify_flow_profile(auth_mod.profile_dir(name), source="status")
+        status_result = _asyncio().run(
+            verification.verify_flow_profile(am.profile_dir(name), source="status")
         )
     except ProfileLockedError as exc:
         # #1400: held by another gflow process or a Chrome window; its own hint says which.
@@ -442,41 +690,43 @@ def auth_status(profile: str | None) -> None:
             # #796: local profile state, not the network. Sending this user to
             # "check connectivity" is the wrong place to look — and it is exactly
             # the state a failed first login leaves behind (real_chrome.py:433).
-            console.print(
-                f"[yellow]{escape(str(status_result.detail))}[/yellow] "
+            con.print(
+                f"[yellow]{_escape(str(status_result.detail))}[/yellow] "
                 f"Re-run [bold]gflow auth login --browser chrome --profile {name}[/bold] "
                 "to rewrite it.",
             )
         elif status_result.outcome is verification.FlowSessionOutcome.COOKIE_STORE_UNREADABLE:
             # #796: a corrupt cookie DB on disk, not the network.
-            console.print(
-                f"[yellow]{escape(str(status_result.detail))}[/yellow] "
+            con.print(
+                f"[yellow]{_escape(str(status_result.detail))}[/yellow] "
                 "Close any Chrome window using this profile, then re-run "
                 f"[bold]gflow auth login --profile {name}[/bold].",
             )
         elif status_result.outcome is verification.FlowSessionOutcome.PROFILE_UNAVAILABLE:
             # #1400: the headless cookie read could not run; local, not the network.
-            console.print(
-                f"[yellow]{escape(str(status_result.detail))}[/yellow] "
+            con.print(
+                f"[yellow]{_escape(str(status_result.detail))}[/yellow] "
                 "The cause is on this machine, not the network. Close any Chrome window "
                 "using this profile, then retry.",
             )
         elif status_result.outcome is verification.FlowSessionOutcome.VERIFICATION_ERROR:
             # Re-login cannot fix an unreachable endpoint — don't send the
             # user into an interactive browser flow for a network problem.
-            console.print(
-                f"[yellow]{escape(str(status_result.detail))}[/yellow] "
+            con.print(
+                f"[yellow]{_escape(str(status_result.detail))}[/yellow] "
                 "Check network connectivity and retry; re-login is only needed "
                 "if the session is actually dead.",
             )
         else:
-            console.print(
-                f"[yellow]{escape(str(status_result.detail))}[/yellow] "
+            con.print(
+                f"[yellow]{_escape(str(status_result.detail))}[/yellow] "
                 f"Run [bold]gflow auth login --profile {name}[/bold] to refresh the session.",
             )
         sys.exit(1)
-    who = f" as [bold]{escape(status_result.user_email)}[/bold]" if status_result.user_email else ""
-    console.print(f"[green]Flow session verified{who}.[/green]")
+    who = (
+        f" as [bold]{_escape(status_result.user_email)}[/bold]" if status_result.user_email else ""
+    )
+    con.print(f"[green]Flow session verified{who}.[/green]")
 
 
 def _render_renew_row(
@@ -487,9 +737,9 @@ def _render_renew_row(
 ) -> None:
     from gflow_cli.auth.verification import FlowSessionOutcome
 
-    name = escape(str(r["profile"]))
+    name = _escape(str(r["profile"]))
     if r["result"] == authenticated:
-        who = f" as [bold]{escape(r['email'])}[/bold]" if r["email"] else ""
+        who = f" as [bold]{_escape(r['email'])}[/bold]" if r["email"] else ""
         console.print(f"[green]{name}: session renewed and verified{who}.[/green]")
     elif r["result"] == "in_use":
         console.print(
@@ -503,7 +753,7 @@ def _render_renew_row(
         )
         console.print(f"[yellow]{name}: {reason} — skipped.[/yellow]")
         if r["hint"]:
-            console.print(f"[dim]{escape(r['hint'])}[/dim]")
+            console.print(f"[dim]{_escape(r['hint'])}[/dim]")
     elif r["result"] == "public_landing":
         console.print(
             f"[yellow]{name}: not renewed — Flow is holding this account at its public "
@@ -560,11 +810,6 @@ def _render_renew_results(
     sys.exit(1 if failed else 0)
 
 
-@spends_credits(False)
-@auth.command("renew")
-@click.option("--profile", default=None, help="Profile to renew. Defaults to the default profile.")
-@click.option("--all", "renew_all", is_flag=True, help="Renew every saved profile, one at a time.")
-@output_format_option()
 def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json: bool) -> None:
     """Refresh saved sessions headlessly, without signing in again.
 
@@ -576,10 +821,9 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
     Exits 0 when every renewed profile verifies, 1 otherwise. A profile that
     another gflow process is using is skipped, not failed.
     """
-    import json
-
     from playwright.async_api import Error as PlaywrightError
 
+    from gflow_cli._cli_helpers import OutputFormat
     from gflow_cli.auth import renew
     from gflow_cli.auth.verification import FlowSessionOutcome
     from gflow_cli.errors import ProfileEngineDowngradeError, ProfileLockedError
@@ -588,15 +832,15 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
         if as_json:
             click.echo(json.dumps({"status": "error", "error": message}))
         else:
-            console.print(
-                f"[red]{escape(message)}[/red]" if code == 2 else f"[yellow]{message}[/yellow]"
+            _console().print(
+                f"[red]{_escape(message)}[/red]" if code == 2 else f"[yellow]{message}[/yellow]"
             )
         sys.exit(code)
 
     if renew_all and profile:
         _refuse("Use either --profile or --all, not both.", 2)
     if renew_all:
-        names = [p.name for p in profile_store.list_profiles() if p.cookies_present]
+        names = [p.name for p in _profile_store().list_profiles() if p.cookies_present]
         if not names:
             _refuse("No profiles with a saved session.", 1)
     else:
@@ -607,14 +851,14 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
     for name in names:
         row: dict[str, str | None] = {"profile": name, "result": "", "email": None, "hint": None}
         results.append(row)
-        s = auth_mod.status(name)
+        s = _auth_mod().status(name)
         if not (s["exists"] and s["cookies_present"]):
             row["result"] = FlowSessionOutcome.NO_SESSION.value
             continue
         if not (as_json or output_format == OutputFormat.ID.value):
-            console.print(f"[dim]Renewing {escape(name)}...[/dim]")
+            _console().print(f"[dim]Renewing {_escape(name)}...[/dim]")
         try:
-            renewal = asyncio.run(renew.renew_profile(auth_mod.profile_dir(name)))
+            renewal = _asyncio().run(renew.renew_profile(_auth_mod().profile_dir(name)))
         except ProfileLockedError:
             row["result"] = "in_use"
             continue
@@ -636,18 +880,13 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
         row["result"] = renewal.result
 
     failed = any(r["result"] not in (authenticated, "in_use") for r in results)
-    _render_renew_results(results, output_format, authenticated, failed, console)
+    _render_renew_results(results, output_format, authenticated, failed, _console())
 
 
-@spends_credits(False)
-@auth.command("list")
-@output_format_option()
 def auth_list(output_format: str, as_json: bool) -> None:
     """List every profile and indicate the current default."""
-    profiles = profile_store.list_profiles()
+    profiles = _profile_store().list_profiles()
     if output_format == "json":
-        import json
-
         click.echo(
             json.dumps(
                 [
@@ -671,27 +910,29 @@ def auth_list(output_format: str, as_json: bool) -> None:
     _render_profiles_table(profiles)
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @auth.command("use")
 @click.argument("name")
 def auth_use(name: str) -> None:
     """Set NAME as the default profile."""
+    con = _console()
     try:
-        cfg = profile_store.set_default_profile(name)
+        cfg = _profile_store().set_default_profile(name)
     except FileNotFoundError as e:
-        console.print(f"[red]{escape(str(e))}[/red]")
+        con.print(f"[red]{_escape(str(e))}[/red]")
         sys.exit(2)
-    console.print(
+    con.print(
         f"[green]Default profile set to[/green] [bold]{name}[/bold]\n[dim]Persisted in {cfg}[/dim]",
     )
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @auth.command("logout")
 @click.option("--profile", default=None)
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 def auth_logout(profile: str | None, yes: bool) -> None:
     """Delete a profile's saved session (irreversible)."""
+    con = _console()
     name = profile or _resolve_or_exit()
     if not yes:
         click.confirm(
@@ -699,62 +940,96 @@ def auth_logout(profile: str | None, yes: bool) -> None:
             abort=True,
         )
     try:
-        deleted = profile_store.delete_profile(name)
+        deleted = _profile_store().delete_profile(name)
     except FileNotFoundError as e:
-        console.print(f"[red]{escape(str(e))}[/red]")
+        con.print(f"[red]{_escape(str(e))}[/red]")
         sys.exit(2)
-    console.print(f"[yellow]Profile '{name}' removed.[/yellow]\n[dim]Deleted dir: {deleted}[/dim]")
+    con.print(f"[yellow]Profile '{name}' removed.[/yellow]\n[dim]Deleted dir: {deleted}[/dim]")
+
+
+def _build_auth_group() -> click.Group:
+    """Attach output-format-decorated ``auth`` subcommands on first ``auth`` access."""
+    if "renew" not in auth.commands:
+        from gflow_cli._cli_helpers import output_format_option
+
+        renew_fn = output_format_option()(auth_renew)
+        renew_fn = click.option(
+            "--all", "renew_all", is_flag=True, help="Renew every saved profile, one at a time."
+        )(renew_fn)
+        renew_fn = click.option(
+            "--profile", default=None, help="Profile to renew. Defaults to the default profile."
+        )(renew_fn)
+        _spends_credits(False)(auth.command("renew")(renew_fn))
+
+        list_fn = output_format_option()(auth_list)
+        _spends_credits(False)(auth.command("list")(list_fn))
+    return auth
 
 
 def _resolve_or_exit() -> str:
     """Resolve the active profile or print a friendly error and exit."""
+    ps = _profile_store()
+    con = _console()
     try:
-        return profile_store.resolve_profile(None)
-    except profile_store.NoProfilesError as e:
-        console.print(f"[yellow]{escape(str(e))}[/yellow]")
+        return ps.resolve_profile(None)
+    except ps.NoProfilesError as e:
+        con.print(f"[yellow]{_escape(str(e))}[/yellow]")
         sys.exit(2)
-    except profile_store.NoDefaultProfileError as e:
-        console.print(f"[yellow]{escape(str(e))}[/yellow]")
+    except ps.NoDefaultProfileError as e:
+        con.print(f"[yellow]{_escape(str(e))}[/yellow]")
         sys.exit(2)
 
 
 def _resolve_or_prompt(default_for_first_run: str) -> str:
     """Like _resolve_or_exit but for `auth login` — accept any name to create."""
+    ps = _profile_store()
     try:
-        return profile_store.resolve_profile(None)
-    except profile_store.NoProfilesError:
+        return ps.resolve_profile(None)
+    except ps.NoProfilesError:
         return default_for_first_run
-    except profile_store.NoDefaultProfileError:
+    except ps.NoDefaultProfileError:
         return click.prompt(
             "Multiple profiles exist; pick a name to login or refresh",
             default=default_for_first_run,
         )
 
 
-main.add_command(_cancel_command)
-main.add_command(_audio_group)
-main.add_command(_capabilities_command)
-main.add_command(_character_group)
-main.add_command(_credits_group)
-main.add_command(_data_group)
-main.add_command(_doctor_command)
-main.add_command(_docs_command)
-main.add_command(_movie_group)
-main.add_command(_project_group)
-main.add_command(_video_group)
-main.add_command(_image_group)
-main.add_command(_media_group)
-for _name in ("generate", "gen"):  # bridge verbs (#1193), kept in cli_gen; `gen` is an alias
-    _video_group.add_command(_video_gen_command, name=_name)
-    _image_group.add_command(_image_gen_command, name=_name)
-main.add_command(_instructions_group)
-main.add_command(_request_key_command)
-main.add_command(_run_command)
-main.add_command(_models_command)
-main.add_command(_scene_group)
-main.add_command(_telemetry_group)
-main.add_command(_tools_group)
-main.add_command(_plus_group)
+main.register_lazy("auth", _build_auth_group)
+for _cmd_name, _mod_path, _attr_name in (
+    ("cancel", "gflow_cli.cli_cancel", "cancel"),
+    ("audio", "gflow_cli.cli_audio", "audio"),
+    ("capabilities", "gflow_cli.cli_capabilities", "capabilities"),
+    ("character", "gflow_cli.cli_character", "character"),
+    ("credits", "gflow_cli.cli_credits", "credits"),
+    ("data", "gflow_cli.cli_data", "data"),
+    ("doctor", "gflow_cli.cli_doctor", "doctor"),
+    ("docs", "gflow_cli.cli_docs", "docs"),
+    ("movie", "gflow_cli.cli_movie", "movie"),
+    ("project", "gflow_cli.cli_project", "project"),
+):
+    main.register_lazy(_cmd_name, _lazy_module_loader(_mod_path, _attr_name))
+
+main.register_lazy(
+    "video",
+    lambda: _load_bridged_group("gflow_cli.cli_video", "video", "video_gen"),
+)
+main.register_lazy(
+    "image",
+    lambda: _load_bridged_group("gflow_cli.cli_image", "image", "image_gen"),
+)
+
+for _cmd_name, _mod_path, _attr_name in (
+    ("media", "gflow_cli.cli_media", "media"),
+    ("instructions", "gflow_cli.cli_instructions", "instructions"),
+    ("request-key", "gflow_cli.cli_request_key", "request_key"),
+    ("run", "gflow_cli.cli_run", "run"),
+    ("models", "gflow_cli.cli_models", "models"),
+    ("scene", "gflow_cli.cli_scene", "scene"),
+    ("telemetry", "gflow_cli.cli_telemetry", "telemetry"),
+    ("tools", "gflow_cli.cli_tools", "tools"),
+    ("plus", "gflow_cli.plus.cli_plus", "plus"),
+):
+    main.register_lazy(_cmd_name, _lazy_module_loader(_mod_path, _attr_name))
 
 
 # --- mcp --------------------------------------------------------------------
@@ -791,7 +1066,7 @@ def _activate_no_spend(no_spend: bool) -> None:
         sys.stderr.write("[gflow] no-spend mode: generate tools not registered\n")
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @mcp.command("run")
 @click.option(
     "--profile",
@@ -836,7 +1111,7 @@ def mcp_run(profile: str | None, no_spend: bool) -> None:
     main_stdio()
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @mcp.command("setup")
 @click.option(
     "--target",
@@ -850,31 +1125,33 @@ def mcp_setup(target: str) -> None:
     Merges the server entry into the target's config file (existing content
     is preserved; a pre-existing file is backed up as <name>.gflow-backup).
     """
+    from gflow_cli import telemetry
     from gflow_cli.errors import ConfigurationError
     from gflow_cli.mcp import setup as setup_mod
 
+    con = _console()
     try:
         path, changed = setup_mod.apply(target)
     except ConfigurationError as exc:
-        console.print(f"[red]{ConfigurationError.title}:[/red] {escape(str(exc.detail or exc))}")
-        console.print(
+        con.print(f"[red]{ConfigurationError.title}:[/red] {_escape(str(exc.detail or exc))}")
+        con.print(
             "[dim]Fix (or move away) the existing config file and re-run "
             "gflow mcp setup — it never overwrites a file it cannot parse.[/dim]"
         )
         sys.exit(11)
     except OSError as exc:
         # Read-only/locked config file, permission problems, disk errors.
-        console.print(
+        con.print(
             f"[red]Could not write the client config:[/red] "
-            f"{type(exc).__name__}: {escape(str(exc))}"
+            f"{type(exc).__name__}: {_escape(str(exc))}"
         )
         sys.exit(11)
     if changed:
-        console.print(f"[green]gflow MCP server configured for {target}.[/green]")
-        console.print(f"  config: {path}")
-        console.print(f"[dim]Restart {target} to load the server.[/dim]")
+        con.print(f"[green]gflow MCP server configured for {target}.[/green]")
+        con.print(f"  config: {path}")
+        con.print(f"[dim]Restart {target} to load the server.[/dim]")
     else:
-        console.print(
+        con.print(
             f"[green]Already configured[/green] — an existing gflow entry in {path} "
             "was left untouched."
         )
@@ -884,7 +1161,7 @@ def mcp_setup(target: str) -> None:
 # --- serve ------------------------------------------------------------------
 
 
-@spends_credits(False)
+@_spends_credits(False)
 @main.command()
 @click.option("--port", default=8000, show_default=True, help="Port to bind the daemon to.")
 @click.option(
@@ -927,15 +1204,18 @@ def serve(port: int, host: str, profile: str | None, transport: str, no_spend: b
       gflow serve --transport sse --port 8000   # deprecated transport
       gflow serve --host 0.0.0.0 --port 8000  # requires GFLOW_DAEMON_TOKEN
     """
+    from gflow_cli.config import get_settings
+
     _activate_no_spend(no_spend)
     if profile:
         os.environ["GFLOW_CLI_PROFILE"] = profile
         sys.stderr.write(f"[gflow] server using profile: {profile}\n")
 
+    con = _console()
     if host != "127.0.0.1":
         token = get_settings().daemon_token if hasattr(get_settings(), "daemon_token") else None
         if not token:
-            console.print(
+            con.print(
                 "[red]Error:[/red] Binding to a non-localhost address requires "
                 "[bold]GFLOW_DAEMON_TOKEN[/bold] to be set.\n"
                 "[dim]Set it in .env (CWD or $GFLOW_CLI_HOME) or as an environment variable.[/dim]"
@@ -943,7 +1223,7 @@ def serve(port: int, host: str, profile: str | None, transport: str, no_spend: b
             sys.exit(11)
 
     if transport == "sse":
-        console.print(
+        con.print(
             f"\n[bold]🎬 gflow daemon[/bold] starting on [cyan]{host}:{port}[/cyan]\n"
             f"  MCP-SSE: [cyan]http://{host}:{port}/sse[/cyan]\n"
             "[yellow]Warning:[/yellow] HTTP+SSE is deprecated by the MCP 2026-07-28 spec.\n"
@@ -957,7 +1237,7 @@ def serve(port: int, host: str, profile: str | None, transport: str, no_spend: b
 
     from gflow_cli.mcp.server import HTTP_PATH, main_http
 
-    console.print(
+    con.print(
         f"\n[bold]🎬 gflow daemon[/bold] starting on [cyan]{host}:{port}[/cyan]\n"
         f"  MCP (Streamable HTTP): [cyan]http://{host}:{port}{HTTP_PATH}[/cyan]\n"
     )

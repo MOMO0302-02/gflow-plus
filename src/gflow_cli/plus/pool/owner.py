@@ -11,6 +11,7 @@ import contextlib
 import os
 import sys
 import uuid
+import weakref
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -45,6 +46,15 @@ def _open_lock_file(path: Path) -> int:
     return fd
 
 
+def _release_lock(fd: int, lock_path: Path) -> None:
+    with contextlib.suppress(OSError):
+        _unlock(fd)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        lock_path.unlink(missing_ok=True)
+
+
 class OwnerRegistry:
     """This process's owner id, and whether another owner id is still alive."""
 
@@ -52,9 +62,16 @@ class OwnerRegistry:
         directory.mkdir(parents=True, exist_ok=True)
         self._dir = directory
         self.owner_id = uuid.uuid4().hex[:12]
-        self._fd = _open_lock_file(directory / f"{self.owner_id}.lock")
+        lock_path = directory / f"{self.owner_id}.lock"
+        self._fd = _open_lock_file(lock_path)
         if not _try_lock(self._fd):
+            os.close(self._fd)
             raise RuntimeError(f"Could not lock new owner file {self.owner_id}.lock")
+        self._finalizer = weakref.finalize(self, _release_lock, self._fd, lock_path)
+
+    def close(self) -> None:
+        """Release this process's lock and unlink its own ``.lock`` file on clean shutdown."""
+        self._finalizer()
 
     def is_alive(self, owner_id: str | None) -> bool:
         if owner_id == self.owner_id:

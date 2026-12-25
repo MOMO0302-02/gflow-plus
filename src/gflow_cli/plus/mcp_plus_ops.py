@@ -8,8 +8,6 @@ in the background per-profile warm browser pool.
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -17,12 +15,12 @@ from pydantic import Field
 
 from gflow_cli._cli_helpers import _FLOW_ID_RE  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.config import get_settings
-from gflow_cli.data.store import DataStore
 from gflow_cli.errors import QueueSchemaError
 from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.server import server
 from gflow_cli.plus import mcp_plus as core
 from gflow_cli.plus.config import get_plus_settings
+from gflow_cli.plus.media_query import query_cross_account_media as query_cross_account_media
 from gflow_cli.plus.pool.media_recovery import recover_pool_media
 from gflow_cli.plus.pool.progress import build_progress_report
 from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
@@ -77,151 +75,6 @@ _ControlAction = Annotated[
         )
     ),
 ]
-
-
-_CROSS_ACCOUNT_MEDIA_SQL = """
-    SELECT
-        a.flow_media_id    AS media_id,
-        a.kind             AS kind,
-        a.profile_name     AS profile,
-        a.flow_project_id  AS project_id,
-        op.prompt          AS prompt,
-        a.aspect_ratio     AS aspect,
-        a.model            AS model,
-        a.duration_seconds AS duration,
-        a.created_at       AS created_at,
-        lfa.latest_path    AS local_path,
-        COUNT(*) OVER()    AS total_matched
-    FROM assets a
-    LEFT JOIN (
-        SELECT oa2.asset_id, MAX(o2.prompt) AS prompt
-          FROM operation_assets oa2
-          JOIN operations o2 ON o2.id = oa2.operation_id
-         WHERE oa2.role = 'output'
-         GROUP BY oa2.asset_id
-    ) op ON op.asset_id = a.id
-    LEFT JOIN (
-        SELECT
-            asset_id,
-            (
-                SELECT lf2.path
-                FROM local_files lf2
-                WHERE lf2.asset_id = lf.asset_id
-                  AND lf2.superseded_at IS NULL
-                ORDER BY lf2.created_at DESC, lf2.id DESC
-                LIMIT 1
-            ) AS latest_path
-        FROM local_files lf
-        WHERE lf.superseded_at IS NULL
-        GROUP BY lf.asset_id
-    ) lfa ON lfa.asset_id = a.id
-    WHERE a.kind IN ('image', 'video')
-      AND (:kind IS NULL OR a.kind = :kind)
-      AND (:profile IS NULL OR a.profile_name = :profile)
-      AND (:project_id IS NULL OR a.flow_project_id = :project_id)
-      AND (
-          :pattern IS NULL
-          OR LOWER(
-              COALESCE(a.flow_media_id, '') || ' ' ||
-              COALESCE(a.profile_name, '') || ' ' ||
-              COALESCE(a.model, '') || ' ' ||
-              COALESCE(lfa.latest_path, '') || ' ' ||
-              COALESCE(op.prompt, '')
-          ) LIKE :pattern ESCAPE '\\'
-      )
-    ORDER BY a.created_at DESC
-    LIMIT :limit OFFSET :offset
-"""
-
-
-def _like_pattern(query: str | None) -> str | None:
-    if not query or not query.strip():
-        return None
-    escaped = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
-
-
-def query_cross_account_media(
-    *,
-    kind: Literal["all", "image", "video"] = "all",
-    profile: str | None = None,
-    project_id: str | None = None,
-    query: str | None = None,
-    limit: int = 20,
-    offset: int = 0,
-) -> dict[str, Any]:
-    """Query the local ``gflow.db`` media catalog in SQL across all accounts or one profile."""
-    settings = get_settings()
-    db_path = settings.db_path or (settings.home / "gflow.db")
-    if not db_path.is_file():
-        return {"status": "ok", "count": 0, "total_matched": 0, "items": []}
-
-    capped_limit = max(1, min(limit, 200))
-    safe_offset = max(0, offset)
-    params: dict[str, Any] = {
-        "kind": None if kind == "all" else kind,
-        "profile": profile,
-        "project_id": project_id,
-        "pattern": _like_pattern(query),
-        "limit": capped_limit,
-        "offset": safe_offset,
-    }
-    try:
-        with DataStore.open_readonly(db_path) as store:
-            rows = store.conn.execute(_CROSS_ACCOUNT_MEDIA_SQL, params).fetchall()
-    except sqlite3.OperationalError:
-        return {"status": "ok", "count": 0, "total_matched": 0, "items": []}
-
-    total_matched = int(rows[0]["total_matched"]) if rows else 0
-    items = [
-        _format_media_row(
-            kind=str(r["kind"]),
-            media_id=str(r["media_id"]),
-            profile=str(r["profile"]),
-            project_id=str(r["project_id"]) if r["project_id"] is not None else None,
-            model=str(r["model"]) if r["model"] is not None else None,
-            aspect=str(r["aspect"]) if r["aspect"] is not None else None,
-            duration=float(r["duration"]) if r["duration"] is not None else None,
-            prompt=str(r["prompt"]) if r["prompt"] is not None else None,
-            local_path=str(r["local_path"]) if r["local_path"] is not None else None,
-            created_at=datetime.fromisoformat(str(r["created_at"])).isoformat(),
-        )
-        for r in rows
-    ]
-    return {"status": "ok", "count": len(items), "total_matched": total_matched, "items": items}
-
-
-def _format_media_row(
-    *,
-    kind: str,
-    media_id: str,
-    profile: str,
-    project_id: str | None,
-    model: str | None,
-    aspect: str | None,
-    duration: float | None,
-    prompt: str | None,
-    local_path: str | None,
-    created_at: str,
-) -> dict[str, Any]:
-    short_prompt = None
-    if prompt:
-        short_prompt = prompt if len(prompt) <= 160 else f"{prompt[:157]}..."
-    rec: dict[str, Any] = {
-        "media_id": media_id,
-        "kind": kind,
-        "profile": profile,
-        "project_id": project_id,
-        "model": model,
-        "aspect": aspect,
-        "prompt": short_prompt,
-        "local_path": local_path,
-        "file_exists": bool(local_path and Path(local_path).is_file()),
-        "created_at": created_at,
-    }
-    if duration is not None:
-        rec["duration"] = duration
-    return rec
 
 
 async def _set_pool_profile_proxy(
