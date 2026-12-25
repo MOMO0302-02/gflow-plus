@@ -29,6 +29,8 @@ def test_patch_boundary_docs_and_paths_exist() -> None:
     doc = _REPO_ROOT / "docs" / "plus" / "UPSTREAM_PATCH_BOUNDARY.md"
     assert doc.is_file()
     text = doc.read_text(encoding="utf-8")
+    assert "src/gflow_cli/mcp/tools.py" in UPSTREAM_PATCH_BOUNDARY
+    assert "src/gflow_cli/mcp/resources.py" in UPSTREAM_PATCH_BOUNDARY
     for rel_path in UPSTREAM_PATCH_BOUNDARY:
         assert (_REPO_ROOT / rel_path).is_file(), f"Missing boundary file: {rel_path}"
         assert rel_path in text, f"Undocumented boundary file: {rel_path}"

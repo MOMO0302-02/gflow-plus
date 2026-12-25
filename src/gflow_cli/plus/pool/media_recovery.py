@@ -14,18 +14,17 @@ Solves two production hazards:
 from __future__ import annotations
 
 import contextlib
-import json
 import shutil
 import sqlite3
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import structlog
 
-from gflow_cli.config import Settings, get_settings
+from gflow_cli.config import get_settings
 from gflow_cli.data.models import AssetKind, AssetLookup
 from gflow_cli.errors import (
     ConfigurationError,
@@ -36,7 +35,7 @@ from gflow_cli.errors import (
 from gflow_cli.paths import correct_image_extension, validate_job_id
 from gflow_cli.plus.pool import flow_adapter
 from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
-from gflow_cli.plus.pool.models import PoolJob
+from gflow_cli.plus.pool.models import PoolJob, parse_iso_utc, parse_json_dict
 from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 from gflow_cli.plus.win_stealth import taskbar_stealth_guard
 from gflow_cli.services import media_recovery as base_recovery
@@ -48,16 +47,7 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _ROUTE = "data.download"
-
-
-def _parse_json_dict(raw: object) -> dict[str, Any]:
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return {}
-    return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else {}
+_AMBIGUOUS: Final[Literal["ambiguous"]] = "ambiguous"
 
 
 def _first_nonempty_str(raw: object) -> str | None:
@@ -71,8 +61,8 @@ def _first_nonempty_str(raw: object) -> str | None:
 
 
 def _extract_handles_from_row(row: sqlite3.Row) -> tuple[str | None, str | None]:
-    cp = _parse_json_dict(row["checkpoint_json"])
-    pl = _parse_json_dict(row["payload_json"])
+    cp = parse_json_dict(row["checkpoint_json"])
+    pl = parse_json_dict(row["payload_json"])
     media_id = _first_nonempty_str(row["flow_media_id"]) or _first_nonempty_str(cp.get("media_ids"))
     project_id = _first_nonempty_str(cp.get("project_id")) or _first_nonempty_str(
         pl.get("project_id")
@@ -80,77 +70,64 @@ def _extract_handles_from_row(row: sqlite3.Row) -> tuple[str | None, str | None]
     return media_id, project_id
 
 
-def _parse_iso_utc(raw: object) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
 def _row_within_job_window(row: sqlite3.Row, job: PoolJob) -> bool:
-    job_start = _parse_iso_utc(job.created_at)
-    job_end = _parse_iso_utc(job.updated_at) or job_start
-    row_ts = _parse_iso_utc(row["created_at"]) or _parse_iso_utc(row["updated_at"])
+    job_start = parse_iso_utc(job.created_at)
+    job_end = parse_iso_utc(job.updated_at) or job_start
+    row_ts = parse_iso_utc(row["created_at"]) or parse_iso_utc(row["updated_at"])
     if job_start is None or job_end is None or row_ts is None:
         return True
     return (job_start - timedelta(seconds=60)) <= row_ts <= (job_end + timedelta(seconds=1800))
 
 
-def _unique_handles(rows: list[sqlite3.Row]) -> tuple[str | None, str | None] | None:
-    handles: list[tuple[str | None, str | None]] = []
-    for row in rows:
-        mid, pid = _extract_handles_from_row(row)
-        if mid or pid:
-            handles.append((mid, pid))
+def _unique_handles(
+    rows: list[sqlite3.Row],
+) -> tuple[str | None, str | None] | Literal["ambiguous"] | None:
+    handles = [
+        (mid, pid) for row in rows for mid, pid in (_extract_handles_from_row(row),) if mid or pid
+    ]
     if not handles:
         return None
     distinct = set(handles)
-    if len(distinct) == 1:
-        return handles[0]
-    return ("", "")  # sentinel meaning ambiguous
+    return handles[0] if len(distinct) == 1 else _AMBIGUOUS
+
+
+def _resolve_unique_match(
+    matches: list[sqlite3.Row], job: PoolJob, *, reason: str
+) -> tuple[bool, tuple[str | None, str | None]]:
+    resolved = _unique_handles(matches)
+    if resolved == _AMBIGUOUS:
+        log.warning(
+            "plus.media_recovery.ambiguous_orphan_match",
+            job_id=job.job_id,
+            reason=reason,
+            candidates=len(matches),
+        )
+        return True, (None, None)
+    return (True, resolved) if resolved is not None else (False, (None, None))
 
 
 def _match_orphan_rows(rows: list[sqlite3.Row], job: PoolJob) -> tuple[str | None, str | None]:
-    job_out = job.payload.get("output_file")
-    if job_out:
+    if job_out := job.payload.get("output_file"):
         out_matches = [
             row
             for row in rows
-            if _parse_json_dict(row["payload_json"]).get("output_file") == job_out
+            if parse_json_dict(row["payload_json"]).get("output_file") == job_out
         ]
-        resolved_out = _unique_handles(out_matches)
-        if resolved_out == ("", ""):
-            log.warning(
-                "plus.media_recovery.ambiguous_orphan_match",
-                job_id=job.job_id,
-                reason="multiple_output_file_matches",
-            )
-            return None, None
-        if resolved_out is not None:
-            return resolved_out
-
-    job_prompt = job.payload.get("prompt")
-    if not job_prompt:
+        done, handles = _resolve_unique_match(
+            out_matches, job, reason="multiple_output_file_matches"
+        )
+        if done:
+            return handles
+    if not (job_prompt := job.payload.get("prompt")):
         return None, None
     prompt_matches = [
         row
         for row in rows
-        if _parse_json_dict(row["payload_json"]).get("prompt") == job_prompt
+        if parse_json_dict(row["payload_json"]).get("prompt") == job_prompt
         and _row_within_job_window(row, job)
     ]
-    resolved_prompt = _unique_handles(prompt_matches)
-    if resolved_prompt == ("", ""):
-        log.warning(
-            "plus.media_recovery.ambiguous_orphan_match",
-            job_id=job.job_id,
-            reason="multiple_prompt_matches",
-            candidates=len(prompt_matches),
-        )
-        return None, None
-    return resolved_prompt if resolved_prompt is not None else (None, None)
+    _, handles = _resolve_unique_match(prompt_matches, job, reason="multiple_prompt_matches")
+    return handles
 
 
 def _escape_like(value: str) -> str:
@@ -160,22 +137,15 @@ def _escape_like(value: str) -> str:
 def _select_exact_task_row(con: sqlite3.Connection, job: PoolJob) -> sqlite3.Row | None:
     prefix = f"plus-{job.job_id}-"
     like_pattern = f"plus-{_escape_like(job.job_id)}-%"
+    sql = (
+        "SELECT task_id, flow_media_id, checkpoint_json, payload_json FROM generation_queue "
+        "WHERE task_id LIKE ? ESCAPE '\\'"
+    )
+    params: tuple[Any, ...] = (like_pattern,)
     if job.assigned_profile:
-        rows = con.execute(
-            "SELECT task_id, flow_media_id, checkpoint_json, payload_json "
-            "FROM generation_queue "
-            "WHERE task_id LIKE ? ESCAPE '\\' AND profile_name = ? "
-            "ORDER BY updated_at DESC LIMIT 10",
-            (like_pattern, job.assigned_profile),
-        ).fetchall()
-    else:
-        rows = con.execute(
-            "SELECT task_id, flow_media_id, checkpoint_json, payload_json "
-            "FROM generation_queue "
-            "WHERE task_id LIKE ? ESCAPE '\\' "
-            "ORDER BY updated_at DESC LIMIT 10",
-            (like_pattern,),
-        ).fetchall()
+        sql += " AND profile_name = ?"
+        params = (like_pattern, job.assigned_profile)
+    rows = con.execute(sql + " ORDER BY updated_at DESC LIMIT 10", params).fetchall()
     for row in rows:
         tid = str(row["task_id"] or "")
         if tid.startswith(prefix) and "-" not in tid[len(prefix) :]:
@@ -197,35 +167,22 @@ def lookup_orphan_queue_handles(
     if not resolved_db.is_file():
         return None, None
     try:
-        con = open_readonly_sqlite(resolved_db, timeout=2.0)
+        with contextlib.closing(open_readonly_sqlite(resolved_db, timeout=2.0)) as con:
+            con.row_factory = sqlite3.Row
+            if (exact := _select_exact_task_row(con, job)) is not None:
+                return _extract_handles_from_row(exact)
+            if not job.assigned_profile:
+                return None, None
+            rows = con.execute(
+                "SELECT flow_media_id, checkpoint_json, payload_json, created_at, updated_at "
+                "FROM generation_queue WHERE profile_name = ? AND task_type = ? "
+                "AND status IN ('processing', 'indeterminate', 'completed', 'failed') "
+                "ORDER BY updated_at DESC LIMIT 25",
+                (job.assigned_profile, job.task_type),
+            ).fetchall()
     except sqlite3.Error:
         return None, None
-    try:
-        con.row_factory = sqlite3.Row
-        exact = _select_exact_task_row(con, job)
-        if exact is not None:
-            return _extract_handles_from_row(exact)
-        if not job.assigned_profile:
-            return None, None
-        rows = con.execute(
-            "SELECT flow_media_id, checkpoint_json, payload_json, created_at, updated_at "
-            "FROM generation_queue "
-            "WHERE profile_name = ? AND task_type = ? "
-            "AND status IN ('processing', 'indeterminate', 'completed', 'failed') "
-            "ORDER BY updated_at DESC LIMIT 25",
-            (job.assigned_profile, job.task_type),
-        ).fetchall()
-    except sqlite3.Error:
-        return None, None
-    finally:
-        con.close()
     return _match_orphan_rows(rows, job)
-
-
-def _settings_with_proxy(settings: Settings, proxy: str | None) -> Settings:
-    if proxy and proxy != settings.browser_proxy:
-        return settings.model_copy(update={"browser_proxy": proxy})
-    return settings
 
 
 def _resolve_target_for_download(
@@ -304,6 +261,35 @@ async def _recovery_page(
             await page.close()
 
 
+@contextlib.asynccontextmanager
+async def _checkout_recovery_page(
+    scheduler: AccountPoolScheduler, profile: str, target_dir: Path
+) -> AsyncGenerator[Any]:
+    """Acquire ``profile``'s lane lock, warm browser, stealth guard, and a safe recovery tab."""
+    effective = flow_adapter.settings_with_proxy(
+        scheduler.resolve_profile_proxy(profile), base=get_settings()
+    )
+    profile_dir = flow_adapter.make_provider_dir(profile)
+    async with scheduler.lane_lock(profile):
+        scheduler.mark_busy(profile, True)
+        try:
+            async with (
+                taskbar_stealth_guard(),
+                scheduler.browser_pool.checkout(
+                    profile,
+                    profile_dir=profile_dir,
+                    headless=effective.headless,
+                    transport=effective.transport,
+                    out_dir=target_dir,
+                    settings=effective,
+                ) as client,
+                _recovery_page(scheduler, profile, client) as page,
+            ):
+                yield page
+        finally:
+            scheduler.mark_busy(profile, False)
+
+
 async def download_media_via_pool(
     *,
     media_id: str,
@@ -324,35 +310,15 @@ async def download_media_via_pool(
         require_catalog=require_catalog,
     )
     active_scheduler = scheduler or get_pool_manager().scheduler
-    settings = get_settings()
-    proxy = active_scheduler.resolve_profile_proxy(resolved_profile)
-    effective_settings = _settings_with_proxy(settings, proxy)
-    target_dir = out_file.parent if out_file is not None else (out_dir or settings.output_dir)
-    profile_dir = flow_adapter.make_provider_dir(resolved_profile)
+    target_dir = out_file.parent if out_file is not None else (out_dir or get_settings().output_dir)
 
-    async with active_scheduler.lane_lock(resolved_profile):
-        active_scheduler.mark_busy(resolved_profile, True)
-        try:
-            async with (
-                taskbar_stealth_guard(),
-                active_scheduler.browser_pool.checkout(
-                    resolved_profile,
-                    profile_dir=profile_dir,
-                    headless=effective_settings.headless,
-                    transport=effective_settings.transport,
-                    out_dir=target_dir,
-                    settings=effective_settings,
-                ) as client,
-                _recovery_page(active_scheduler, resolved_profile, client) as page,
-            ):
-                clip = await flow_adapter.recover_video_clip(
-                    page,
-                    project_id=resolved_project,
-                    media_id=media_id,
-                    out_dir=target_dir,
-                )
-        finally:
-            active_scheduler.mark_busy(resolved_profile, False)
+    async with _checkout_recovery_page(active_scheduler, resolved_profile, target_dir) as page:
+        clip = await flow_adapter.recover_video_clip(
+            page,
+            project_id=resolved_project,
+            media_id=media_id,
+            out_dir=target_dir,
+        )
 
     final_path = clip.path
     if out_file is not None and out_file.resolve() != clip.path.resolve():
@@ -449,13 +415,12 @@ def _resolve_job_recovery_target(
         )
     default_file = Path(str(job.payload["output_file"])) if job.payload.get("output_file") else None
     default_dir = Path(str(job.payload["out_dir"])) if job.payload.get("out_dir") else None
-    kind = "image" if job.kind == "image" else "video"
     return _RecoveryTarget(
         job=job,
         media_id=mid,
         profile=prof,
         project_id=proj,
-        kind=kind,
+        kind="image" if job.kind == "image" else "video",
         asset=asset,
         out_file=out_file or default_file,
         out_dir=out_dir or default_dir,
@@ -477,18 +442,7 @@ def _resolve_direct_recovery_target(
     out_dir: Path | None,
 ) -> _RecoveryTarget | dict[str, Any]:
     asset = _try_resolve_asset(media_id, profile=profile)
-    if asset is not None:
-        return _RecoveryTarget(
-            job=None,
-            media_id=media_id,
-            profile=asset.profile_name,
-            project_id=asset.flow_project_id,
-            kind=asset.kind.value,
-            asset=asset,
-            out_file=out_file,
-            out_dir=out_dir,
-        )
-    if not profile:
+    if asset is None and not profile:
         return problem_envelope(
             "Media Not Found",
             f"No local media record found for {media_id!r}. Pass profile or job_id.",
@@ -498,10 +452,10 @@ def _resolve_direct_recovery_target(
     return _RecoveryTarget(
         job=None,
         media_id=media_id,
-        profile=profile,
-        project_id=None,
-        kind="video",
-        asset=None,
+        profile=asset.profile_name if asset is not None else str(profile),
+        project_id=asset.flow_project_id if asset is not None else None,
+        kind=asset.kind.value if asset is not None else "video",
+        asset=asset,
         out_file=out_file,
         out_dir=out_dir,
     )
@@ -533,80 +487,56 @@ async def _recover_image_via_pool(
             route="plus.recover_media",
         )
     validate_job_id(target.media_id)
-    settings = get_settings()
-    proxy = scheduler.resolve_profile_proxy(target.profile)
-    effective = _settings_with_proxy(settings, proxy)
     target_dir = (
         target.out_file.parent
         if target.out_file is not None
-        else (target.out_dir or settings.output_dir)
+        else (target.out_dir or get_settings().output_dir)
     )
-    profile_dir = flow_adapter.make_provider_dir(target.profile)
-    async with scheduler.lane_lock(target.profile):
-        scheduler.mark_busy(target.profile, True)
-        try:
-            async with (
-                taskbar_stealth_guard(),
-                scheduler.browser_pool.checkout(
-                    target.profile,
-                    profile_dir=profile_dir,
-                    headless=effective.headless,
-                    transport=effective.transport,
-                    out_dir=target_dir,
-                    settings=effective,
-                ) as client,
-                _recovery_page(scheduler, target.profile, client) as page,
-            ):
-                await page.goto(
-                    f"https://flow.google.com/project/{target.project_id}",
-                    wait_until="domcontentloaded",
-                    timeout=90_000,
-                )
-                grid = (await flow_adapter.read_grid_images(page)) or {}
-                raw_src = grid.get(target.media_id)
-                if not raw_src:
-                    raise WireFormatError(
-                        detail=(
-                            f"Image {target.media_id!r} was not found on project "
-                            f"{target.project_id!r}'s grid."
-                        ),
-                        route="plus.recover_media",
-                    )
-                url = flow_adapter.full_size_image_src(raw_src)
-                if not flow_adapter.is_allowed_download_host(url):
-                    raise WireFormatError(
-                        detail="Refusing to download image from non-Google host.",
-                        route="plus.recover_media",
-                    )
-                resp = await get_signed_media(
-                    page,
-                    url,
-                    media_id=target.media_id,
-                    route="flow-content.google",
-                    max_redirects=0,
-                    remediation="Re-run gflow_plus_recover_media once; no credits are spent.",
-                )
-                body = await resp.body()
-        finally:
-            scheduler.mark_busy(target.profile, False)
+    async with _checkout_recovery_page(scheduler, target.profile, target_dir) as page:
+        await page.goto(
+            f"https://flow.google.com/project/{target.project_id}",
+            wait_until="domcontentloaded",
+            timeout=90_000,
+        )
+        grid = (await flow_adapter.read_grid_images(page)) or {}
+        raw_src = grid.get(target.media_id)
+        if not raw_src:
+            raise WireFormatError(
+                detail=(
+                    f"Image {target.media_id!r} was not found on project "
+                    f"{target.project_id!r}'s grid."
+                ),
+                route="plus.recover_media",
+            )
+        url = flow_adapter.full_size_image_src(raw_src)
+        if not flow_adapter.is_allowed_download_host(url):
+            raise WireFormatError(
+                detail="Refusing to download image from non-Google host.",
+                route="plus.recover_media",
+            )
+        resp = await get_signed_media(
+            page,
+            url,
+            media_id=target.media_id,
+            route="flow-content.google",
+            max_redirects=0,
+            remediation="Re-run gflow_plus_recover_media once; no credits are spent.",
+        )
+        body = await resp.body()
 
     raw_dest = target.out_file or (target_dir / f"{target.media_id}.png")
     raw_dest.parent.mkdir(parents=True, exist_ok=True)
     raw_dest.write_bytes(body)
-    final_path = correct_image_extension(raw_dest)
-    return final_path, len(body)
+    return correct_image_extension(raw_dest), len(body)
 
 
 def _finalize_recovered_job(
-    manager: PoolJobManager,
-    target: _RecoveryTarget,
-    final_path: Path,
+    manager: PoolJobManager, target: _RecoveryTarget, final_path: Path
 ) -> bool:
-    job = target.job
-    if job is None:
+    if target.job is None:
         return True
     return manager.store.mark_job_recovered_atomic(
-        job.job_id,
+        target.job.job_id,
         profile=target.profile,
         media_id=target.media_id,
         project_id=target.project_id,

@@ -7,14 +7,12 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from gflow_cli.plus.pool._errors import NOT_FOUND_TYPE, problem_envelope
-from gflow_cli.plus.pool.models import JobStatus, PoolJob
+from gflow_cli.plus.pool.models import ALL_JOB_STATUSES, TERMINAL_JOB_STATUSES, PoolJob
 from gflow_cli.plus.pool.state_store import PlusStateStore, utc_now_iso
 
 IncludeJobsMode = Literal["active", "failed", "all", "none"]
 
-_TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
-    {"succeeded", "failed", "indeterminate", "cancelled"}
-)
+_TERMINAL_STATUSES = TERMINAL_JOB_STATUSES
 _MAX_SAFE_WAIT_S = 35.0
 _MAX_WAIT_ACTIVE_JOBS = 50
 _SMALL_WAIT_THRESHOLD = 20
@@ -22,9 +20,7 @@ _JOB_POLL_S = 0.5
 
 
 def count_statuses(jobs: Sequence[PoolJob]) -> dict[str, int]:
-    counts: dict[str, int] = dict.fromkeys(
-        ("queued", "running", "succeeded", "failed", "indeterminate", "cancelled"), 0
-    )
+    counts: dict[str, int] = dict.fromkeys(ALL_JOB_STATUSES, 0)
     for job in jobs:
         counts[job.status] += 1
     return counts

@@ -40,21 +40,13 @@ def _client_is_alive(client: Any) -> bool:
     ctx = getattr(client, "_context", None)
     if ctx is None:
         return False
-    is_closed = getattr(ctx, "is_closed", None)
-    if callable(is_closed):
-        try:
-            if is_closed():
-                return False
-        except Exception:  # noqa: BLE001
-            return False
-    page = getattr(client, "_page", None)
-    if page is not None:
-        page_closed = getattr(page, "is_closed", None)
-        if callable(page_closed):
+    for obj in (ctx, getattr(client, "_page", None)):
+        is_closed = getattr(obj, "is_closed", None) if obj is not None else None
+        if callable(is_closed):
             try:
-                if page_closed():
+                if is_closed():
                     return False
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return False
     return True
 
@@ -74,7 +66,7 @@ def _rebind_warm_client(
 ) -> None:
     """Rebind ``out_dir`` and ``settings`` on an idle warm client (sole active lease)."""
     if hasattr(client, "_out_dir"):
-        client._out_dir = out_dir  # noqa: SLF001 — FlowApiClient stores _out_dir privately
+        client._out_dir = out_dir
     if hasattr(client, "out_dir"):
         client.out_dir = out_dir
     if settings is not None:
@@ -122,11 +114,7 @@ class WarmBrowserPool:
         self._init_locks: dict[str, asyncio.Lock] = {}
 
     def _profile_init_lock(self, profile: str) -> asyncio.Lock:
-        lock = self._init_locks.get(profile)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._init_locks[profile] = lock
-        return lock
+        return self._init_locks.setdefault(profile, asyncio.Lock())
 
     def _ttl(self) -> float:
         cfg = self._settings or get_plus_settings()
@@ -336,12 +324,8 @@ class WarmBrowserPool:
     async def _close_client(self, profile: str, client: Any) -> None:
         try:
             await client.__aexit__(None, None, None)
-        except Exception as exc:  # noqa: BLE001 — closing must not crash callers
-            log.warning(
-                "plus.browser_pool.close_failed",
-                profile=profile,
-                error=type(exc).__name__,
-            )
+        except Exception as exc:
+            log.warning("plus.browser_pool.close_failed", profile=profile, error=type(exc).__name__)
 
 
 _default_browser_pool: WarmBrowserPool | None = None

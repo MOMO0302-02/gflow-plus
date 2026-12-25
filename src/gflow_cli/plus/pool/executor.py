@@ -10,17 +10,16 @@ reuse its live Chrome window instead of paying a cold start every time.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sqlite3
 import struct
 import tempfile
 import uuid
-from collections.abc import Callable, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AsyncExitStack, contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -31,20 +30,24 @@ from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports.migrated_video_upscale import VALID_VIDEO_SCALES
 from gflow_cli.api.video import MAX_REFERENCE_VIDEOS, is_media_uuid
 from gflow_cli.cli_image import lookup_project_in_catalog
-from gflow_cli.config import Settings, get_settings
+from gflow_cli.config import get_settings
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.errors import GFlowError, QueueSchemaError, TransportTimeoutError, exit_code_for
 from gflow_cli.plus.config import get_plus_settings
+from gflow_cli.plus.pool import flow_adapter
 from gflow_cli.plus.pool.browser_pool import get_warm_browser_pool
-from gflow_cli.plus.pool.models import ChargedState, ExecutionOutcome
+from gflow_cli.plus.pool.models import ChargedState, ExecutionOutcome, parse_json_dict
 from gflow_cli.plus.pool.state_store import open_readonly_sqlite
 from gflow_cli.plus.pool.workflows import is_job_ref, payload_has_job_refs
 from gflow_cli.plus.win_stealth import taskbar_stealth_guard
 from gflow_cli.worker import codec
-from gflow_cli.worker.daemon import FlowWorker
 from gflow_cli.worker.queue import QueueTask
 
+if TYPE_CHECKING:
+    from gflow_cli.worker.daemon import FlowWorker
+
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_FULLBOX_HEADER_BYTES = 8
 _PLAYWRIGHT_TIMEOUT_CLASS = (
     f"{PlaywrightTimeoutError.__module__}.{PlaywrightTimeoutError.__qualname__}"
 )
@@ -85,7 +88,7 @@ def _mvhd_seconds(moov: bytes) -> float | None:
     at = moov.find(b"mvhd")
     if at < 4:
         return None
-    fields = at + 8  # past the box type, version and flags
+    fields = at + _FULLBOX_HEADER_BYTES
     if moov[at + 4] == 1:
         timescale, duration = struct.unpack_from(">IQ", moov, fields + 16)
     else:
@@ -123,37 +126,46 @@ def check_existing_output(payload: dict[str, Any]) -> Path | None:
     return None
 
 
+@contextmanager
+def _open_gflow_db_ro(db_path: Path | None = None) -> Generator[sqlite3.Connection | None]:
+    resolved_db = db_path
+    if resolved_db is None:
+        settings = get_settings()
+        resolved_db = settings.db_path or (settings.home / "gflow.db")
+    if not resolved_db.is_file():
+        yield None
+        return
+    try:
+        con = open_readonly_sqlite(resolved_db)
+    except sqlite3.Error:
+        yield None
+        return
+    try:
+        yield con
+    finally:
+        con.close()
+
+
 def lookup_media_owner(
     media_id: str,
     *,
     db_path: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve ``(profile_name, flow_project_id)`` for a catalogued Flow ``media_id``."""
-    settings = get_settings()
-    resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
-    if not resolved_db.is_file():
-        return None, None
-    con = open_readonly_sqlite(resolved_db)
-    try:
-        row = con.execute(
-            """
-            SELECT profile_name, flow_project_id
-            FROM assets
-            WHERE flow_media_id = ?
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            (media_id,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None, None
-    finally:
-        con.close()
+    with _open_gflow_db_ro(db_path) as con:
+        if con is None:
+            return None, None
+        try:
+            row = con.execute(
+                "SELECT profile_name, flow_project_id FROM assets "
+                "WHERE flow_media_id = ? ORDER BY created_at DESC LIMIT 1",
+                (media_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None, None
     if row is None:
         return None, None
-    profile_name = str(row[0]) if row[0] else None
-    project_id = str(row[1]) if row[1] else None
-    return profile_name, project_id
+    return (str(row[0]) if row[0] else None), (str(row[1]) if row[1] else None)
 
 
 def _query_media_local_paths(
@@ -186,19 +198,13 @@ def lookup_media_local_path(
     db_path: Path | None = None,
 ) -> Path | None:
     """Resolve an existing on-disk local path for a catalogued Flow ``media_id``."""
-    settings = get_settings()
-    resolved_db = db_path or settings.db_path or (settings.home / "gflow.db")
-    if not resolved_db.is_file():
-        return None
-    con: sqlite3.Connection | None = None
-    try:
-        con = open_readonly_sqlite(resolved_db)
-        paths = _query_media_local_paths(con, media_id)
-    except sqlite3.Error:
-        return None
-    finally:
-        if con is not None:
-            con.close()
+    with _open_gflow_db_ro(db_path) as con:
+        if con is None:
+            return None
+        try:
+            paths = _query_media_local_paths(con, media_id)
+        except sqlite3.Error:
+            return None
     for raw in paths:
         if (candidate := Path(raw)).is_file() and candidate.stat().st_size > 0:
             return candidate
@@ -437,13 +443,6 @@ def validate_payload(
     return codec.encode_payload(task_type, decoded)
 
 
-def _settings_with_proxy(proxy: str | None) -> Settings:
-    settings = get_settings()
-    if proxy and proxy != settings.browser_proxy:
-        return settings.model_copy(update={"browser_proxy": proxy})
-    return settings
-
-
 async def _prepare_stripped_reference_videos(
     encoded: dict[str, Any], stack: AsyncExitStack
 ) -> dict[str, Any]:
@@ -472,6 +471,27 @@ async def _prepare_stripped_reference_videos(
     return updated
 
 
+def _fail_outcome(
+    profile: str,
+    error_type: str,
+    error_detail: str,
+    *,
+    media_id: str | None = None,
+    charged: ChargedState = "no",
+    indeterminate: bool = False,
+    exit_code: int | None = None,
+) -> ExecutionOutcome:
+    return ExecutionOutcome(
+        status="indeterminate" if indeterminate else "failed",
+        profile=profile,
+        media_id=media_id,
+        error_type=error_type,
+        error_detail=error_detail,
+        charged=charged,
+        exit_code=exit_code,
+    )
+
+
 async def execute_via_worker(
     profile: str,
     task_type: str,
@@ -485,19 +505,12 @@ async def execute_via_worker(
     try:
         encoded = validate_payload(task_type, payload)
     except QueueSchemaError as exc:
-        return ExecutionOutcome(
-            status="failed",
-            profile=profile,
-            error_type=exc.problem_type,
-            error_detail=exc.detail or str(exc),
-            charged="no",
-            exit_code=30,
-        )
+        return _fail_outcome(profile, exc.problem_type, exc.detail or str(exc), exit_code=30)
 
     if task_type in MEDIA_EDIT_TASK_TYPES:
         return await _execute_media_edit(profile, task_type, encoded, proxy=proxy)
 
-    settings = _settings_with_proxy(proxy)
+    settings = flow_adapter.settings_with_proxy(proxy, base=get_settings())
     db_path = settings.resolved_db_path()
     resolved_task_id = task_id or f"plus-{uuid.uuid4().hex[:12]}"
     claimant = f"plus:{profile}:{os.getpid()}"
@@ -522,7 +535,7 @@ async def execute_via_worker(
             settings=settings,
         )
 
-    worker = FlowWorker(
+    worker = flow_adapter.create_flow_worker(
         profile_name=profile,
         db_path=str(db_path),
         client_opener=_open_client,
@@ -542,12 +555,8 @@ async def execute_via_worker(
             )
             claimed = worker.repo.claim_task(resolved_task_id, claimant)
             if claimed is None:
-                return ExecutionOutcome(
-                    status="failed",
-                    profile=profile,
-                    error_type="claim-failed",
-                    error_detail=f"Failed to claim queued task {resolved_task_id}",
-                    charged="no",
+                return _fail_outcome(
+                    profile, "claim-failed", f"Failed to claim queued task {resolved_task_id}"
                 )
             async with taskbar_stealth_guard():
                 stalled = await run_with_presubmit_watchdog(
@@ -561,24 +570,17 @@ async def execute_via_worker(
                 return _presubmit_stall_outcome(profile)
     except GFlowError as exc:
         charged: ChargedState = exc.charged if claimed is not None else "no"
-        return ExecutionOutcome(
-            status="failed",
-            profile=profile,
-            error_type=exc.problem_type,
-            error_detail=exc.detail or str(exc),
-            charged=charged,
-        )
-    except Exception as exc:  # noqa: BLE001 — fail closed on unexpected post-submit errors
+        return _fail_outcome(profile, exc.problem_type, exc.detail or str(exc), charged=charged)
+    except Exception as exc:
         return _unexpected_worker_outcome(profile, claimed, worker, resolved_task_id, exc)
     finally:
         worker.close()
 
     if final is None:
-        return ExecutionOutcome(
-            status="failed",
-            profile=profile,
-            error_type="task-missing",
-            error_detail=f"Task {resolved_task_id} vanished after execution",
+        return _fail_outcome(
+            profile,
+            "task-missing",
+            f"Task {resolved_task_id} vanished after execution",
             charged="maybe",
         )
     return _outcome_from_task(final, profile=profile, db_path=db_path)
@@ -621,14 +623,14 @@ def _unexpected_worker_outcome(
     if claimed is not None:
         try:
             post_submit = not _still_presubmit(worker.repo.read_checkpoint(resolved_task_id))
-        except Exception:  # noqa: BLE001 — unreadable checkpoint must assume possible spend
+        except Exception:
             post_submit = True
-    return ExecutionOutcome(
-        status="indeterminate" if post_submit else "failed",
-        profile=profile,
-        error_type=type(exc).__name__,
-        error_detail=str(exc),
+    return _fail_outcome(
+        profile,
+        type(exc).__name__,
+        str(exc),
         charged="maybe" if post_submit else "no",
+        indeterminate=post_submit,
     )
 
 
@@ -693,13 +695,13 @@ async def _run_edit_on_client(
     )
     if target is None:
         billed = mark_billed(check_only=True)
-        return ExecutionOutcome(
-            status="indeterminate" if billed else "failed",
-            profile=profile,
+        return _fail_outcome(
+            profile,
+            "extend-incomplete",
+            "Flow extend finished without returning a video file.",
             media_id=getattr(outcome, "media_id", None) or media_id,
-            error_type="extend-incomplete",
-            error_detail="Flow extend finished without returning a video file.",
             charged="maybe" if billed else "no",
+            indeterminate=billed,
         )
     new_media_id = getattr(outcome, "media_id", None) or media_id
     paths = (str(target),)
@@ -723,7 +725,7 @@ async def _execute_media_edit(
     proxy: str | None = None,
 ) -> ExecutionOutcome:
     """Execute ``upscale_image``, ``upscale_video``, or ``extend_video`` via WarmBrowserPool."""
-    settings = _settings_with_proxy(proxy)
+    settings = flow_adapter.settings_with_proxy(proxy, base=get_settings())
     media_id = str(payload["media_id"])
     project_id = str(payload.get("project_id") or "").strip() or lookup_project_in_catalog(
         media_id, profile
@@ -732,16 +734,12 @@ async def _execute_media_edit(
         _, catalog_proj = lookup_media_owner(media_id)
         project_id = catalog_proj
     if not project_id:
-        return ExecutionOutcome(
-            status="failed",
-            profile=profile,
+        return _fail_outcome(
+            profile,
+            "project-required",
+            f"Could not resolve owning project for media {media_id!r} on profile {profile!r}. "
+            "Pass project_id explicitly.",
             media_id=media_id,
-            error_type="project-required",
-            error_detail=(
-                f"Could not resolve owning project for media {media_id!r} on profile {profile!r}. "
-                "Pass project_id explicitly."
-            ),
-            charged="no",
         )
 
     output_root = Path(str(payload["out_dir"])) if payload.get("out_dir") else settings.output_dir
@@ -784,22 +782,22 @@ async def _execute_media_edit(
         charged: ChargedState = (
             exc.charged if exc.charged != "no" else ("maybe" if started_billed else "no")
         )
-        return ExecutionOutcome(
-            status="indeterminate" if charged != "no" else "failed",
-            profile=profile,
+        return _fail_outcome(
+            profile,
+            exc.problem_type,
+            exc.detail or str(exc),
             media_id=media_id,
-            error_type=exc.problem_type,
-            error_detail=exc.detail or str(exc),
             charged=charged,
+            indeterminate=charged != "no",
         )
-    except Exception as exc:  # noqa: BLE001 — fail closed if edit raised after billing started
-        return ExecutionOutcome(
-            status="indeterminate" if started_billed else "failed",
-            profile=profile,
+    except Exception as exc:
+        return _fail_outcome(
+            profile,
+            type(exc).__name__,
+            str(exc),
             media_id=media_id,
-            error_type=type(exc).__name__,
-            error_detail=str(exc),
             charged="maybe" if started_billed else "no",
+            indeterminate=started_billed,
         )
 
 
@@ -926,21 +924,17 @@ async def run_with_presubmit_watchdog(worker: Any, claimed: QueueTask, *, limit_
         await run
         return False
     finally:
-        if not run.done():  # this coroutine itself was cancelled
+        if not run.done():
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
 
 
 def _presubmit_stall_outcome(profile: str) -> ExecutionOutcome:
-    return ExecutionOutcome(
-        status="failed",
-        profile=profile,
-        error_type=PRESUBMIT_STALL,
-        error_detail=(
-            "The job was still before its submit (browser start, project or uploads) when "
-            "the pre-submit watchdog stopped it; nothing was sent to Flow."
-        ),
-        charged="no",
+    return _fail_outcome(
+        profile,
+        PRESUBMIT_STALL,
+        "The job was still before its submit (browser start, project or uploads) when "
+        "the pre-submit watchdog stopped it; nothing was sent to Flow.",
     )
 
 
@@ -974,16 +968,9 @@ def _extract_asset_meta(row: Any) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     if row[0]:
         meta["project_id"] = str(row[0])
-    raw_meta = row[1]
-    if not isinstance(raw_meta, str) or not raw_meta.strip():
+    parsed_dict = parse_json_dict(row[1])
+    if not parsed_dict:
         return meta
-    try:
-        parsed = json.loads(raw_meta)
-    except ValueError:
-        return meta
-    if not isinstance(parsed, dict):
-        return meta
-    parsed_dict = cast("dict[str, Any]", parsed)
     dname = parsed_dict.get("display_name")
     if isinstance(dname, str) and dname.strip():
         meta["display_name"] = dname.strip()
@@ -995,43 +982,31 @@ def _extract_asset_meta(row: Any) -> dict[str, Any]:
 
 def _resolve_catalog_metadata(media_id: str | None, *, db_path: Path) -> dict[str, Any]:
     """Read ``flow_project_id``, ``display_name``, and ``quoted_credits`` from ``gflow.db``."""
-    if not media_id or not db_path.exists():
+    if not media_id:
         return {}
-    con: sqlite3.Connection | None = None
-    try:
-        con = open_readonly_sqlite(db_path)
-        row = con.execute(
-            """
-            SELECT flow_project_id, metadata_json
-            FROM assets
-            WHERE flow_media_id = ?
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            (media_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return {}
-    finally:
-        if con is not None:
-            con.close()
+    with _open_gflow_db_ro(db_path) as con:
+        if con is None:
+            return {}
+        try:
+            row = con.execute(
+                "SELECT flow_project_id, metadata_json FROM assets "
+                "WHERE flow_media_id = ? ORDER BY created_at DESC LIMIT 1",
+                (media_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return {}
     return _extract_asset_meta(row) if row is not None else {}
 
 
 def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
-    existing = check_existing_output(task.payload)
-    if existing is not None:
+    if (existing := check_existing_output(task.payload)) is not None:
         return (str(existing),)
-    if not task.flow_media_id or not db_path.exists():
+    if not task.flow_media_id:
         return ()
-    try:
-        con = open_readonly_sqlite(db_path)
-    except sqlite3.Error:
-        return ()
-    try:
-        paths = _query_media_local_paths(con, task.flow_media_id, exclude_superseded=True)
-    except sqlite3.Error:
-        return ()
-    finally:
-        con.close()
-    return tuple(paths)
+    with _open_gflow_db_ro(db_path) as con:
+        if con is None:
+            return ()
+        try:
+            return tuple(_query_media_local_paths(con, task.flow_media_id, exclude_superseded=True))
+        except sqlite3.Error:
+            return ()

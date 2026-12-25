@@ -27,7 +27,7 @@ async def run_recovery_loop(
     while True:
         try:
             get_manager().recover_orphans()
-        except Exception as exc:  # noqa: BLE001 — a failed pass must not end the server
+        except Exception as exc:
             log.warning("plus.pool.recovery_failed", error=type(exc).__name__, exc_info=exc)
         if interval <= 0:
             return

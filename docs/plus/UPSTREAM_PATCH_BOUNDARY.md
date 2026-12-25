@@ -27,6 +27,8 @@ mirrored in `gflow_cli.plus.pool.flow_adapter.UPSTREAM_PATCH_BOUNDARY` and
 | `src/gflow_cli/api/transports/_mc_error_watch.py` | Clean helper module porting upstream `#2168` agent composer error-row fast-fail while keeping `_mc_submit_observe.py` within size limits. |
 | `src/gflow_cli/services/credits.py` | Adds `proxy` forwarding on `inspect_profile`. |
 | `src/gflow_cli/mcp/server.py` | Registers `gflow_plus_*` MCP tools and hides legacy sync tools when `GFLOW_PLUS_HIDE_SYNC_TOOLS=1`. |
+| `src/gflow_cli/mcp/tools.py` | Routes `gflow_download_media` through `gflow_cli.plus.pool.media_recovery.download_media_via_pool`. |
+| `src/gflow_cli/mcp/resources.py` | Imports `PLUS_SPEND_TOOLS` from `gflow_cli.plus.mcp_plus` to classify spend-capable MCP tools. |
 | `src/gflow_cli/cli.py` | Mounts the `gflow plus` subcommand group and removes upstream `gflow update`. |
 
 ## Classifying Future Upstream Commits

@@ -13,34 +13,31 @@ import threading
 import weakref
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self, TypeVar, cast
 
-from gflow_cli.plus.pool.models import JobKind, JobStatus, PoolJob
+from gflow_cli.plus.pool.models import (
+    ALL_JOB_STATUSES,
+    VALID_JOB_KINDS,
+    JobKind,
+    JobStatus,
+    PoolJob,
+    parse_json_dict,
+    remove_capability_cooldown,
+    utc_now_iso,
+)
 
 _T = TypeVar("_T")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS plus_jobs (
-    job_id TEXT PRIMARY KEY,
-    batch_id TEXT,
-    label TEXT,
-    kind TEXT NOT NULL,
-    task_type TEXT NOT NULL,
-    status TEXT NOT NULL,
-    preferred_profile TEXT,
-    assigned_profile TEXT,
-    payload_json TEXT NOT NULL,
-    result_json TEXT,
-    error_json TEXT,
-    may_have_spent INTEGER NOT NULL DEFAULT 0,
-    attempts_json TEXT NOT NULL DEFAULT '[]',
-    depends_on_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    owner TEXT,
-    superseded_by TEXT,
+    job_id TEXT PRIMARY KEY, batch_id TEXT, label TEXT, kind TEXT NOT NULL,
+    task_type TEXT NOT NULL, status TEXT NOT NULL, preferred_profile TEXT,
+    assigned_profile TEXT, payload_json TEXT NOT NULL, result_json TEXT, error_json TEXT,
+    may_have_spent INTEGER NOT NULL DEFAULT 0, attempts_json TEXT NOT NULL DEFAULT '[]',
+    depends_on_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL, owner TEXT, superseded_by TEXT,
     skip_if_exists INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_batch ON plus_jobs(batch_id);
@@ -51,47 +48,45 @@ CREATE INDEX IF NOT EXISTS idx_plus_jobs_label ON plus_jobs(label);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_created_at ON plus_jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_status_created ON plus_jobs(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_plus_jobs_updated_at ON plus_jobs(updated_at DESC, attempts_json);
-
 CREATE TABLE IF NOT EXISTS plus_account_state (
-    profile TEXT PRIMARY KEY,
-    credits INTEGER,
-    credits_checked_at REAL,
-    credits_attempt_at REAL,
-    cooldown_until REAL,
-    cooldown_reason TEXT,
-    capability_cooldowns_json TEXT NOT NULL DEFAULT '{}',
-    about_streak INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    last_used_at REAL,
-    disabled INTEGER NOT NULL DEFAULT 0,
-    proxy TEXT,
-    sticky_project_id TEXT,
-    sticky_project_updated_at REAL,
-    sticky_project_uses INTEGER NOT NULL DEFAULT 0
+    profile TEXT PRIMARY KEY, credits INTEGER, credits_checked_at REAL, credits_attempt_at REAL,
+    cooldown_until REAL, cooldown_reason TEXT, capability_cooldowns_json TEXT NOT NULL DEFAULT '{}',
+    about_streak INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_used_at REAL,
+    disabled INTEGER NOT NULL DEFAULT 0, proxy TEXT, sticky_project_id TEXT,
+    sticky_project_updated_at REAL, sticky_project_uses INTEGER NOT NULL DEFAULT 0
 );
-
 CREATE TABLE IF NOT EXISTS plus_egress_state (
-    egress_key TEXT PRIMARY KEY,
-    cooldown_until REAL,
-    cooldown_reason TEXT,
-    last_used_at REAL,
-    last_profile TEXT,
-    backoff_multiplier REAL NOT NULL DEFAULT 1.0,
+    egress_key TEXT PRIMARY KEY, cooldown_until REAL, cooldown_reason TEXT, last_used_at REAL,
+    last_profile TEXT, backoff_multiplier REAL NOT NULL DEFAULT 1.0,
     consecutive_successes INTEGER NOT NULL DEFAULT 0,
-    videos_since_breather INTEGER NOT NULL DEFAULT 0,
-    last_submit_ts REAL,
-    last_finish_ts REAL,
-    last_finish_profile TEXT,
-    current_cap INTEGER,
-    adaptive_clean_successes INTEGER NOT NULL DEFAULT 0,
-    speed_gear INTEGER,
-    gear_clean_successes INTEGER NOT NULL DEFAULT 0,
-    waf_events_json TEXT NOT NULL DEFAULT '[]',
+    videos_since_breather INTEGER NOT NULL DEFAULT 0, last_submit_ts REAL, last_finish_ts REAL,
+    last_finish_profile TEXT, current_cap INTEGER,
+    adaptive_clean_successes INTEGER NOT NULL DEFAULT 0, speed_gear INTEGER,
+    gear_clean_successes INTEGER NOT NULL DEFAULT 0, waf_events_json TEXT NOT NULL DEFAULT '[]',
     gear_reason TEXT
 );
 """
 
-_EGRESS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+_JOB_UPGRADE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("owner", "TEXT"),
+    ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("superseded_by", "TEXT"),
+    ("skip_if_exists", "INTEGER NOT NULL DEFAULT 1"),
+)
+_ACCOUNT_UPGRADE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("proxy", "TEXT"),
+    ("sticky_project_id", "TEXT"),
+    ("sticky_project_updated_at", "REAL"),
+    ("sticky_project_uses", "INTEGER NOT NULL DEFAULT 0"),
+    ("credits_attempt_at", "REAL"),
+    ("capability_cooldowns_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("about_streak", "INTEGER NOT NULL DEFAULT 0"),
+)
+_EGRESS_UPGRADE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("backoff_multiplier", "REAL NOT NULL DEFAULT 1.0"),
+    ("consecutive_successes", "INTEGER NOT NULL DEFAULT 0"),
+    ("videos_since_breather", "INTEGER NOT NULL DEFAULT 0"),
     ("last_submit_ts", "REAL"),
     ("last_finish_ts", "REAL"),
     ("last_finish_profile", "TEXT"),
@@ -104,8 +99,137 @@ _EGRESS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
-def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+@dataclass(frozen=True)
+class _TableUpsertSpec:
+    table: str
+    pk_col: str
+    insert_ignore_sql: str
+    columns: frozenset[str]
+    clear_groups: Mapping[str, Mapping[str, Any]]
+    bool_columns: frozenset[str] = frozenset()
+
+
+_ACCOUNT_SPEC = _TableUpsertSpec(
+    table="plus_account_state",
+    pk_col="profile",
+    insert_ignore_sql="INSERT OR IGNORE INTO plus_account_state (profile) VALUES (?)",
+    columns=frozenset(
+        {
+            "credits",
+            "credits_checked_at",
+            "cooldown_until",
+            "cooldown_reason",
+            "last_error",
+            "last_used_at",
+            *(col for col, _ in _ACCOUNT_UPGRADE_COLUMNS),
+        }
+    ),
+    clear_groups={
+        "clear_cooldown": {"cooldown_until": None, "cooldown_reason": None},
+        "clear_capability_cooldowns": {"capability_cooldowns_json": "{}"},
+        "clear_proxy": {"proxy": None},
+        "clear_sticky_project": {
+            "sticky_project_id": None,
+            "sticky_project_updated_at": None,
+            "sticky_project_uses": 0,
+        },
+    },
+    bool_columns=frozenset({"disabled"}),
+)
+_EGRESS_SPEC = _TableUpsertSpec(
+    table="plus_egress_state",
+    pk_col="egress_key",
+    insert_ignore_sql="INSERT OR IGNORE INTO plus_egress_state (egress_key) VALUES (?)",
+    columns=frozenset(
+        {
+            "cooldown_until",
+            "cooldown_reason",
+            "last_used_at",
+            "last_profile",
+            *(col for col, _ in _EGRESS_UPGRADE_COLUMNS),
+        }
+    ),
+    clear_groups={
+        "clear_cooldown": {"cooldown_until": None, "cooldown_reason": None},
+        "clear_current_cap": {"current_cap": None},
+        "clear_gear": {
+            "speed_gear": None,
+            "gear_clean_successes": 0,
+            "waf_events_json": "[]",
+            "gear_reason": None,
+        },
+    },
+)
+
+
+def _ensure_columns(
+    con: sqlite3.Connection, table: str, specs: tuple[tuple[str, str], ...]
+) -> None:
+    existing = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+    for column, decl in specs:
+        if column not in existing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+def _collect_patch_values(
+    spec: _TableUpsertSpec, patch: Mapping[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    values: dict[str, Any] = {}
+    clear_flags: list[str] = []
+    for key, val in patch.items():
+        if key in spec.clear_groups:
+            if val:
+                clear_flags.append(key)
+        elif key in spec.columns:
+            if val is not None:
+                values[key] = (1 if val else 0) if key in spec.bool_columns else val
+        else:
+            raise ValueError(f"Unsupported column {key!r} for {spec.table}")
+    for flag in clear_flags:
+        values.update(spec.clear_groups[flag])
+    return values, ("clear_cooldown" in clear_flags)
+
+
+def _upsert_assignment_sql(col: str, values: Mapping[str, Any], *, clear_cooldown: bool) -> str:
+    if not clear_cooldown and col == "cooldown_until":
+        return (
+            "cooldown_until = CASE "
+            "WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until "
+            "THEN excluded.cooldown_until ELSE cooldown_until END"
+        )
+    if not clear_cooldown and col == "cooldown_reason":
+        if "cooldown_until" in values:
+            return (
+                "cooldown_reason = CASE "
+                "WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until "
+                "THEN excluded.cooldown_reason ELSE cooldown_reason END"
+            )
+        return (
+            "cooldown_reason = CASE WHEN cooldown_until IS NULL "
+            "THEN excluded.cooldown_reason ELSE cooldown_reason END"
+        )
+    return f"{col} = excluded.{col}"
+
+
+def _patch_state_row(
+    con: sqlite3.Connection, spec: _TableUpsertSpec, pk_val: str, patch: Mapping[str, Any]
+) -> None:
+    """Apply a column-allowlisted partial upsert preserving untouched columns and CE-1/2/3."""
+    values, clear_cooldown = _collect_patch_values(spec, patch)
+    if not values:
+        con.execute(spec.insert_ignore_sql, (pk_val,))
+        return
+    cols = list(values.keys())
+    col_list = ", ".join((spec.pk_col, *cols))
+    marks = ", ".join("?" * (len(cols) + 1))
+    assignments = ", ".join(
+        _upsert_assignment_sql(col, values, clear_cooldown=clear_cooldown) for col in cols
+    )
+    con.execute(
+        f"INSERT INTO {spec.table} ({col_list}) VALUES ({marks}) "  # noqa: S608
+        f"ON CONFLICT({spec.pk_col}) DO UPDATE SET {assignments}",
+        (pk_val, *(values[col] for col in cols)),
+    )
 
 
 def open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
@@ -118,11 +242,7 @@ _OPEN_HOLDERS: set[_ConnectionHolder] = set()
 
 
 class _ConnectionHolder:
-    """Owns one persistent WAL SQLite connection without referencing ``PlusStateStore``.
-
-    Keeping the handle outside the store object lets ``weakref.finalize`` and ``atexit``
-    close connections deterministically on GC or process exit with zero reference cycles.
-    """
+    """Owns one persistent WAL SQLite connection without referencing ``PlusStateStore``."""
 
     __slots__ = ("con", "db_path", "lock", "tx_depth")
 
@@ -137,10 +257,7 @@ class _ConnectionHolder:
             con = self.con
             if con is None:
                 con = sqlite3.connect(
-                    self.db_path,
-                    timeout=10.0,
-                    isolation_level=None,
-                    check_same_thread=False,
+                    self.db_path, timeout=10.0, isolation_level=None, check_same_thread=False
                 )
                 try:
                     con.row_factory = sqlite3.Row
@@ -183,8 +300,52 @@ def _close_all_open_stores() -> None:
 atexit.register(_close_all_open_stores)
 
 
-class _StoreBase:
+class _ReadOpsMixin:
+    """Read-only queries shared by ``PlusStateStore`` and ``ReadOnlyStateStore``."""
+
     _db_path: Path
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def _query_rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        raise NotImplementedError
+
+    def get_account_state(self, profile: str) -> dict[str, Any]:
+        rows = self._query_rows("SELECT * FROM plus_account_state WHERE profile = ?", (profile,))
+        return dict(rows[0]) if rows else {}
+
+    def list_account_states(self) -> dict[str, dict[str, Any]]:
+        return {
+            str(r["profile"]): dict(r) for r in self._query_rows("SELECT * FROM plus_account_state")
+        }
+
+    def get_egress_state(self, egress_key: str) -> dict[str, Any]:
+        rows = self._query_rows(
+            "SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,)
+        )
+        return dict(rows[0]) if rows else {}
+
+    def list_egress_states(self) -> dict[str, dict[str, Any]]:
+        return {
+            str(r["egress_key"]): dict(r)
+            for r in self._query_rows("SELECT * FROM plus_egress_state")
+        }
+
+    def count_recent_jobs(self, *, limit: int = 20) -> int:
+        rows = self._query_rows(
+            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM plus_jobs LIMIT ?)",
+            (max(1, min(limit, 500)),),
+        )
+        return int(rows[0]["n"]) if rows else 0
+
+    def list_batches(self, *, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
+        sql, params = _batch_list_query(status, max(1, min(limit, 200)))
+        return [_row_to_batch_summary(row) for row in self._query_rows(sql, params)]
+
+
+class _StoreBase(_ReadOpsMixin):
     _conn_holder: _ConnectionHolder
     _finalizer: weakref.finalize[[], Any]
 
@@ -203,16 +364,15 @@ class _StoreBase:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def _query_rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        with self._connect(readonly=True) as con:
+            return con.execute(sql, params).fetchall()
+
     @contextmanager
     def _connect(
         self, *, init_wal: bool = False, readonly: bool = False
     ) -> Generator[sqlite3.Connection]:
-        """Serialize access to the persistent autocommit WAL connection under ``RLock``.
-
-        ``isolation_level=None`` keeps reads in autocommit mode so every ``SELECT`` sees
-        cross-instance/cross-process WAL commits immediately and never pins a snapshot.
-        Explicit ``BEGIN IMMEDIATE`` blocks commit on clean exit and roll back on error.
-        """
+        """Serialize access to the persistent autocommit WAL connection under ``RLock``."""
         holder = self._conn_holder
         with holder.lock:
             con = holder.ensure(init_wal=init_wal)
@@ -244,12 +404,7 @@ class _EgressPacingOps(_StoreBase):
         switch_gap: float,
         profile: str,
     ) -> float:
-        """Book the next submit slot on ``egress_key`` and return its timestamp.
-
-        In one ``BEGIN IMMEDIATE`` transaction, so two processes never book the same slot:
-        the slot is at least ``gap`` after the last booked submit and, when another profile
-        finished last on this egress, ``switch_gap`` after that finish.
-        """
+        """Book the next submit slot on ``egress_key`` and return its timestamp."""
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
@@ -284,9 +439,7 @@ class _EgressPacingOps(_StoreBase):
             )
 
     def set_active_profiles(
-        self,
-        active: Collection[str],
-        all_profiles: Collection[str],
+        self, active: Collection[str], all_profiles: Collection[str]
     ) -> tuple[list[str], list[str]]:
         """Atomically enable ``active`` and disable every other known profile in one transaction."""
         active_set = set(active)
@@ -300,25 +453,14 @@ class _EgressPacingOps(_StoreBase):
             }
             disabled = sorted((known | stored) - active_set)
             for name in enabled:
-                con.execute(
-                    "INSERT INTO plus_account_state (profile, disabled) VALUES (?, 0) "
-                    "ON CONFLICT(profile) DO UPDATE SET disabled = 0",
-                    (name,),
-                )
+                _patch_state_row(con, _ACCOUNT_SPEC, name, {"disabled": False})
             for name in disabled:
-                con.execute(
-                    "INSERT INTO plus_account_state (profile, disabled) VALUES (?, 1) "
-                    "ON CONFLICT(profile) DO UPDATE SET disabled = 1",
-                    (name,),
-                )
+                _patch_state_row(con, _ACCOUNT_SPEC, name, {"disabled": True})
         return enabled, disabled
 
 
 class _JobStatusOps(_StoreBase):
-    """Targeted job-row updates and counts that never rewrite a whole row.
-
-    Kept apart from ``PlusStateStore`` (which inherits them) to bound each class's surface.
-    """
+    """Targeted job-row updates and counts that never rewrite a whole row."""
 
     def claim_orphan(self, job_id: str, old_owner: str | None, new_owner: str) -> bool:
         """Atomically take an unfinished job from ``old_owner``; False if another process won."""
@@ -331,9 +473,7 @@ class _JobStatusOps(_StoreBase):
             return cur.rowcount == 1
 
     def create_retry_jobs_atomic(
-        self,
-        new_jobs: Sequence[PoolJob],
-        replacements: Mapping[str, str],
+        self, new_jobs: Sequence[PoolJob], replacements: Mapping[str, str]
     ) -> list[PoolJob]:
         """Atomically supersede originals and insert only claimed replacement jobs."""
         if not new_jobs:
@@ -379,66 +519,33 @@ class _JobStatusOps(_StoreBase):
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
                 "SELECT credits, cooldown_until, sticky_project_id, sticky_project_uses, "
-                "capability_cooldowns_json "
-                "FROM plus_account_state WHERE profile = ?",
+                "capability_cooldowns_json FROM plus_account_state WHERE profile = ?",
                 (profile,),
             ).fetchone()
-            updated_credits: int | None = None
-            updated_cap_json: str | None = None
-            clear_cd = True
-            sticky_uses: int | None = None
-            if row is not None:
-                if deduct_credits is not None and isinstance(row["credits"], int):
-                    # Local deduction estimates spend; never advance credits_checked_at so
-                    # stale cached balances still refresh once credit_cache_ttl_s expires.
-                    updated_credits = max(0, row["credits"] - max(0, deduct_credits))
-                cd_until = row["cooldown_until"]
-                clear_cd = cd_until is None or float(cd_until) <= now
-                if clear_capability:
-                    updated_cap_json = _remove_capability_cooldown_json(
-                        row["capability_cooldowns_json"], clear_capability, now=now
-                    )
-                if sticky_project_id:
-                    prev_pid = row["sticky_project_id"]
-                    prev_uses = int(row["sticky_project_uses"] or 0)
-                    if skipped_existing:
-                        sticky_uses = prev_uses if prev_pid == sticky_project_id else 0
-                    else:
-                        sticky_uses = (prev_uses + 1) if prev_pid == sticky_project_id else 1
-            elif sticky_project_id:
-                sticky_uses = 0 if skipped_existing else 1
-            _upsert_account_row_in_tx(
-                con,
-                profile=profile,
-                credits=updated_credits,
-                last_used_at=now,
-                last_error="",
-                clear_cooldown=clear_cd,
-                capability_cooldowns_json=updated_cap_json,
-                about_streak=0 if not skipped_existing else None,
+            patch = _build_account_success_patch(
+                row,
+                now=now,
+                deduct_credits=deduct_credits,
                 sticky_project_id=sticky_project_id,
-                sticky_project_updated_at=now if sticky_project_id else None,
-                sticky_project_uses=sticky_uses,
+                skipped_existing=skipped_existing,
+                clear_capability=clear_capability,
             )
+            _patch_state_row(con, _ACCOUNT_SPEC, profile, patch)
 
     def apply_egress_update_tx(
         self,
         egress_key: str,
         compute: Callable[[dict[str, Any]], tuple[_T, dict[str, Any]]],
     ) -> _T:
-        """Read-modify-write one ``plus_egress_state`` row inside ``BEGIN IMMEDIATE``.
-
-        ``compute(eg_st)`` returns ``(result, updates_dict)``.
-        """
+        """Read-modify-write one ``plus_egress_state`` row inside ``BEGIN IMMEDIATE``."""
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
                 "SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,)
             ).fetchone()
-            eg_st = dict(row) if row is not None else {}
-            result, updates = compute(eg_st)
+            result, updates = compute(dict(row) if row is not None else {})
             if updates:
-                _upsert_egress_row_in_tx(con, egress_key, **updates)
+                _patch_state_row(con, _EGRESS_SPEC, egress_key, updates)
             return result
 
     def mark_job_recovered_atomic(
@@ -454,14 +561,12 @@ class _JobStatusOps(_StoreBase):
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
-                "SELECT status, result_json FROM plus_jobs WHERE job_id = ?",
-                (job_id,),
+                "SELECT status, result_json FROM plus_jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
             if row is None or str(row["status"]) == "running":
                 return False
-            existing_result = _parse_json_object(row["result_json"])
             merged: dict[str, Any] = {
-                **existing_result,
+                **parse_json_dict(row["result_json"]),
                 "profile": profile,
                 "media_id": media_id,
                 "output_paths": [final_path],
@@ -471,9 +576,8 @@ class _JobStatusOps(_StoreBase):
             if project_id:
                 merged["project_id"] = project_id
             cur = con.execute(
-                "UPDATE plus_jobs SET "
-                "status = 'succeeded', assigned_profile = ?, result_json = ?, "
-                "error_json = NULL, may_have_spent = 0, updated_at = ? "
+                "UPDATE plus_jobs SET status = 'succeeded', assigned_profile = ?, "
+                "result_json = ?, error_json = NULL, may_have_spent = 0, updated_at = ? "
                 "WHERE job_id = ? AND status != 'running'",
                 (profile, json.dumps(merged, ensure_ascii=False), utc_now_iso(), job_id),
             )
@@ -491,100 +595,43 @@ class _JobStatusOps(_StoreBase):
 
     def count_job_statuses(self, batch_id: str | None = None) -> dict[str, int]:
         """Job count per status, over one batch or every job, with no row limit."""
-        with self._connect(readonly=True) as con:
-            if batch_id is None:
-                rows = con.execute(
-                    "SELECT status, COUNT(*) AS n FROM plus_jobs GROUP BY status"
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? "
-                    "GROUP BY status",
-                    (batch_id,),
-                ).fetchall()
-        counts = dict.fromkeys(_ALL_STATUSES, 0)
+        sql = (
+            "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? GROUP BY status"
+            if batch_id is not None
+            else "SELECT status, COUNT(*) AS n FROM plus_jobs GROUP BY status"
+        )
+        rows = self._query_rows(sql, (batch_id,) if batch_id is not None else ())
+        counts = dict.fromkeys(ALL_JOB_STATUSES, 0)
         for row in rows:
             counts[str(row["status"])] = int(row["n"])
         return counts
 
-    def mark_jobs_superseded(self, replacements: Mapping[str, str]) -> int:
-        """Record ``superseded_by`` on retried jobs so repeated retries never double-queue them."""
-        if not replacements:
-            return 0
-        now = utc_now_iso()
-        changed = 0
-        with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            for orig_id, new_id in replacements.items():
-                cur = con.execute(
-                    "UPDATE plus_jobs SET superseded_by = ?, updated_at = ? "
-                    "WHERE job_id = ? AND superseded_by IS NULL",
-                    (new_id, now, orig_id),
-                )
-                changed += cur.rowcount
-        return changed
-
-    def count_recent_jobs(self, *, limit: int = 20) -> int:
-        """Lightweight count of up to ``limit`` rows without deserializing ``PoolJob`` JSON."""
-        capped = max(1, min(limit, 500))
-        with self._connect(readonly=True) as con:
-            row = con.execute(
-                "SELECT COUNT(*) AS n FROM (SELECT 1 FROM plus_jobs LIMIT ?)",
-                (capped,),
-            ).fetchone()
-        return int(row["n"]) if row is not None else 0
-
     def cancel_queued_jobs(
-        self,
-        *,
-        job_ids: Sequence[str] | None = None,
-        batch_id: str | None = None,
+        self, *, job_ids: Sequence[str] | None = None, batch_id: str | None = None
     ) -> tuple[list[str], dict[str, int]]:
         """Atomically cancel queued jobs in a batch or ID list; return cancelled IDs and counts."""
         now = utc_now_iso()
-        cancelled_ids: list[str] = []
-        counts = dict.fromkeys(_ALL_STATUSES, 0)
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             if batch_id is not None:
-                cancelled_ids, counts = _cancel_batch_in_tx(con, batch_id, now)
-            elif job_ids:
-                cancelled_ids, counts = _cancel_job_ids_in_tx(con, job_ids, now)
-        return cancelled_ids, counts
+                return _cancel_scope_in_tx(con, by_batch=True, param=batch_id, now=now)
+            if job_ids:
+                unique_json = json.dumps(list(dict.fromkeys(job_ids)))
+                return _cancel_scope_in_tx(con, by_batch=False, param=unique_json, now=now)
+        return [], dict.fromkeys(ALL_JOB_STATUSES, 0)
 
-    def list_batches(
-        self,
-        *,
-        limit: int = 20,
-        status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """List recent ``batch_id`` summaries via indexed ``GROUP BY``."""
-        capped = max(1, min(limit, 200))
-        sql, params = _batch_list_query(status, capped)
-        with self._connect(readonly=True) as con:
-            rows = con.execute(sql, params).fetchall()
-        return [_row_to_batch_summary(row) for row in rows]
-
-    def list_jobs_by_label(
-        self,
-        pattern: str,
-        *,
-        batch_id: str | None = None,
-    ) -> list[PoolJob]:
+    def list_jobs_by_label(self, pattern: str, *, batch_id: str | None = None) -> list[PoolJob]:
         """Return jobs whose ``label`` matches SQL ``LIKE`` ``pattern``."""
-        with self._connect(readonly=True) as con:
-            if batch_id is not None:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE batch_id = ? AND label LIKE ? "
-                    "ORDER BY created_at DESC",
-                    (batch_id, pattern),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE label LIKE ? ORDER BY created_at DESC",
-                    (pattern,),
-                ).fetchall()
-        return [_row_to_job(r) for r in rows]
+        if batch_id is not None:
+            sql = (
+                "SELECT * FROM plus_jobs WHERE batch_id = ? AND label LIKE ? "
+                "ORDER BY created_at DESC"
+            )
+            params: tuple[Any, ...] = (batch_id, pattern)
+        else:
+            sql = "SELECT * FROM plus_jobs WHERE label LIKE ? ORDER BY created_at DESC"
+            params = (pattern,)
+        return [_row_to_job(r) for r in self._query_rows(sql, params)]
 
 
 class PlusStateStore(_JobStatusOps, _EgressPacingOps):
@@ -597,81 +644,12 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         try:
             with self._connect(init_wal=True) as con:
                 con.executescript(_SCHEMA_SQL)
-                columns = {r["name"] for r in con.execute("PRAGMA table_info(plus_jobs)")}
-                if "owner" not in columns:
-                    con.execute("ALTER TABLE plus_jobs ADD COLUMN owner TEXT")
-                if "depends_on_json" not in columns:
-                    con.execute(
-                        "ALTER TABLE plus_jobs ADD COLUMN "
-                        "depends_on_json TEXT NOT NULL DEFAULT '[]'"
-                    )
-                if "superseded_by" not in columns:
-                    con.execute("ALTER TABLE plus_jobs ADD COLUMN superseded_by TEXT")
-                if "skip_if_exists" not in columns:
-                    con.execute(
-                        "ALTER TABLE plus_jobs ADD COLUMN skip_if_exists INTEGER NOT NULL DEFAULT 1"
-                    )
-                self._upgrade_account_columns(con)
-                self._upgrade_egress_columns(con)
+                _ensure_columns(con, "plus_jobs", _JOB_UPGRADE_COLUMNS)
+                _ensure_columns(con, "plus_account_state", _ACCOUNT_UPGRADE_COLUMNS)
+                _ensure_columns(con, "plus_egress_state", _EGRESS_UPGRADE_COLUMNS)
         except BaseException:
             self.close()
             raise
-
-    @staticmethod
-    def _upgrade_account_columns(con: sqlite3.Connection) -> None:
-        acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_account_state)")}
-        for column, decl in (
-            ("disabled", "INTEGER NOT NULL DEFAULT 0"),
-            ("proxy", "TEXT"),
-            ("sticky_project_id", "TEXT"),
-            ("sticky_project_updated_at", "REAL"),
-            ("sticky_project_uses", "INTEGER NOT NULL DEFAULT 0"),
-            ("credits_attempt_at", "REAL"),
-            ("capability_cooldowns_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("about_streak", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if column not in acc_cols:
-                con.execute(f"ALTER TABLE plus_account_state ADD COLUMN {column} {decl}")
-
-    @staticmethod
-    def _upgrade_egress_columns(con: sqlite3.Connection) -> None:
-        eg_cols = {r["name"] for r in con.execute("PRAGMA table_info(plus_egress_state)")}
-        if "backoff_multiplier" not in eg_cols:
-            con.execute(
-                "ALTER TABLE plus_egress_state ADD COLUMN "
-                "backoff_multiplier REAL NOT NULL DEFAULT 1.0"
-            )
-        if "consecutive_successes" not in eg_cols:
-            con.execute(
-                "ALTER TABLE plus_egress_state ADD COLUMN "
-                "consecutive_successes INTEGER NOT NULL DEFAULT 0"
-            )
-        if "videos_since_breather" not in eg_cols:
-            con.execute(
-                "ALTER TABLE plus_egress_state ADD COLUMN "
-                "videos_since_breather INTEGER NOT NULL DEFAULT 0"
-            )
-        for column, decl in _EGRESS_EXTRA_COLUMNS:
-            if column not in eg_cols:
-                con.execute(f"ALTER TABLE plus_egress_state ADD COLUMN {column} {decl}")
-
-    @property
-    def db_path(self) -> Path:
-        return self._db_path
-
-    # --- Account state ------------------------------------------------------
-
-    def get_account_state(self, profile: str) -> dict[str, Any]:
-        with self._connect(readonly=True) as con:
-            row = con.execute(
-                "SELECT * FROM plus_account_state WHERE profile = ?", (profile,)
-            ).fetchone()
-        return dict(row) if row is not None else {}
-
-    def list_account_states(self) -> dict[str, dict[str, Any]]:
-        with self._connect(readonly=True) as con:
-            rows = con.execute("SELECT * FROM plus_account_state").fetchall()
-        return {str(r["profile"]): dict(r) for r in rows}
 
     def upsert_account_state(
         self,
@@ -696,29 +674,9 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         sticky_project_uses: int | None = None,
         clear_sticky_project: bool = False,
     ) -> None:
+        patch = {k: v for k, v in locals().items() if k not in ("self", "profile")}
         with self._connect() as con:
-            _upsert_account_row_in_tx(
-                con,
-                profile=profile,
-                credits=credits,
-                credits_checked_at=credits_checked_at,
-                credits_attempt_at=credits_attempt_at,
-                cooldown_until=cooldown_until,
-                cooldown_reason=cooldown_reason,
-                capability_cooldowns_json=capability_cooldowns_json,
-                clear_capability_cooldowns=clear_capability_cooldowns,
-                about_streak=about_streak,
-                last_error=last_error,
-                last_used_at=last_used_at,
-                clear_cooldown=clear_cooldown,
-                disabled=disabled,
-                proxy=proxy,
-                clear_proxy=clear_proxy,
-                sticky_project_id=sticky_project_id,
-                sticky_project_updated_at=sticky_project_updated_at,
-                sticky_project_uses=sticky_project_uses,
-                clear_sticky_project=clear_sticky_project,
-            )
+            _patch_state_row(con, _ACCOUNT_SPEC, profile, patch)
 
     def clear_all_cooldowns(self) -> int:
         """Clear cooldowns across every stored profile and egress group."""
@@ -731,50 +689,34 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
                 "OR capability_cooldowns_json != '{}' OR about_streak != 0"
             )
             con.execute(
-                "UPDATE plus_egress_state "
-                "SET cooldown_until = NULL, cooldown_reason = NULL, "
-                "backoff_multiplier = 1.0, consecutive_successes = 0, "
-                "current_cap = NULL, adaptive_clean_successes = 0, "
-                "speed_gear = NULL, gear_clean_successes = 0, "
+                "UPDATE plus_egress_state SET cooldown_until = NULL, cooldown_reason = NULL, "
+                "backoff_multiplier = 1.0, consecutive_successes = 0, current_cap = NULL, "
+                "adaptive_clean_successes = 0, speed_gear = NULL, gear_clean_successes = 0, "
                 "waf_events_json = '[]', gear_reason = NULL "
                 "WHERE cooldown_until IS NOT NULL OR cooldown_reason IS NOT NULL "
                 "OR backoff_multiplier != 1.0 OR current_cap IS NOT NULL "
-                "OR adaptive_clean_successes != 0 "
-                "OR speed_gear IS NOT NULL OR gear_clean_successes != 0 "
-                "OR waf_events_json != '[]' OR gear_reason IS NOT NULL"
+                "OR adaptive_clean_successes != 0 OR speed_gear IS NOT NULL "
+                "OR gear_clean_successes != 0 OR waf_events_json != '[]' "
+                "OR gear_reason IS NOT NULL"
             )
             return cur.rowcount
 
     def clear_all_sticky_projects(self) -> int:
         """Clear cached sticky Flow projects across every stored profile."""
         with self._connect() as con:
-            cur = con.execute(
+            return con.execute(
                 "UPDATE plus_account_state "
                 "SET sticky_project_id = NULL, sticky_project_updated_at = NULL, "
                 "sticky_project_uses = 0 "
                 "WHERE sticky_project_id IS NOT NULL OR sticky_project_uses != 0"
-            )
-            return cur.rowcount
+            ).rowcount
 
     def clear_all_proxies(self) -> int:
         """Clear persisted per-profile proxy overrides across every stored profile."""
         with self._connect() as con:
-            cur = con.execute("UPDATE plus_account_state SET proxy = NULL WHERE proxy IS NOT NULL")
-            return cur.rowcount
-
-    # --- Egress state -------------------------------------------------------
-
-    def get_egress_state(self, egress_key: str) -> dict[str, Any]:
-        with self._connect(readonly=True) as con:
-            row = con.execute(
-                "SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,)
-            ).fetchone()
-        return dict(row) if row is not None else {}
-
-    def list_egress_states(self) -> dict[str, dict[str, Any]]:
-        with self._connect(readonly=True) as con:
-            rows = con.execute("SELECT * FROM plus_egress_state").fetchall()
-        return {str(r["egress_key"]): dict(r) for r in rows}
+            return con.execute(
+                "UPDATE plus_account_state SET proxy = NULL WHERE proxy IS NOT NULL"
+            ).rowcount
 
     def upsert_egress_state(
         self,
@@ -797,27 +739,9 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         gear_reason: str | None = None,
         clear_gear: bool = False,
     ) -> None:
+        patch = {k: v for k, v in locals().items() if k not in ("self", "egress_key")}
         with self._connect() as con:
-            _upsert_egress_row_in_tx(
-                con,
-                egress_key,
-                cooldown_until=cooldown_until,
-                cooldown_reason=cooldown_reason,
-                last_used_at=last_used_at,
-                last_profile=last_profile,
-                backoff_multiplier=backoff_multiplier,
-                consecutive_successes=consecutive_successes,
-                videos_since_breather=videos_since_breather,
-                current_cap=current_cap,
-                adaptive_clean_successes=adaptive_clean_successes,
-                clear_current_cap=clear_current_cap,
-                clear_cooldown=clear_cooldown,
-                speed_gear=speed_gear,
-                gear_clean_successes=gear_clean_successes,
-                waf_events_json=waf_events_json,
-                gear_reason=gear_reason,
-                clear_gear=clear_gear,
-            )
+            _patch_state_row(con, _EGRESS_SPEC, egress_key, patch)
 
     def prune_account_states(self, valid_profiles: Collection[str]) -> list[str]:
         """Delete state rows whose profile no longer exists on disk and return their names."""
@@ -827,14 +751,12 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
             rows = con.execute("SELECT profile FROM plus_account_state").fetchall()
             stale = sorted(str(r["profile"]) for r in rows if str(r["profile"]) not in keep)
             if stale:
-                marks = ",".join("?" * len(stale))
                 con.execute(
-                    f"DELETE FROM plus_account_state WHERE profile IN ({marks})",  # noqa: S608
-                    tuple(stale),
+                    "DELETE FROM plus_account_state WHERE profile IN "
+                    "(SELECT value FROM json_each(?))",
+                    (json.dumps(stale),),
                 )
         return stale
-
-    # --- Jobs ---------------------------------------------------------------
 
     def create_jobs(self, jobs: Sequence[PoolJob]) -> None:
         """Persist multiple newly created jobs in one SQLite transaction."""
@@ -857,32 +779,15 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         job.updated_at = utc_now_iso()
         with self._connect() as con:
             con.execute(
-                """
-                UPDATE plus_jobs SET
-                    status = ?,
-                    preferred_profile = ?,
-                    assigned_profile = ?,
-                    payload_json = ?,
-                    result_json = ?,
-                    error_json = ?,
-                    may_have_spent = ?,
-                    attempts_json = ?,
-                    depends_on_json = ?,
-                    updated_at = ?,
-                    owner = ?,
-                    superseded_by = ?
-                WHERE job_id = ?
-                """,
+                "UPDATE plus_jobs SET status = ?, preferred_profile = ?, assigned_profile = ?, "
+                "payload_json = ?, result_json = ?, error_json = ?, may_have_spent = ?, "
+                "attempts_json = ?, depends_on_json = ?, updated_at = ?, owner = ?, "
+                "superseded_by = ? WHERE job_id = ?",
                 (
                     job.status,
                     job.preferred_profile,
                     job.assigned_profile,
-                    json.dumps(job.payload, ensure_ascii=False),
-                    json.dumps(job.result, ensure_ascii=False) if job.result is not None else None,
-                    json.dumps(job.error, ensure_ascii=False) if job.error is not None else None,
-                    1 if job.may_have_spent else 0,
-                    json.dumps(job.attempts, ensure_ascii=False),
-                    json.dumps(job.depends_on, ensure_ascii=False),
+                    *_job_serialized_blobs(job),
                     job.updated_at,
                     job.owner,
                     job.superseded_by,
@@ -891,32 +796,23 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
             )
 
     def get_job_status(self, job_id: str) -> JobStatus | None:
-        with self._connect(readonly=True) as con:
-            row = con.execute("SELECT status FROM plus_jobs WHERE job_id = ?", (job_id,)).fetchone()
-        return cast("JobStatus", str(row["status"])) if row is not None else None
+        rows = self._query_rows("SELECT status FROM plus_jobs WHERE job_id = ?", (job_id,))
+        return cast("JobStatus", str(rows[0]["status"])) if rows else None
 
     def get_job(self, job_id: str) -> PoolJob | None:
-        with self._connect(readonly=True) as con:
-            row = con.execute("SELECT * FROM plus_jobs WHERE job_id = ?", (job_id,)).fetchone()
-        return _row_to_job(row) if row is not None else None
+        rows = self._query_rows("SELECT * FROM plus_jobs WHERE job_id = ?", (job_id,))
+        return _row_to_job(rows[0]) if rows else None
 
     def get_jobs(self, job_ids: Sequence[str]) -> list[PoolJob]:
-        """The jobs that exist among ``job_ids``, in order, chunked under SQLite bind limits."""
+        """The jobs that exist among ``job_ids``, preserving caller order."""
         if not job_ids:
             return []
-        unique_ids = list(dict.fromkeys(job_ids))
-        by_id: dict[str, PoolJob] = {}
-        with self._connect(readonly=True) as con:
-            for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
-                chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
-                marks = ",".join("?" * len(chunk))
-                rows = con.execute(
-                    f"SELECT * FROM plus_jobs WHERE job_id IN ({marks})",  # noqa: S608 — only placeholders
-                    tuple(chunk),
-                ).fetchall()
-                for row in rows:
-                    job = _row_to_job(row)
-                    by_id[job.job_id] = job
+        unique_json = json.dumps(list(dict.fromkeys(job_ids)))
+        rows = self._query_rows(
+            "SELECT * FROM plus_jobs WHERE job_id IN (SELECT value FROM json_each(?))",
+            (unique_json,),
+        )
+        by_id = {job.job_id: job for row in rows for job in (_row_to_job(row),)}
         return [by_id[jid] for jid in job_ids if jid in by_id]
 
     def list_jobs(
@@ -927,107 +823,141 @@ class PlusStateStore(_JobStatusOps, _EgressPacingOps):
         limit: int | None = 50,
     ) -> list[PoolJob]:
         """Newest jobs first, at most ``limit`` (capped at 500); ``None`` returns every match."""
-        capped = -1 if limit is None else max(1, min(limit, 500))
-        with self._connect(readonly=True) as con:
-            if batch_id is not None and status is not None:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE batch_id = ? AND status = ? "
-                    "ORDER BY created_at DESC LIMIT ?",
-                    (batch_id, status, capped),
-                ).fetchall()
-            elif batch_id is not None:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE batch_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (batch_id, capped),
-                ).fetchall()
-            elif status is not None:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, capped),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs ORDER BY created_at DESC LIMIT ?",
-                    (capped,),
-                ).fetchall()
-        return [_row_to_job(r) for r in rows]
+        sql, params = _list_jobs_query(batch_id=batch_id, status=status, limit=limit)
+        return [_row_to_job(r) for r in self._query_rows(sql, params)]
 
     def list_unfinished_jobs(self, batch_id: str | None = None) -> list[PoolJob]:
-        with self._connect(readonly=True) as con:
-            if batch_id is None:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE status IN ('queued', 'running') "
-                    "ORDER BY created_at"
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT * FROM plus_jobs WHERE batch_id = ? "
-                    "AND status IN ('queued', 'running') ORDER BY created_at",
-                    (batch_id,),
-                ).fetchall()
-        return [_row_to_job(r) for r in rows]
+        if batch_id is None:
+            sql = (
+                "SELECT * FROM plus_jobs WHERE status IN ('queued', 'running') ORDER BY created_at"
+            )
+            params: tuple[Any, ...] = ()
+        else:
+            sql = (
+                "SELECT * FROM plus_jobs WHERE batch_id = ? "
+                "AND status IN ('queued', 'running') ORDER BY created_at"
+            )
+            params = (batch_id,)
+        return [_row_to_job(r) for r in self._query_rows(sql, params)]
 
 
-_SQLITE_IN_CHUNK = 400
-_VALID_KINDS: frozenset[str] = frozenset({"image", "video", "upscale", "extend"})
-_ALL_STATUSES: tuple[str, ...] = (
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "indeterminate",
-    "cancelled",
-)
+class ReadOnlyStateStore(_ReadOpsMixin):
+    """Strictly read-only SQLite view of ``plus_state.db`` for CLI inspection commands."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+
+    def _query_rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        if not self._db_path.is_file():
+            return []
+        try:
+            con = open_readonly_sqlite(self._db_path, timeout=5.0)
+            try:
+                con.row_factory = sqlite3.Row
+                con.execute("PRAGMA query_only = ON")
+                return con.execute(sql, params).fetchall()
+            finally:
+                con.close()
+        except sqlite3.OperationalError:
+            return []
+
+    def list_jobs_public(
+        self, *, batch_id: str | None = None, status: JobStatus | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        sql, params = _list_jobs_query(batch_id=batch_id, status=status, limit=limit)
+        return [_row_to_job(row).to_public_dict() for row in self._query_rows(sql, params)]
 
 
-def _cancel_batch_in_tx(
-    con: sqlite3.Connection, batch_id: str, now: str
+_LIST_JOBS_SQL: dict[tuple[bool, bool], str] = {
+    (True, True): (
+        "SELECT * FROM plus_jobs WHERE batch_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?"
+    ),
+    (True, False): "SELECT * FROM plus_jobs WHERE batch_id = ? ORDER BY created_at DESC LIMIT ?",
+    (False, True): "SELECT * FROM plus_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+    (False, False): "SELECT * FROM plus_jobs ORDER BY created_at DESC LIMIT ?",
+}
+
+
+def _list_jobs_query(
+    *, batch_id: str | None, status: str | None, limit: int | None
+) -> tuple[str, tuple[Any, ...]]:
+    capped = -1 if limit is None else max(1, min(limit, 500))
+    params: list[Any] = [p for p in (batch_id, status) if p is not None]
+    params.append(capped)
+    return _LIST_JOBS_SQL[(batch_id is not None, status is not None)], tuple(params)
+
+
+def _build_account_success_patch(
+    row: sqlite3.Row | None,
+    *,
+    now: float,
+    deduct_credits: int | None,
+    sticky_project_id: str | None,
+    skipped_existing: bool,
+    clear_capability: str | None,
+) -> dict[str, Any]:
+    patch: dict[str, Any] = {
+        "last_used_at": now,
+        "last_error": "",
+        "clear_cooldown": True,
+        "about_streak": 0 if not skipped_existing else None,
+        "sticky_project_id": sticky_project_id,
+        "sticky_project_updated_at": now if sticky_project_id else None,
+    }
+    if row is None:
+        if sticky_project_id:
+            patch["sticky_project_uses"] = 0 if skipped_existing else 1
+        return patch
+    if deduct_credits is not None and isinstance(row["credits"], int):
+        # Local deduction estimates spend; never advance credits_checked_at so
+        # stale cached balances still refresh once credit_cache_ttl_s expires.
+        patch["credits"] = max(0, row["credits"] - max(0, deduct_credits))
+    cd_until = row["cooldown_until"]
+    patch["clear_cooldown"] = cd_until is None or float(cd_until) <= now
+    if clear_capability:
+        patch["capability_cooldowns_json"] = remove_capability_cooldown(
+            row["capability_cooldowns_json"], capability=clear_capability, now=now
+        )
+    if sticky_project_id:
+        same_proj = row["sticky_project_id"] == sticky_project_id
+        prev_uses = int(row["sticky_project_uses"] or 0)
+        patch["sticky_project_uses"] = (
+            (prev_uses if same_proj else 0)
+            if skipped_existing
+            else (prev_uses + 1 if same_proj else 1)
+        )
+    return patch
+
+
+def _cancel_scope_in_tx(
+    con: sqlite3.Connection, *, by_batch: bool, param: str, now: str
 ) -> tuple[list[str], dict[str, int]]:
-    rows = con.execute(
-        "SELECT job_id FROM plus_jobs WHERE batch_id = ? AND status = 'queued'",
-        (batch_id,),
-    ).fetchall()
-    cancelled_ids = [str(r["job_id"]) for r in rows]
-    if cancelled_ids:
-        con.execute(
+    if by_batch:
+        sel = "SELECT job_id FROM plus_jobs WHERE batch_id = ? AND status = 'queued'"
+        upd = (
             "UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "
-            "WHERE batch_id = ? AND status = 'queued'",
-            (now, batch_id),
+            "WHERE batch_id = ? AND status = 'queued'"
         )
-    counts = dict.fromkeys(_ALL_STATUSES, 0)
-    for row in con.execute(
-        "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? GROUP BY status",
-        (batch_id,),
-    ).fetchall():
+        cnt = "SELECT status, COUNT(*) AS n FROM plus_jobs WHERE batch_id = ? GROUP BY status"
+    else:
+        sel = (
+            "SELECT job_id FROM plus_jobs "
+            "WHERE job_id IN (SELECT value FROM json_each(?)) AND status = 'queued'"
+        )
+        upd = (
+            "UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "
+            "WHERE job_id IN (SELECT value FROM json_each(?)) AND status = 'queued'"
+        )
+        cnt = (
+            "SELECT status, COUNT(*) AS n FROM plus_jobs "
+            "WHERE job_id IN (SELECT value FROM json_each(?)) GROUP BY status"
+        )
+    cancelled_ids = [str(r["job_id"]) for r in con.execute(sel, (param,)).fetchall()]
+    if cancelled_ids:
+        con.execute(upd, (now, param))
+    counts = dict.fromkeys(ALL_JOB_STATUSES, 0)
+    for row in con.execute(cnt, (param,)).fetchall():
         counts[str(row["status"])] = int(row["n"])
-    return cancelled_ids, counts
-
-
-def _cancel_job_ids_in_tx(
-    con: sqlite3.Connection, job_ids: Sequence[str], now: str
-) -> tuple[list[str], dict[str, int]]:
-    unique = list(dict.fromkeys(job_ids))
-    cancelled_ids: list[str] = []
-    counts = dict.fromkeys(_ALL_STATUSES, 0)
-    for start in range(0, len(unique), _SQLITE_IN_CHUNK):
-        chunk = unique[start : start + _SQLITE_IN_CHUNK]
-        marks = ",".join("?" * len(chunk))
-        q_rows = con.execute(
-            f"SELECT job_id FROM plus_jobs WHERE job_id IN ({marks}) AND status = 'queued'",  # noqa: S608
-            tuple(chunk),
-        ).fetchall()
-        cancelled_ids.extend(str(r["job_id"]) for r in q_rows)
-        con.execute(
-            f"UPDATE plus_jobs SET status = 'cancelled', updated_at = ? "  # noqa: S608
-            f"WHERE job_id IN ({marks}) AND status = 'queued'",
-            (now, *chunk),
-        )
-        for row in con.execute(
-            f"SELECT status, COUNT(*) AS n FROM plus_jobs WHERE job_id IN ({marks}) "  # noqa: S608
-            "GROUP BY status",
-            tuple(chunk),
-        ).fetchall():
-            counts[str(row["status"])] = counts.get(str(row["status"]), 0) + int(row["n"])
     return cancelled_ids, counts
 
 
@@ -1049,22 +979,19 @@ def _batch_list_query(status: str | None, limit: int) -> tuple[str, tuple[Any, .
     if not status or not status.strip():
         return _BATCH_SUMMARY_HEAD + _BATCH_SUMMARY_TAIL, (limit,)
     norm = status.strip().lower()
-    if norm == "active":
-        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) > 0 "
+    if norm in ("active", "done"):
+        op = ">" if norm == "active" else "="
+        having = f"HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) {op} 0 "
         return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
-    if norm == "done":
-        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) = 0 "
-        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
-    if norm in _ALL_STATUSES:
+    if norm in ALL_JOB_STATUSES:
         having = "HAVING SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) > 0 "
         return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (norm, limit)
-    valid = ", ".join((*_ALL_STATUSES, "active", "done"))
-    msg = f"Invalid batch status filter {status!r}; choose from {valid}"
-    raise ValueError(msg)
+    valid = ", ".join((*ALL_JOB_STATUSES, "active", "done"))
+    raise ValueError(f"Invalid batch status filter {status!r}; choose from {valid}")
 
 
 def _row_to_batch_summary(row: sqlite3.Row) -> dict[str, Any]:
-    counts = {st: int(row[st] or 0) for st in _ALL_STATUSES}
+    counts = {st: int(row[st] or 0) for st in ALL_JOB_STATUSES}
     return {
         "batch_id": str(row["batch_id"]),
         "created_at": str(row["created_at"]),
@@ -1077,8 +1004,7 @@ def _row_to_batch_summary(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_job(row: sqlite3.Row) -> PoolJob:
     raw_kind = str(row["kind"])
-    kind: JobKind = cast("JobKind", raw_kind) if raw_kind in _VALID_KINDS else "video"
-    status: JobStatus = row["status"]
+    kind: JobKind = cast("JobKind", raw_kind) if raw_kind in VALID_JOB_KINDS else "video"
     keys = row.keys()
     raw_deps = row["depends_on_json"] if "depends_on_json" in keys else None
     superseded = row["superseded_by"] if "superseded_by" in keys else None
@@ -1089,7 +1015,7 @@ def _row_to_job(row: sqlite3.Row) -> PoolJob:
         label=row["label"],
         kind=kind,
         task_type=str(row["task_type"]),
-        status=status,
+        status=row["status"],
         preferred_profile=row["preferred_profile"],
         assigned_profile=row["assigned_profile"],
         payload=json.loads(row["payload_json"]),
@@ -1106,15 +1032,24 @@ def _row_to_job(row: sqlite3.Row) -> PoolJob:
     )
 
 
-_INSERT_JOB_SQL = """
-INSERT INTO plus_jobs (
-    job_id, batch_id, label, kind, task_type, status,
-    preferred_profile, assigned_profile, payload_json,
-    result_json, error_json, may_have_spent, attempts_json,
-    depends_on_json, created_at, updated_at, owner, superseded_by,
-    skip_if_exists
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
+_INSERT_JOB_SQL = (
+    "INSERT INTO plus_jobs (job_id, batch_id, label, kind, task_type, status, "
+    "preferred_profile, assigned_profile, payload_json, result_json, error_json, "
+    "may_have_spent, attempts_json, depends_on_json, created_at, updated_at, owner, "
+    "superseded_by, skip_if_exists) VALUES "
+    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _job_serialized_blobs(job: PoolJob) -> tuple[Any, ...]:
+    return (
+        json.dumps(job.payload, ensure_ascii=False),
+        json.dumps(job.result, ensure_ascii=False) if job.result is not None else None,
+        json.dumps(job.error, ensure_ascii=False) if job.error is not None else None,
+        1 if job.may_have_spent else 0,
+        json.dumps(job.attempts, ensure_ascii=False),
+        json.dumps(job.depends_on, ensure_ascii=False),
+    )
 
 
 def _job_to_insert_row(job: PoolJob, now: str) -> tuple[Any, ...]:
@@ -1129,268 +1064,10 @@ def _job_to_insert_row(job: PoolJob, now: str) -> tuple[Any, ...]:
         job.status,
         job.preferred_profile,
         job.assigned_profile,
-        json.dumps(job.payload, ensure_ascii=False),
-        json.dumps(job.result, ensure_ascii=False) if job.result is not None else None,
-        json.dumps(job.error, ensure_ascii=False) if job.error is not None else None,
-        1 if job.may_have_spent else 0,
-        json.dumps(job.attempts, ensure_ascii=False),
-        json.dumps(job.depends_on, ensure_ascii=False),
+        *_job_serialized_blobs(job),
         job.created_at,
         job.updated_at,
         job.owner,
         job.superseded_by,
         1 if job.skip_if_exists else 0,
-    )
-
-
-def _parse_json_object(raw: object) -> dict[str, Any]:
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return {}
-    return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else {}
-
-
-def _remove_capability_cooldown_json(raw: object, capability: str, *, now: float) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        return "{}"
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return "{}"
-    if not isinstance(parsed, dict):
-        return "{}"
-    kept: dict[str, dict[str, Any]] = {}
-    for key, entry in cast("dict[str, Any]", parsed).items():
-        if key == capability or not isinstance(entry, dict):
-            continue
-        until = cast("dict[str, Any]", entry).get("until")
-        if isinstance(until, (int, float)) and not isinstance(until, bool) and float(until) > now:
-            kept[str(key)] = {
-                "until": float(until),
-                "reason": str(cast("dict[str, Any]", entry).get("reason") or ""),
-            }
-    return json.dumps(kept, separators=(",", ":"))
-
-
-def _upsert_account_row_in_tx(
-    con: sqlite3.Connection,
-    *,
-    profile: str,
-    credits: int | None = None,
-    credits_checked_at: float | None = None,
-    credits_attempt_at: float | None = None,
-    cooldown_until: float | None = None,
-    cooldown_reason: str | None = None,
-    capability_cooldowns_json: str | None = None,
-    clear_capability_cooldowns: bool = False,
-    about_streak: int | None = None,
-    last_error: str | None = None,
-    last_used_at: float | None = None,
-    clear_cooldown: bool = False,
-    disabled: bool | None = None,
-    proxy: str | None = None,
-    clear_proxy: bool = False,
-    sticky_project_id: str | None = None,
-    sticky_project_updated_at: float | None = None,
-    sticky_project_uses: int | None = None,
-    clear_sticky_project: bool = False,
-) -> None:
-    disabled_val = None if disabled is None else (1 if disabled else 0)
-    proxy_val = None if clear_proxy else proxy
-    proj_val = None if clear_sticky_project else sticky_project_id
-    proj_ts_val = None if clear_sticky_project else sticky_project_updated_at
-    proj_uses_val = 0 if clear_sticky_project else sticky_project_uses
-    clear_caps = clear_capability_cooldowns
-    cap_val = "{}" if clear_caps else capability_cooldowns_json
-    streak_val = about_streak
-    con.execute(
-        """
-        INSERT INTO plus_account_state (
-            profile, credits, credits_checked_at, credits_attempt_at,
-            cooldown_until, cooldown_reason, capability_cooldowns_json,
-            about_streak, last_error, last_used_at, disabled, proxy,
-            sticky_project_id, sticky_project_updated_at, sticky_project_uses
-        ) VALUES (
-            ?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, 0),
-            ?, ?, COALESCE(?, 0), ?, ?, ?, COALESCE(?, 0)
-        )
-        ON CONFLICT(profile) DO UPDATE SET
-            credits = COALESCE(excluded.credits, credits),
-            credits_checked_at = COALESCE(excluded.credits_checked_at, credits_checked_at),
-            credits_attempt_at = COALESCE(excluded.credits_attempt_at, credits_attempt_at),
-            cooldown_until = CASE
-                WHEN ? THEN NULL
-                WHEN excluded.cooldown_until IS NULL THEN cooldown_until
-                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
-                    THEN excluded.cooldown_until
-                ELSE cooldown_until
-            END,
-            cooldown_reason = CASE
-                WHEN ? THEN NULL
-                WHEN excluded.cooldown_until IS NULL THEN CASE
-                    WHEN cooldown_until IS NULL
-                        THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
-                    ELSE cooldown_reason
-                END
-                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
-                    THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
-                ELSE cooldown_reason
-            END,
-            capability_cooldowns_json = CASE WHEN ? THEN '{}'
-                ELSE COALESCE(?, capability_cooldowns_json) END,
-            about_streak = COALESCE(?, about_streak),
-            last_error = COALESCE(excluded.last_error, last_error),
-            last_used_at = COALESCE(excluded.last_used_at, last_used_at),
-            disabled = COALESCE(?, disabled),
-            proxy = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.proxy, proxy) END,
-            sticky_project_id = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.sticky_project_id, sticky_project_id) END,
-            sticky_project_updated_at = CASE WHEN ? THEN NULL
-                ELSE COALESCE(
-                    excluded.sticky_project_updated_at, sticky_project_updated_at
-                ) END,
-            sticky_project_uses = CASE WHEN ? THEN 0
-                ELSE COALESCE(?, sticky_project_uses) END
-        """,
-        (
-            profile,
-            credits,
-            credits_checked_at,
-            credits_attempt_at,
-            None if clear_cooldown else cooldown_until,
-            None if clear_cooldown else cooldown_reason,
-            cap_val,
-            streak_val,
-            last_error,
-            last_used_at,
-            disabled_val,
-            proxy_val,
-            proj_val,
-            proj_ts_val,
-            proj_uses_val,
-            clear_cooldown,
-            clear_cooldown,
-            clear_caps,
-            cap_val,
-            streak_val,
-            disabled_val,
-            clear_proxy,
-            clear_sticky_project,
-            clear_sticky_project,
-            clear_sticky_project,
-            proj_uses_val,
-        ),
-    )
-
-
-def _upsert_egress_row_in_tx(
-    con: sqlite3.Connection,
-    egress_key: str,
-    *,
-    cooldown_until: float | None = None,
-    cooldown_reason: str | None = None,
-    last_used_at: float | None = None,
-    last_profile: str | None = None,
-    backoff_multiplier: float | None = None,
-    consecutive_successes: int | None = None,
-    videos_since_breather: int | None = None,
-    current_cap: int | None = None,
-    adaptive_clean_successes: int | None = None,
-    clear_current_cap: bool = False,
-    clear_cooldown: bool = False,
-    speed_gear: int | None = None,
-    gear_clean_successes: int | None = None,
-    waf_events_json: str | None = None,
-    gear_reason: str | None = None,
-    clear_gear: bool = False,
-) -> None:
-    cap_val = None if clear_current_cap else current_cap
-    gear_val = None if clear_gear else speed_gear
-    gear_clean_val = 0 if clear_gear else gear_clean_successes
-    waf_json_val = "[]" if clear_gear else waf_events_json
-    gear_reason_val = None if clear_gear else gear_reason
-    con.execute(
-        """
-        INSERT INTO plus_egress_state (
-            egress_key, cooldown_until, cooldown_reason, last_used_at, last_profile,
-            backoff_multiplier, consecutive_successes, videos_since_breather,
-            current_cap, adaptive_clean_successes,
-            speed_gear, gear_clean_successes, waf_events_json, gear_reason
-        ) VALUES (
-            ?, ?, ?, ?, ?, COALESCE(?, 1.0), COALESCE(?, 0), COALESCE(?, 0),
-            ?, COALESCE(?, 0),
-            ?, COALESCE(?, 0), COALESCE(?, '[]'), ?
-        )
-        ON CONFLICT(egress_key) DO UPDATE SET
-            cooldown_until = CASE
-                WHEN ? THEN NULL
-                WHEN excluded.cooldown_until IS NULL THEN cooldown_until
-                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
-                    THEN excluded.cooldown_until
-                ELSE cooldown_until
-            END,
-            cooldown_reason = CASE
-                WHEN ? THEN NULL
-                WHEN excluded.cooldown_until IS NULL THEN CASE
-                    WHEN cooldown_until IS NULL
-                        THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
-                    ELSE cooldown_reason
-                END
-                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
-                    THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
-                ELSE cooldown_reason
-            END,
-            last_used_at = COALESCE(excluded.last_used_at, last_used_at),
-            last_profile = COALESCE(excluded.last_profile, last_profile),
-            backoff_multiplier = COALESCE(?, backoff_multiplier),
-            consecutive_successes = COALESCE(?, consecutive_successes),
-            videos_since_breather = COALESCE(?, videos_since_breather),
-            current_cap = CASE WHEN ? THEN NULL
-                ELSE COALESCE(?, current_cap) END,
-            adaptive_clean_successes = COALESCE(?, adaptive_clean_successes),
-            speed_gear = CASE WHEN ? THEN NULL
-                ELSE COALESCE(?, speed_gear) END,
-            gear_clean_successes = CASE WHEN ? THEN 0
-                ELSE COALESCE(?, gear_clean_successes) END,
-            waf_events_json = CASE WHEN ? THEN '[]'
-                ELSE COALESCE(?, waf_events_json) END,
-            gear_reason = CASE WHEN ? THEN NULL
-                ELSE COALESCE(?, gear_reason) END
-        """,
-        (
-            egress_key,
-            None if clear_cooldown else cooldown_until,
-            None if clear_cooldown else cooldown_reason,
-            last_used_at,
-            last_profile,
-            backoff_multiplier,
-            consecutive_successes,
-            videos_since_breather,
-            cap_val,
-            adaptive_clean_successes,
-            gear_val,
-            gear_clean_val,
-            waf_json_val,
-            gear_reason_val,
-            clear_cooldown,
-            clear_cooldown,
-            backoff_multiplier,
-            consecutive_successes,
-            videos_since_breather,
-            clear_current_cap,
-            cap_val,
-            adaptive_clean_successes,
-            clear_gear,
-            gear_val,
-            clear_gear,
-            gear_clean_val,
-            clear_gear,
-            waf_json_val,
-            clear_gear,
-            gear_reason_val,
-        ),
     )

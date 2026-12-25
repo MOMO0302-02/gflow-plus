@@ -13,17 +13,16 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from gflow_cli._cli_helpers import _FLOW_ID_RE  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.config import get_settings
-from gflow_cli.errors import QueueSchemaError
-from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.server import server
 from gflow_cli.plus import mcp_plus as core
 from gflow_cli.plus.config import get_plus_settings
 from gflow_cli.plus.media_query import query_cross_account_media as query_cross_account_media
+from gflow_cli.plus.pool import flow_adapter
 from gflow_cli.plus.pool.media_recovery import recover_pool_media
+from gflow_cli.plus.pool.models import build_extend_payload, build_upscale_payload
 from gflow_cli.plus.pool.progress import build_progress_report
-from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
+from gflow_cli.plus.pool.scheduler import ProfileControlError, dispatch_profile_control
 
 _MediaKind = Annotated[
     Literal["image", "video"],
@@ -77,27 +76,6 @@ _ControlAction = Annotated[
 ]
 
 
-async def _set_pool_profile_proxy(
-    scheduler: AccountPoolScheduler, profile: str, proxy: str | None
-) -> dict[str, Any]:
-    if not proxy or not proxy.strip():
-        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-            "Proxy Required",
-            "action='set_proxy' requires a proxy URL (scheme://host:port).",
-        )
-    try:
-        normalized = await scheduler.set_proxy(profile, proxy)
-    except ValueError as exc:
-        return common._bad_param("Invalid Proxy", str(exc))  # pyright: ignore[reportPrivateUsage]
-    return {
-        "status": "ok",
-        "action": "set_proxy",
-        "profile": profile,
-        "proxy": normalized,
-        "egress_group": normalized,
-    }
-
-
 @server.tool(
     name="gflow_plus_submit_upscale",
     description=(
@@ -110,7 +88,7 @@ async def _set_pool_profile_proxy(
         "(GFLOW_CLI_OUTPUT_DIR)."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_submit_upscale(
     media_id: Annotated[
         str, Field(description="Flow media UUID of the image or video to upscale.")
@@ -119,43 +97,32 @@ async def gflow_plus_submit_upscale(
     media_kind: _MediaKind = "image",
     scale: _UpscaleScale = None,
     project_id: str | None = None,
-    out_file: core._OutFile = None,  # pyright: ignore[reportPrivateUsage]
-    out_dir: core._OutDir = None,  # pyright: ignore[reportPrivateUsage]
-    profile: core._Profile = None,  # pyright: ignore[reportPrivateUsage]
-    label: core._Label = None,  # pyright: ignore[reportPrivateUsage]
-    skip_if_exists: core._SkipIfExists = True,  # pyright: ignore[reportPrivateUsage]
+    out_file: core.OutFile = None,
+    out_dir: core.OutDir = None,
+    profile: core.Profile = None,
+    label: core.Label = None,
+    skip_if_exists: core.SkipIfExists = True,
 ) -> dict[str, Any]:
     """Enqueue an image or video upscale job in the owning profile's background lane."""
-    outputs: dict[str, Any] = {
-        "output_file": out_file,
-        "out_dir": out_dir,
-        "project_id": project_id,
-    }
-    if (refused := core._confine_outputs(outputs, local_only=(media_kind == "video"))) is not None:  # pyright: ignore[reportPrivateUsage]
-        return refused
-
     task_type = "upscale_image" if media_kind == "image" else "upscale_video"
-    resolved_scale = (scale or ("2k" if media_kind == "image" else "1080p")).strip().lower()
-    payload: dict[str, Any] = {"media_id": media_id, "scale": resolved_scale}
-    if outputs["project_id"]:
-        payload["project_id"] = outputs["project_id"]
-    if outputs["output_file"]:
-        payload["output_file"] = outputs["output_file"]
-    if outputs["out_dir"]:
-        payload["out_dir"] = outputs["out_dir"]
-
-    try:
-        job = await core._pool().submit_job(  # pyright: ignore[reportPrivateUsage]
-            kind="upscale",
-            task_type=task_type,
-            payload=payload,
-            label=label,
-            preferred_profile=profile,
-            skip_if_exists=skip_if_exists,
-        )
-    except QueueSchemaError as exc:
-        return common._bad_param("Invalid Upscale", exc.detail or str(exc))  # pyright: ignore[reportPrivateUsage]
-    return {"status": "ok", "job": job.to_brief_dict()}
+    return await core.submit_mcp_job(
+        {
+            "media_id": media_id,
+            "scale": scale,
+            "project_id": project_id,
+            "output_file": out_file,
+            "out_dir": out_dir,
+        },
+        kind="upscale",
+        task_type=task_type,
+        build_payload=lambda item: build_upscale_payload(item, task_type),
+        error_title="Invalid Upscale",
+        label=label,
+        profile=profile,
+        skip_if_exists=skip_if_exists,
+        local_only=(media_kind == "video"),
+        brief=True,
+    )
 
 
 @server.tool(
@@ -168,7 +135,7 @@ async def gflow_plus_submit_upscale(
         "(GFLOW_CLI_OUTPUT_DIR)."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_submit_extend(
     media_id: Annotated[str, Field(description="Flow media UUID of the source video clip.")],
     prompt: Annotated[
@@ -181,44 +148,33 @@ async def gflow_plus_submit_extend(
         int | None,
         Field(ge=0, description="Refuse submit when Flow quotes more credits than this."),
     ] = None,
-    out_file: core._OutFile = None,  # pyright: ignore[reportPrivateUsage]
-    out_dir: core._OutDir = None,  # pyright: ignore[reportPrivateUsage]
-    profile: core._Profile = None,  # pyright: ignore[reportPrivateUsage]
-    label: core._Label = None,  # pyright: ignore[reportPrivateUsage]
-    skip_if_exists: core._SkipIfExists = True,  # pyright: ignore[reportPrivateUsage]
+    out_file: core.OutFile = None,
+    out_dir: core.OutDir = None,
+    profile: core.Profile = None,
+    label: core.Label = None,
+    skip_if_exists: core.SkipIfExists = True,
 ) -> dict[str, Any]:
     """Enqueue a single-segment video extend job in the owning profile's background lane."""
-    outputs: dict[str, Any] = {
-        "output_file": out_file,
-        "out_dir": out_dir,
-        "project_id": project_id,
-    }
-    if (refused := core._confine_outputs(outputs, local_only=True)) is not None:  # pyright: ignore[reportPrivateUsage]
-        return refused
-
-    payload: dict[str, Any] = {"media_id": media_id, "prompt": prompt}
-    for key, val in (
-        ("aspect", aspect),
-        ("project_id", outputs["project_id"]),
-        ("max_credits", max_credits),
-        ("output_file", outputs["output_file"]),
-        ("out_dir", outputs["out_dir"]),
-    ):
-        if val is not None:
-            payload[key] = val
-
-    try:
-        job = await core._pool().submit_job(  # pyright: ignore[reportPrivateUsage]
-            kind="extend",
-            task_type="extend_video",
-            payload=payload,
-            label=label,
-            preferred_profile=profile,
-            skip_if_exists=skip_if_exists,
-        )
-    except QueueSchemaError as exc:
-        return common._bad_param("Invalid Extend", exc.detail or str(exc))  # pyright: ignore[reportPrivateUsage]
-    return {"status": "ok", "job": job.to_brief_dict()}
+    return await core.submit_mcp_job(
+        {
+            "media_id": media_id,
+            "prompt": prompt,
+            "aspect": aspect,
+            "project_id": project_id,
+            "max_credits": max_credits,
+            "output_file": out_file,
+            "out_dir": out_dir,
+        },
+        kind="extend",
+        task_type="extend_video",
+        build_payload=build_extend_payload,
+        error_title="Invalid Extend",
+        label=label,
+        profile=profile,
+        skip_if_exists=skip_if_exists,
+        local_only=True,
+        brief=True,
+    )
 
 
 @server.tool(
@@ -230,11 +186,11 @@ async def gflow_plus_submit_extend(
         "already-superseded jobs to prevent double-billing."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_retry_job(
     *,
     job_id: str | None = None,
-    job_ids: core._JobIds = None,  # pyright: ignore[reportPrivateUsage]
+    job_ids: core.JobIds = None,
     batch_id: str | None = None,
     label: Annotated[
         str | None,
@@ -248,11 +204,11 @@ async def gflow_plus_retry_job(
             )
         ),
     ] = False,
-    profile: core._Profile = None,  # pyright: ignore[reportPrivateUsage]
-    skip_if_exists: core._SkipIfExists = True,  # pyright: ignore[reportPrivateUsage]
+    profile: core.Profile = None,
+    skip_if_exists: core.SkipIfExists = True,
 ) -> dict[str, Any]:
     """Retry failed or cancelled pool jobs safely."""
-    return await core._pool().retry_jobs(  # pyright: ignore[reportPrivateUsage]
+    return await core.active_pool().retry_jobs(
         job_id=job_id,
         job_ids=job_ids,
         batch_id=batch_id,
@@ -260,100 +216,6 @@ async def gflow_plus_retry_job(
         force_spent=force_spent,
         preferred_profile=profile,
         skip_if_exists=skip_if_exists,
-    )
-
-
-async def _set_active_pool_profiles(
-    scheduler: AccountPoolScheduler, action: str, profiles: list[str] | str | None
-) -> dict[str, Any]:
-    if isinstance(profiles, str):
-        parsed = [part.strip() for part in profiles.split(",") if part.strip()]
-    elif isinstance(profiles, list):
-        parsed = [str(part).strip() for part in profiles if str(part).strip()]
-    else:
-        parsed = []
-    if not parsed:
-        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-            "Profiles Required",
-            f"action={action!r} requires a non-empty profiles list or comma-separated string.",
-        )
-    try:
-        res = await scheduler.set_active_profiles(parsed)
-    except ValueError as exc:
-        return common._bad_param("Invalid Profiles", str(exc))  # pyright: ignore[reportPrivateUsage]
-    return {"status": "ok", "action": action, **res}
-
-
-async def _dispatch_single_profile_action(
-    scheduler: AccountPoolScheduler,
-    action: str,
-    *,
-    profile: str,
-    proxy: str | None,
-    project_id: str | None,
-) -> dict[str, Any]:
-    if action == "set_proxy":
-        return await _set_pool_profile_proxy(scheduler, profile, proxy)
-    if action == "set_sticky_project":
-        if not project_id or not project_id.strip():
-            return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-                "Project ID Required",
-                "action='set_sticky_project' requires a Flow project_id.",
-            )
-        pid = project_id.strip()
-        if not _FLOW_ID_RE.fullmatch(pid):
-            return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-                "Invalid Project ID",
-                f"project_id {pid!r} must be 1-128 letters, digits, or hyphens.",
-            )
-        scheduler.set_sticky_project(profile, pid)
-        return {"status": "ok", "action": action, "profile": profile, "project_id": pid}
-    if action in ("include", "exclude"):
-        disabled = action == "exclude"
-        scheduler.set_disabled(profile, disabled=disabled)
-        if disabled:
-            await scheduler.close_warm_browsers(profile)
-        return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
-    if action == "refresh":
-        info = await scheduler.refresh_profile(profile)
-        return {"status": "ok", "action": action, "profile": profile, "account": info}
-    info = await scheduler.renew_profile(profile)
-    return {"status": "ok", "action": action, "profile": profile, "account": info}
-
-
-async def _dispatch_mcp_profile_action(
-    scheduler: AccountPoolScheduler,
-    action: str,
-    *,
-    profile: str | None,
-    profiles: list[str] | str | None,
-    proxy: str | None,
-    project_id: str | None,
-) -> dict[str, Any]:
-    if action in ("set-active", "set_active"):
-        return await _set_active_pool_profiles(scheduler, action, profiles)
-    if action == "prune":
-        pruned = scheduler.prune_stale_accounts()
-        return {"status": "ok", "action": action, "pruned": pruned, "pruned_count": len(pruned)}
-    if action == "clear_cooldown":
-        cleared = scheduler.clear_cooldown(profile)
-        return {"status": "ok", "action": action, "profile": profile or "*", "cleared": cleared}
-    if action == "close_browser":
-        closed = await scheduler.close_warm_browsers(profile)
-        return {"status": "ok", "action": action, "profile": profile or "*", "closed": closed}
-    if action == "clear_proxy":
-        cleared = await scheduler.clear_proxy(profile)
-        return {"status": "ok", "action": action, "profile": profile or "*", "cleared": cleared}
-    if action == "clear_sticky_project":
-        cleared = scheduler.clear_sticky_project(profile)
-        return {"status": "ok", "action": action, "profile": profile or "*", "cleared": cleared}
-    if not profile or profile == "*":
-        return common._bad_param(  # pyright: ignore[reportPrivateUsage]
-            "Profile Required",
-            f"action={action!r} requires a specific profile name.",
-        )
-    return await _dispatch_single_profile_action(
-        scheduler, action, profile=profile, proxy=proxy, project_id=project_id
     )
 
 
@@ -367,7 +229,7 @@ async def _dispatch_mcp_profile_action(
         "projects (set_sticky_project/clear_sticky_project), or close idle warm Chrome windows."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_profile_control(
     action: _ControlAction,
     *,
@@ -404,9 +266,9 @@ async def gflow_plus_profile_control(
     ] = None,
 ) -> dict[str, Any]:
     """Perform a runtime maintenance action on one or all pool profiles."""
-    scheduler = core._pool().scheduler  # pyright: ignore[reportPrivateUsage]
+    scheduler = core.active_pool().scheduler
     try:
-        return await _dispatch_mcp_profile_action(
+        return await dispatch_profile_control(
             scheduler,
             action,
             profile=profile,
@@ -414,8 +276,10 @@ async def gflow_plus_profile_control(
             proxy=proxy,
             project_id=project_id,
         )
+    except ProfileControlError as exc:
+        return flow_adapter.mcp_bad_param(exc.title, str(exc))
     except ValueError as exc:
-        return common._bad_param("Invalid Profile", str(exc))  # pyright: ignore[reportPrivateUsage]
+        return flow_adapter.mcp_bad_param("Invalid Profile", str(exc))
 
 
 @server.tool(
@@ -428,7 +292,7 @@ async def gflow_plus_profile_control(
         "optionally refreshes balances/session health."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_sync_accounts(
     *,
     from_homes: Annotated[
@@ -467,7 +331,7 @@ async def gflow_plus_sync_accounts(
     ] = False,
 ) -> dict[str, Any]:
     """Sync logged-in profiles across home directories and reconcile pool state."""
-    scheduler = core._pool().scheduler  # pyright: ignore[reportPrivateUsage]
+    scheduler = core.active_pool().scheduler
     try:
         return await scheduler.sync_accounts(
             from_homes=from_homes,
@@ -478,7 +342,7 @@ async def gflow_plus_sync_accounts(
             dry_run=dry_run,
         )
     except ValueError as exc:
-        return common._bad_param("Invalid Sync Source", str(exc))  # pyright: ignore[reportPrivateUsage]
+        return flow_adapter.mcp_bad_param("Invalid Sync Source", str(exc))
 
 
 @server.tool(
@@ -490,7 +354,7 @@ async def gflow_plus_sync_accounts(
         "you can directly feed results into upscale, extend, assemble, or trash."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_list_media(
     *,
     kind: Annotated[
@@ -530,7 +394,7 @@ async def gflow_plus_list_media(
         "created_at/updated_at timestamps via indexed SQL GROUP BY (zero credits, no browser)."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_list_batches(
     *,
     limit: Annotated[int, Field(ge=1, le=200, description="Max batches to return.")] = 20,
@@ -545,11 +409,11 @@ async def gflow_plus_list_batches(
     ] = None,
 ) -> dict[str, Any]:
     """List recent batch summaries from ``plus_state.db``."""
-    manager = core._pool()  # pyright: ignore[reportPrivateUsage]
+    manager = core.active_pool()
     try:
         batches = await asyncio.to_thread(manager.store.list_batches, limit=limit, status=status)
     except ValueError as exc:
-        return common._bad_param("Invalid Batch Filter", str(exc))  # pyright: ignore[reportPrivateUsage]
+        return flow_adapter.mcp_bad_param("Invalid Batch Filter", str(exc))
     return {"status": "ok", "count": len(batches), "batches": batches}
 
 
@@ -563,22 +427,21 @@ async def gflow_plus_list_batches(
         "directory (GFLOW_CLI_OUTPUT_DIR or GFLOW_CLI_ALLOWED_OUTPUT_DIRS)."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_recover_media(
     *,
     job_id: str | None = None,
     media_id: str | None = None,
-    profile: core._Profile = None,  # pyright: ignore[reportPrivateUsage]
-    out_file: core._OutFile = None,  # pyright: ignore[reportPrivateUsage]
-    out_dir: core._OutDir = None,  # pyright: ignore[reportPrivateUsage]
+    profile: core.Profile = None,
+    out_file: core.OutFile = None,
+    out_dir: core.OutDir = None,
 ) -> dict[str, Any]:
     """Recover an already-generated pool job or Flow media asset at 0 credits."""
     outputs: dict[str, Any] = {"output_file": out_file, "out_dir": out_dir}
-    if (refused := core._confine_outputs(outputs)) is not None:  # pyright: ignore[reportPrivateUsage]
+    if (refused := core.confine_outputs(outputs)) is not None:
         return refused
-    manager = core._pool()  # pyright: ignore[reportPrivateUsage]
     return await recover_pool_media(
-        manager,
+        core.active_pool(),
         job_id=job_id,
         media_id=media_id,
         profile=profile,
@@ -596,7 +459,7 @@ async def gflow_plus_recover_media(
         "and currently running jobs with elapsed time and worker phase."
     ),
 )
-@common._guarded  # pyright: ignore[reportPrivateUsage]
+@flow_adapter.mcp_guarded
 async def gflow_plus_progress(
     *,
     batch_id: Annotated[
@@ -636,4 +499,4 @@ async def gflow_plus_progress(
             worker_db_path=worker_db,
         )
     except ValueError as exc:
-        return common._bad_param("Invalid Progress Filter", str(exc))  # pyright: ignore[reportPrivateUsage]
+        return flow_adapter.mcp_bad_param("Invalid Progress Filter", str(exc))

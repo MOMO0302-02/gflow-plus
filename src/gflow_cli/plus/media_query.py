@@ -14,117 +14,51 @@ from typing import Any, Literal
 
 _BUSY_TIMEOUT_MS = 5000
 
-_CROSS_ACCOUNT_MEDIA_PAGE_SQL = """
-    WITH paged AS (
-        SELECT
-            a.id,
-            a.flow_media_id,
-            a.kind,
-            a.profile_name,
-            a.flow_project_id,
-            a.aspect_ratio,
-            a.model,
-            a.duration_seconds,
-            a.created_at
-        FROM assets a
-        WHERE a.kind IN ('image', 'video')
-          AND (:kind IS NULL OR a.kind = :kind)
-          AND (:profile IS NULL OR a.profile_name = :profile)
-          AND (:project_id IS NULL OR a.flow_project_id = :project_id)
-        ORDER BY a.created_at DESC
-        LIMIT :limit OFFSET :offset
-    )
-    SELECT
-        p.flow_media_id    AS media_id,
-        p.kind             AS kind,
-        p.profile_name     AS profile,
-        p.flow_project_id  AS project_id,
-        (
-            SELECT MAX(o2.prompt)
-            FROM operation_assets oa2
-            JOIN operations o2 ON o2.id = oa2.operation_id
-            WHERE oa2.asset_id = p.id
-              AND oa2.role = 'output'
-        )                  AS prompt,
-        p.aspect_ratio     AS aspect,
-        p.model            AS model,
-        p.duration_seconds AS duration,
-        p.created_at       AS created_at,
-        (
-            SELECT lf2.path
-            FROM local_files lf2
-            WHERE lf2.asset_id = p.id
-              AND lf2.superseded_at IS NULL
-            ORDER BY lf2.created_at DESC, lf2.id DESC
-            LIMIT 1
-        )                  AS local_path,
-        (
-            SELECT COUNT(*)
-            FROM assets a2
-            WHERE a2.kind IN ('image', 'video')
-              AND (:kind IS NULL OR a2.kind = :kind)
-              AND (:profile IS NULL OR a2.profile_name = :profile)
-              AND (:project_id IS NULL OR a2.flow_project_id = :project_id)
-        )                  AS total_matched
-    FROM paged p
-"""
+_CROSS_ACCOUNT_MEDIA_PAGE_SQL = (
+    "WITH paged AS ("
+    "SELECT id, flow_media_id, kind, profile_name, flow_project_id, "
+    "aspect_ratio, model, duration_seconds, created_at FROM assets "
+    "WHERE kind IN ('image', 'video') AND (:kind IS NULL OR kind = :kind) "
+    "AND (:profile IS NULL OR profile_name = :profile) "
+    "AND (:project_id IS NULL OR flow_project_id = :project_id) "
+    "ORDER BY created_at DESC LIMIT :limit OFFSET :offset) "
+    "SELECT p.flow_media_id AS media_id, p.kind AS kind, p.profile_name AS profile, "
+    "p.flow_project_id AS project_id, "
+    "(SELECT MAX(o2.prompt) FROM operation_assets oa2 "
+    "JOIN operations o2 ON o2.id = oa2.operation_id "
+    "WHERE oa2.asset_id = p.id AND oa2.role = 'output') AS prompt, "
+    "p.aspect_ratio AS aspect, p.model AS model, p.duration_seconds AS duration, "
+    "p.created_at AS created_at, "
+    "(SELECT lf2.path FROM local_files lf2 "
+    "WHERE lf2.asset_id = p.id AND lf2.superseded_at IS NULL "
+    "ORDER BY lf2.created_at DESC, lf2.id DESC LIMIT 1) AS local_path, "
+    "(SELECT COUNT(*) FROM assets WHERE kind IN ('image', 'video') "
+    "AND (:kind IS NULL OR kind = :kind) AND (:profile IS NULL OR profile_name = :profile) "
+    "AND (:project_id IS NULL OR flow_project_id = :project_id)) AS total_matched FROM paged p"
+)
 
-_CROSS_ACCOUNT_MEDIA_SEARCH_SQL = """
-    WITH candidate AS (
-        SELECT
-            a.id,
-            a.flow_media_id,
-            a.kind,
-            a.profile_name,
-            a.flow_project_id,
-            a.aspect_ratio,
-            a.model,
-            a.duration_seconds,
-            a.created_at,
-            (
-                SELECT MAX(o2.prompt)
-                FROM operation_assets oa2
-                JOIN operations o2 ON o2.id = oa2.operation_id
-                WHERE oa2.asset_id = a.id
-                  AND oa2.role = 'output'
-            ) AS prompt,
-            (
-                SELECT lf2.path
-                FROM local_files lf2
-                WHERE lf2.asset_id = a.id
-                  AND lf2.superseded_at IS NULL
-                ORDER BY lf2.created_at DESC, lf2.id DESC
-                LIMIT 1
-            ) AS local_path
-        FROM assets a
-        WHERE a.kind IN ('image', 'video')
-          AND (:kind IS NULL OR a.kind = :kind)
-          AND (:profile IS NULL OR a.profile_name = :profile)
-          AND (:project_id IS NULL OR a.flow_project_id = :project_id)
-    )
-    SELECT
-        c.flow_media_id    AS media_id,
-        c.kind             AS kind,
-        c.profile_name     AS profile,
-        c.flow_project_id  AS project_id,
-        c.prompt           AS prompt,
-        c.aspect_ratio     AS aspect,
-        c.model            AS model,
-        c.duration_seconds AS duration,
-        c.created_at       AS created_at,
-        c.local_path       AS local_path,
-        COUNT(*) OVER()    AS total_matched
-    FROM candidate c
-    WHERE LOWER(
-        COALESCE(c.flow_media_id, '') || ' ' ||
-        COALESCE(c.profile_name, '') || ' ' ||
-        COALESCE(c.model, '') || ' ' ||
-        COALESCE(c.local_path, '') || ' ' ||
-        COALESCE(c.prompt, '')
-    ) LIKE :pattern ESCAPE '\\'
-    ORDER BY c.created_at DESC
-    LIMIT :limit OFFSET :offset
-"""
+_CROSS_ACCOUNT_MEDIA_SEARCH_SQL = (
+    "WITH candidate AS ("
+    "SELECT id, flow_media_id, kind, profile_name, flow_project_id, "
+    "aspect_ratio, model, duration_seconds, created_at, "
+    "(SELECT MAX(o2.prompt) FROM operation_assets oa2 "
+    "JOIN operations o2 ON o2.id = oa2.operation_id "
+    "WHERE oa2.asset_id = assets.id AND oa2.role = 'output') AS prompt, "
+    "(SELECT lf2.path FROM local_files lf2 "
+    "WHERE lf2.asset_id = assets.id AND lf2.superseded_at IS NULL "
+    "ORDER BY lf2.created_at DESC, lf2.id DESC LIMIT 1) AS local_path "
+    "FROM assets WHERE kind IN ('image', 'video') AND (:kind IS NULL OR kind = :kind) "
+    "AND (:profile IS NULL OR profile_name = :profile) "
+    "AND (:project_id IS NULL OR flow_project_id = :project_id)) "
+    "SELECT c.flow_media_id AS media_id, c.kind AS kind, c.profile_name AS profile, "
+    "c.flow_project_id AS project_id, c.prompt AS prompt, c.aspect_ratio AS aspect, "
+    "c.model AS model, c.duration_seconds AS duration, c.created_at AS created_at, "
+    "c.local_path AS local_path, COUNT(*) OVER() AS total_matched FROM candidate c "
+    "WHERE LOWER(COALESCE(c.flow_media_id, '') || ' ' || COALESCE(c.profile_name, '') || ' ' || "
+    "COALESCE(c.model, '') || ' ' || COALESCE(c.local_path, '') || ' ' || "
+    "COALESCE(c.prompt, '')) LIKE :pattern ESCAPE '\\' "
+    "ORDER BY c.created_at DESC LIMIT :limit OFFSET :offset"
+)
 
 
 def _like_pattern(query: str | None) -> str | None:
@@ -170,16 +104,14 @@ def query_cross_account_media(
     if not resolved_db.is_file():
         return {"status": "ok", "count": 0, "total_matched": 0, "items": []}
 
-    capped_limit = max(1, min(limit, 200))
-    safe_offset = max(0, offset)
     pattern = _like_pattern(query)
     params: dict[str, Any] = {
         "kind": None if kind == "all" else kind,
         "profile": profile,
         "project_id": project_id,
         "pattern": pattern,
-        "limit": capped_limit,
-        "offset": safe_offset,
+        "limit": max(1, min(limit, 200)),
+        "offset": max(0, offset),
     }
     sql = _CROSS_ACCOUNT_MEDIA_PAGE_SQL if pattern is None else _CROSS_ACCOUNT_MEDIA_SEARCH_SQL
     try:
@@ -192,52 +124,26 @@ def query_cross_account_media(
         return {"status": "ok", "count": 0, "total_matched": 0, "items": []}
 
     total_matched = int(rows[0]["total_matched"]) if rows else 0
-    items = [
-        _format_media_row(
-            kind=str(r["kind"]),
-            media_id=str(r["media_id"]),
-            profile=str(r["profile"]),
-            project_id=str(r["project_id"]) if r["project_id"] is not None else None,
-            model=str(r["model"]) if r["model"] is not None else None,
-            aspect=str(r["aspect"]) if r["aspect"] is not None else None,
-            duration=float(r["duration"]) if r["duration"] is not None else None,
-            prompt=str(r["prompt"]) if r["prompt"] is not None else None,
-            local_path=str(r["local_path"]) if r["local_path"] is not None else None,
-            created_at=datetime.fromisoformat(str(r["created_at"])).isoformat(),
-        )
-        for r in rows
-    ]
+    items = [_format_media_row(r) for r in rows]
     return {"status": "ok", "count": len(items), "total_matched": total_matched, "items": items}
 
 
-def _format_media_row(
-    *,
-    kind: str,
-    media_id: str,
-    profile: str,
-    project_id: str | None,
-    model: str | None,
-    aspect: str | None,
-    duration: float | None,
-    prompt: str | None,
-    local_path: str | None,
-    created_at: str,
-) -> dict[str, Any]:
-    short_prompt = None
-    if prompt:
-        short_prompt = prompt if len(prompt) <= 160 else f"{prompt[:157]}..."
+def _format_media_row(r: sqlite3.Row) -> dict[str, Any]:
+    prompt = str(r["prompt"]) if r["prompt"] is not None else None
+    short_prompt = (prompt if len(prompt) <= 160 else f"{prompt[:157]}...") if prompt else None
+    local_path = str(r["local_path"]) if r["local_path"] is not None else None
     rec: dict[str, Any] = {
-        "media_id": media_id,
-        "kind": kind,
-        "profile": profile,
-        "project_id": project_id,
-        "model": model,
-        "aspect": aspect,
+        "media_id": str(r["media_id"]),
+        "kind": str(r["kind"]),
+        "profile": str(r["profile"]),
+        "project_id": str(r["project_id"]) if r["project_id"] is not None else None,
+        "model": str(r["model"]) if r["model"] is not None else None,
+        "aspect": str(r["aspect"]) if r["aspect"] is not None else None,
         "prompt": short_prompt,
         "local_path": local_path,
         "file_exists": bool(local_path and Path(local_path).is_file()),
-        "created_at": created_at,
+        "created_at": datetime.fromisoformat(str(r["created_at"])).isoformat(),
     }
-    if duration is not None:
-        rec["duration"] = duration
+    if r["duration"] is not None:
+        rec["duration"] = float(r["duration"])
     return rec

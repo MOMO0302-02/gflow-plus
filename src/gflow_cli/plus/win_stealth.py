@@ -80,15 +80,13 @@ def find_leaked_owned_popups(
     browser window is placed at ``-30000,-30000``. Each tuple in ``windows`` is
     ``(hwnd, owner_hwnd, left, top)``.
     """
-    leaked: list[int] = []
-    for hwnd, owner, left, top in windows:
-        if (
-            owner in offscreen_owners
-            and hwnd not in offscreen_owners
-            and not is_offscreen_rect(left, top)
-        ):
-            leaked.append(hwnd)
-    return leaked
+    return [
+        hwnd
+        for hwnd, owner, left, top in windows
+        if owner in offscreen_owners
+        and hwnd not in offscreen_owners
+        and not is_offscreen_rect(left, top)
+    ]
 
 
 def hide_offscreen_chrome_windows() -> int:
@@ -112,23 +110,23 @@ class _FLASHWINFO(ctypes.Structure):
     ]
 
 
-def _get_window_process_image(user32: object, kernel32: object, hwnd: int) -> str | None:
+def _get_window_process_image(user32: Any, kernel32: Any, hwnd: int) -> str | None:
     """Return full executable path for ``hwnd``'s owning process, or ``None``."""
     pid = wintypes.DWORD(0)
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))  # type: ignore[attr-defined]
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if pid.value == 0:
         return None
-    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)  # type: ignore[attr-defined]
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
     if not handle:
         return None
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = wintypes.DWORD(len(buf))
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):  # type: ignore[attr-defined]
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return None
         return buf.value
     finally:
-        kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+        kernel32.CloseHandle(handle)
 
 
 def _read_chrome_window(user32: Any, kernel32: Any, hwnd: int) -> tuple[int, int, int, int] | None:
@@ -151,12 +149,40 @@ def _read_chrome_window(user32: Any, kernel32: Any, hwnd: int) -> tuple[int, int
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None
     owner = int(user32.GetWindow(hwnd, _GW_OWNER) or 0)
-    left, top = int(rect.left), int(rect.top)
-    return int(hwnd), owner, left, top
+    return int(hwnd), owner, int(rect.left), int(rect.top)
 
 
 _WIN32_LOCK = threading.Lock()
 _win32_apis: tuple[Any, Any] | None = None
+
+_KERNEL32_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+    (
+        "QueryFullProcessImageNameW",
+        [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)],
+        wintypes.BOOL,
+    ),
+    ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+)
+_USER32_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("GetWindowLongPtrW", [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t),
+    ("SetWindowLongPtrW", [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t),
+    ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+    ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+    ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+    ("IsIconic", [wintypes.HWND], wintypes.BOOL),
+    ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+    ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+    ("FlashWindowEx", [ctypes.POINTER(_FLASHWINFO)], wintypes.BOOL),
+)
+
+
+def _bind_sigs(dll: Any, sigs: tuple[tuple[str, list[Any], Any], ...]) -> None:
+    for name, argtypes, restype in sigs:
+        fn = getattr(dll, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
 
 
 def _get_win32_apis() -> tuple[Any, Any]:
@@ -164,56 +190,27 @@ def _get_win32_apis() -> tuple[Any, Any]:
     global _win32_apis
     if _win32_apis is not None:
         return _win32_apis
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 APIs are only available on Windows")
     with _WIN32_LOCK:
         if _win32_apis is not None:
             return _win32_apis
-        # Windows-only ctypes members are unknown to a type checker on Linux and macOS.
-        windll: Any = getattr(ctypes, "windll")  # noqa: B009
-        user32: Any = windll.user32
-        kernel32: Any = windll.kernel32
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
-        user32.GetWindow.restype = wintypes.HWND
-        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.IsIconic.argtypes = [wintypes.HWND]
-        user32.IsIconic.restype = wintypes.BOOL
-        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.GetClassNameW.restype = ctypes.c_int
-        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        user32.GetWindowRect.restype = wintypes.BOOL
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        user32.FlashWindowEx.argtypes = [ctypes.POINTER(_FLASHWINFO)]
-        user32.FlashWindowEx.restype = wintypes.BOOL
+        user32: Any = ctypes.windll.user32
+        kernel32: Any = ctypes.windll.kernel32
+        _bind_sigs(kernel32, _KERNEL32_SIGS)
+        _bind_sigs(user32, _USER32_SIGS)
         _win32_apis = (user32, kernel32)
         return _win32_apis
 
 
 def _win32_hide_offscreen_chrome() -> int:
+    if sys.platform != "win32":
+        return 0
     user32, kernel32 = _get_win32_apis()
     hidden_count = 0
     chrome_windows: list[tuple[int, int, int, int]] = []
     offscreen_owners: set[int] = set()
-
-    winfunctype: Any = getattr(ctypes, "WINFUNCTYPE")  # noqa: B009
-    enum_proc_type = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         window = _read_chrome_window(user32, kernel32, hwnd)
@@ -249,7 +246,7 @@ def _win32_hide_offscreen_chrome() -> int:
         for popup_hwnd in find_leaked_owned_popups(chrome_windows, offscreen_owners):
             user32.ShowWindow(popup_hwnd, _SW_HIDE)
             hidden_count += 1
-    except Exception as exc:  # noqa: BLE001 — stealth must never abort a generation
+    except Exception as exc:
         log.debug("plus.win_stealth.enum_failed", exc_info=exc)
     return hidden_count
 

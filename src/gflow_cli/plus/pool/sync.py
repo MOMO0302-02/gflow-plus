@@ -19,6 +19,8 @@ import sqlite3
 import tomllib
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -119,22 +121,20 @@ def _read_source_account_states(source_home: Path) -> dict[str, dict[str, Any]]:
     db_path = source_home / "plus_state.db"
     if not db_path.is_file():
         return {}
-    con: sqlite3.Connection | None = None
     try:
-        con = open_readonly_sqlite(db_path, timeout=5.0)
-        con.row_factory = sqlite3.Row
-        tables = {
-            str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if "plus_account_state" not in tables:
-            return {}
-        rows = con.execute("SELECT * FROM plus_account_state").fetchall()
-        return {str(r["profile"]): dict(r) for r in rows}
+        with closing(open_readonly_sqlite(db_path, timeout=5.0)) as con:
+            con.row_factory = sqlite3.Row
+            tables = {
+                str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if "plus_account_state" not in tables:
+                return {}
+            return {
+                str(r["profile"]): dict(r)
+                for r in con.execute("SELECT * FROM plus_account_state").fetchall()
+            }
     except sqlite3.Error:
         return {}
-    finally:
-        if con is not None:
-            con.close()
 
 
 def _plan_profile_sync(
@@ -145,28 +145,26 @@ def _plan_profile_sync(
     target_home: Path,
     overwrite_newer: bool,
 ) -> tuple[SyncAction, str | None]:
-    if not _SAFE_PROFILE_NAME_RE.match(name):
+    if not _SAFE_PROFILE_NAME_RE.match(name) or not dst_dir.resolve().is_relative_to(
+        target_home.resolve()
+    ):
         return ("skip", "unsafe_name")
-    if not dst_dir.resolve().is_relative_to(target_home.resolve()):
-        return ("skip", "unsafe_name")
-
-    src_mtime = _cookies_mtime(src_dir)
-    if src_mtime is None:
+    if (src_mtime := _cookies_mtime(src_dir)) is None:
         return ("skip", "source_no_cookies")
-
     if not dst_dir.exists():
         return ("import", None)
-
-    dst_mtime = _cookies_mtime(dst_dir)
-    if dst_mtime is None:
+    if (dst_mtime := _cookies_mtime(dst_dir)) is None:
         return ("update", None)
-
     if not overwrite_newer:
         return ("skip", "already_exists")
-
-    if src_mtime > dst_mtime + _MTIME_EPSILON_S:
-        return ("update", None)
-    return ("skip", "target_is_newer_or_equal")
+    return (
+        ("update", None)
+        if src_mtime > dst_mtime + _MTIME_EPSILON_S
+        else (
+            "skip",
+            "target_is_newer_or_equal",
+        )
+    )
 
 
 def _copy_profile_dir(src_dir: Path, dst_dir: Path) -> None:
@@ -277,6 +275,15 @@ def _discover_disk_profiles(target_home: Path) -> set[str]:
     }
 
 
+@dataclass
+class _SyncAccum:
+    imported: list[dict[str, Any]] = field(default_factory=lambda: [])
+    updated: list[dict[str, Any]] = field(default_factory=lambda: [])
+    skipped: list[dict[str, Any]] = field(default_factory=lambda: [])
+    state_imported: list[str] = field(default_factory=lambda: [])
+    planned_profiles: set[str] = field(default_factory=lambda: set())
+
+
 async def _sync_from_source_home(
     scheduler: AccountPoolScheduler,
     *,
@@ -284,11 +291,7 @@ async def _sync_from_source_home(
     target_home: Path,
     overwrite_newer: bool,
     dry_run: bool,
-    imported: list[dict[str, Any]],
-    updated: list[dict[str, Any]],
-    skipped: list[dict[str, Any]],
-    state_imported: list[str],
-    planned_profiles: set[str],
+    acc: _SyncAccum,
 ) -> None:
     prefix = profile_store.PROFILE_DIR_PREFIX
     source_states = _read_source_account_states(src_home)
@@ -298,37 +301,32 @@ async def _sync_from_source_home(
         name = entry.name[len(prefix) :]
         dst_dir = target_home / f"{prefix}{name}"
         action, reason = _plan_profile_sync(
-            name,
-            entry,
-            dst_dir,
-            target_home=target_home,
-            overwrite_newer=overwrite_newer,
+            name, entry, dst_dir, target_home=target_home, overwrite_newer=overwrite_newer
         )
         if action == "skip":
-            skipped.append(
+            acc.skipped.append(
                 {"profile": name, "source_home": str(src_home), "reason": reason or "skipped"}
             )
             continue
-
         if not dry_run:
             fail_reason = await _apply_profile_copy(
                 scheduler, name=name, src_dir=entry, dst_dir=dst_dir
             )
             if fail_reason is not None:
-                skipped.append(
+                acc.skipped.append(
                     {"profile": name, "source_home": str(src_home), "reason": fail_reason}
                 )
                 continue
             if action == "import" and _import_account_state(scheduler, name, source_states):
-                state_imported.append(name)
-
-        record = {
-            "profile": name,
-            "source_home": str(src_home),
-            "email": profile_store.read_account_file(entry),
-        }
-        planned_profiles.add(name)
-        (imported if action == "import" else updated).append(record)
+                acc.state_imported.append(name)
+        acc.planned_profiles.add(name)
+        (acc.imported if action == "import" else acc.updated).append(
+            {
+                "profile": name,
+                "source_home": str(src_home),
+                "email": profile_store.read_account_file(entry),
+            }
+        )
 
 
 def _prune_or_preview_state(
@@ -358,13 +356,7 @@ async def sync_accounts_into_pool(
     """Synchronize logged-in profiles from legacy/other homes and align ``plus_state.db``."""
     resolved_target = (target_home or get_settings().home).expanduser().resolve()
     source_homes = discover_source_homes(resolved_target, from_homes)
-
-    imported: list[dict[str, Any]] = []
-    updated: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    state_imported: list[str] = []
-    planned_profiles: set[str] = set()
-
+    acc = _SyncAccum()
     for src_home in source_homes:
         await _sync_from_source_home(
             scheduler,
@@ -372,39 +364,32 @@ async def sync_accounts_into_pool(
             target_home=resolved_target,
             overwrite_newer=overwrite_newer,
             dry_run=dry_run,
-            imported=imported,
-            updated=updated,
-            skipped=skipped,
-            state_imported=state_imported,
-            planned_profiles=planned_profiles,
+            acc=acc,
         )
-
     default_synced = _sync_default_profile(
-        resolved_target, source_homes, planned_profiles, dry_run=dry_run
+        resolved_target, source_homes, acc.planned_profiles, dry_run=dry_run
     )
     pruned = (
-        _prune_or_preview_state(scheduler, resolved_target, planned_profiles, dry_run=dry_run)
+        _prune_or_preview_state(scheduler, resolved_target, acc.planned_profiles, dry_run=dry_run)
         if prune_state
         else []
     )
-
     did_refresh = not dry_run and refresh
     health = (
         await scheduler.refresh_credits(force=True, renew=renew)
         if did_refresh
         else scheduler.health_report()
     )
-
     return {
         "status": "ok",
         "dry_run": dry_run,
         "target_home": str(resolved_target),
         "source_homes_scanned": [str(p) for p in source_homes],
-        "imported": imported,
-        "updated": updated,
-        "skipped": skipped,
+        "imported": acc.imported,
+        "updated": acc.updated,
+        "skipped": acc.skipped,
         "default_profile_synced": default_synced,
-        "state_imported": sorted(state_imported),
+        "state_imported": sorted(acc.state_imported),
         "pruned_state_profiles": pruned,
         "refreshed": did_refresh,
         "health": health,

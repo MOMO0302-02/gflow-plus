@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -17,30 +16,10 @@ if TYPE_CHECKING:
     from gflow_cli.plus.pool.manager import PoolJobManager
     from gflow_cli.plus.pool.models import JobKind, JobStatus
     from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
+    from gflow_cli.plus.pool.state_store import ReadOnlyStateStore
 
 _CommandT = TypeVar("_CommandT", bound=click.Command)
 _SPENDS_CREDITS_ATTR = "gflow_spends_credits"
-_ALL_STATUSES: tuple[str, ...] = (
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "indeterminate",
-    "cancelled",
-)
-_BATCH_SUMMARY_HEAD = (
-    "SELECT batch_id, MIN(created_at) AS created_at, MAX(updated_at) AS updated_at, "
-    "COUNT(*) AS total, "
-    "SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued, "
-    "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running, "
-    "SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded, "
-    "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
-    "SUM(CASE WHEN status = 'indeterminate' THEN 1 ELSE 0 END) AS indeterminate, "
-    "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled "
-    "FROM plus_jobs WHERE batch_id IS NOT NULL GROUP BY batch_id "
-)
-_BATCH_SUMMARY_TAIL = "ORDER BY MAX(updated_at) DESC LIMIT ?"
-_VALID_KINDS: frozenset[str] = frozenset({"image", "video", "upscale", "extend"})
 
 
 def _spends_credits(value: bool) -> Callable[[_CommandT], _CommandT]:
@@ -68,8 +47,61 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _dumps_json(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, indent=2)
+def _emit_json(payload: dict[str, Any], as_json: bool) -> bool:
+    if as_json:
+        click.echo(json.dumps(payload, indent=2))
+    return as_json
+
+
+def _common_job_options(fn: Callable[..., Any]) -> Callable[..., Any]:
+    for dec in reversed(
+        (
+            click.option(
+                "--project-id",
+                default=None,
+                help="Owning Flow project UUID (auto-resolved if omitted).",
+            ),
+            click.option("--out-file", default=None, help="Output file path."),
+            click.option("--out-dir", default=None, help="Output directory."),
+            click.option(
+                "--profile",
+                default=None,
+                help="Owning profile (auto-resolved from catalog if omitted).",
+            ),
+            click.option("--label", default=None, help="Optional job label."),
+            click.option(
+                "--skip-if-exists/--no-skip-if-exists",
+                default=True,
+                show_default=True,
+                help="Skip when out_file already exists.",
+            ),
+            click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON."),
+        )
+    ):
+        fn = dec(fn)
+    return fn
+
+
+def _render_table(
+    title: str,
+    columns: Sequence[str],
+    rows: Sequence[Sequence[str]],
+) -> None:
+    """Render a Rich table from compact column specs (``'Name'``, ``'Name:cyan'``, ``'Name:>'``)."""
+    from rich.table import Table
+
+    table = Table(title=title)
+    for spec in columns:
+        name, _, fmt = spec.partition(":")
+        if fmt == ">":
+            table.add_column(name, justify="right")
+        elif fmt:
+            table.add_column(name, style=fmt)
+        else:
+            table.add_column(name)
+    for row in rows:
+        table.add_row(*row)
+    _get_console().print(table)
 
 
 def get_pool_manager() -> PoolJobManager:
@@ -92,169 +124,15 @@ def _get_plus_settings() -> PlusSettings:
     return get_plus_settings()
 
 
-def _validate_batch_status_filter(status: str | None, limit: int) -> tuple[str, tuple[Any, ...]]:
-    if not status or not status.strip():
-        return _BATCH_SUMMARY_HEAD + _BATCH_SUMMARY_TAIL, (limit,)
-    norm = status.strip().lower()
-    if norm == "active":
-        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) > 0 "
-        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
-    if norm == "done":
-        having = "HAVING SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) = 0 "
-        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (limit,)
-    if norm in _ALL_STATUSES:
-        having = "HAVING SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) > 0 "
-        return _BATCH_SUMMARY_HEAD + having + _BATCH_SUMMARY_TAIL, (norm, limit)
-    valid = ", ".join((*_ALL_STATUSES, "active", "done"))
-    msg = f"Invalid batch status filter {status!r}; choose from {valid}"
-    raise ValueError(msg)
+def _make_readonly_store(settings: PlusSettings | None = None) -> ReadOnlyStateStore:
+    from gflow_cli.plus.pool.state_store import ReadOnlyStateStore
 
-
-def _parse_json_or_none(raw: object) -> Any:
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
-
-
-def _row_to_public_job_dict(row: sqlite3.Row) -> dict[str, Any]:
-    raw_kind = str(row["kind"])
-    kind = raw_kind if raw_kind in _VALID_KINDS else "video"
-    keys = row.keys()
-    attempts = _parse_json_or_none(row["attempts_json"])
-    depends_on = _parse_json_or_none(row["depends_on_json"]) if "depends_on_json" in keys else None
-    superseded_by = row["superseded_by"] if "superseded_by" in keys else None
-    data: dict[str, Any] = {
-        "job_id": str(row["job_id"]),
-        "batch_id": row["batch_id"],
-        "label": row["label"],
-        "kind": kind,
-        "task_type": str(row["task_type"]),
-        "status": str(row["status"]),
-        "profile": row["assigned_profile"],
-        "result": _parse_json_or_none(row["result_json"]),
-        "error": _parse_json_or_none(row["error_json"]),
-        "may_have_spent": bool(row["may_have_spent"]),
-        "attempts": attempts if isinstance(attempts, list) else [],
-        "created_at": str(row["created_at"]),
-        "updated_at": str(row["updated_at"]),
-    }
-    if isinstance(depends_on, list) and depends_on:
-        data["depends_on"] = list(cast("list[Any]", depends_on))
-    if superseded_by:
-        data["superseded_by"] = str(superseded_by)
-    return data
-
-
-class _ReadOnlyStateStore:
-    """Strictly read-only SQLite view of ``plus_state.db`` for CLI inspection commands.
-
-    Never creates ``plus_state.db``, never switches WAL mode, and never instantiates
-    ``OwnerRegistry`` or touches ``plus_owners/``.
-    """
-
-    def __init__(self, db_path: Path) -> None:
-        self._db_path = db_path
-
-    @property
-    def db_path(self) -> Path:
-        return self._db_path
-
-    def _open_ro(self) -> sqlite3.Connection:
-        con = sqlite3.connect(f"{self._db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-        try:
-            con.row_factory = sqlite3.Row
-            con.execute("PRAGMA query_only = ON")
-        except sqlite3.Error:
-            con.close()
-            raise
-        return con
-
-    def _fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        if not self._db_path.is_file():
-            return []
-        try:
-            con = self._open_ro()
-            try:
-                return con.execute(sql, params).fetchall()
-            finally:
-                con.close()
-        except sqlite3.OperationalError:
-            return []
-
-    def get_account_state(self, profile: str) -> dict[str, Any]:
-        rows = self._fetchall("SELECT * FROM plus_account_state WHERE profile = ?", (profile,))
-        return dict(rows[0]) if rows else {}
-
-    def list_account_states(self) -> dict[str, dict[str, Any]]:
-        rows = self._fetchall("SELECT * FROM plus_account_state")
-        return {str(r["profile"]): dict(r) for r in rows}
-
-    def get_egress_state(self, egress_key: str) -> dict[str, Any]:
-        rows = self._fetchall("SELECT * FROM plus_egress_state WHERE egress_key = ?", (egress_key,))
-        return dict(rows[0]) if rows else {}
-
-    def list_egress_states(self) -> dict[str, dict[str, Any]]:
-        rows = self._fetchall("SELECT * FROM plus_egress_state")
-        return {str(r["egress_key"]): dict(r) for r in rows}
-
-    def count_recent_jobs(self, *, limit: int = 20) -> int:
-        capped = max(1, min(limit, 500))
-        rows = self._fetchall(
-            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM plus_jobs LIMIT ?)", (capped,)
-        )
-        return int(rows[0]["n"]) if rows else 0
-
-    def list_batches(self, *, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
-        capped = max(1, min(limit, 200))
-        sql, params = _validate_batch_status_filter(status, capped)
-        rows = self._fetchall(sql, params)
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            counts = {st: int(row[st] or 0) for st in _ALL_STATUSES}
-            out.append(
-                {
-                    "batch_id": str(row["batch_id"]),
-                    "created_at": str(row["created_at"]),
-                    "updated_at": str(row["updated_at"]),
-                    "done": (counts["queued"] + counts["running"]) == 0,
-                    "total": int(row["total"] or 0),
-                    "counts": counts,
-                }
-            )
-        return out
-
-    def list_jobs_public(
-        self,
-        *,
-        batch_id: str | None = None,
-        status: str | None = None,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        capped = max(1, min(limit, 500))
-        if batch_id is not None and status is not None:
-            sql = (
-                "SELECT * FROM plus_jobs WHERE batch_id = ? AND status = ? "
-                "ORDER BY created_at DESC LIMIT ?"
-            )
-            params: tuple[Any, ...] = (batch_id, status, capped)
-        elif batch_id is not None:
-            sql = "SELECT * FROM plus_jobs WHERE batch_id = ? ORDER BY created_at DESC LIMIT ?"
-            params = (batch_id, capped)
-        elif status is not None:
-            sql = "SELECT * FROM plus_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?"
-            params = (status, capped)
-        else:
-            sql = "SELECT * FROM plus_jobs ORDER BY created_at DESC LIMIT ?"
-            params = (capped,)
-        return [_row_to_public_job_dict(row) for row in self._fetchall(sql, params)]
+    cfg = settings if settings is not None else _get_plus_settings()
+    return ReadOnlyStateStore(cfg.resolved_state_db_path())
 
 
 def _make_readonly_scheduler(
-    ro_store: _ReadOnlyStateStore,
-    settings: PlusSettings,
+    ro_store: ReadOnlyStateStore, settings: PlusSettings
 ) -> AccountPoolScheduler:
     from gflow_cli.plus.pool.browser_pool import WarmBrowserPool
     from gflow_cli.plus.pool.scheduler import AccountPoolScheduler
@@ -264,6 +142,15 @@ def _make_readonly_scheduler(
         settings=settings,
         browser_pool=WarmBrowserPool(settings=settings),
     )
+
+
+def _get_ro_scheduler() -> tuple[AccountPoolScheduler, Any]:
+    if _has_custom_pool_manager():
+        manager = get_pool_manager()
+        return manager.scheduler, manager.store
+    settings = _get_plus_settings()
+    ro_store = _make_readonly_store(settings)
+    return _make_readonly_scheduler(ro_store, settings), ro_store
 
 
 def _make_rw_scheduler() -> AccountPoolScheduler:
@@ -299,65 +186,34 @@ def plus_health(refresh: bool, renew: bool, as_json: bool) -> None:
     if refresh:
         import asyncio
 
-        scheduler = _make_rw_scheduler()
-        report = asyncio.run(scheduler.refresh_credits(force=True, renew=renew))
-    elif _has_custom_pool_manager():
-        report = get_pool_manager().scheduler.health_report()
+        report = asyncio.run(_make_rw_scheduler().refresh_credits(force=True, renew=renew))
     else:
-        settings = _get_plus_settings()
-        ro_store = _ReadOnlyStateStore(settings.resolved_state_db_path())
-        report = _make_readonly_scheduler(ro_store, settings).health_report()
-
-    if as_json:
-        click.echo(_dumps_json(report))
+        report = _get_ro_scheduler()[0].health_report()
+    if _emit_json(report, as_json):
         return
 
-    from rich.table import Table
-
-    con = _get_console()
-    table = Table(title="gflow plus — Account Pool Health")
-    table.add_column("Profile", style="cyan")
-    table.add_column("Healthy")
-    table.add_column("Credits", justify="right")
-    table.add_column("Egress")
-    table.add_column("Busy")
-    table.add_column("Cooldown")
-    table.add_column("Last Error")
-    for item in report["profiles"]:
-        cd = f"{item['cooldown_remaining_s']}s" if item["cooldown_remaining_s"] > 0 else "-"
-        table.add_row(
+    rows = [
+        (
             str(item["profile"]),
             "[green]yes[/green]" if item["healthy"] else "[red]no[/red]",
             str(item["credits"]) if item["credits"] is not None else "?",
             str(item.get("egress_group") or "direct"),
             "yes" if item["busy"] else "no",
-            cd,
+            f"{item['cooldown_remaining_s']}s" if item["cooldown_remaining_s"] > 0 else "-",
             str(item["last_error"] or "-"),
         )
-    con.print(table)
-    con.print(
+        for item in report["profiles"]
+    ]
+    _render_table(
+        "gflow plus — Account Pool Health",
+        ("Profile:cyan", "Healthy", "Credits:>", "Egress", "Busy", "Cooldown", "Last Error"),
+        rows,
+    )
+    _get_console().print(
         f"Total credits: [bold]{report['total_credits']}[/bold] | "
         f"Recommended image: [cyan]{report['recommended_image_profile']}[/cyan] | "
         f"Recommended video: [cyan]{report['recommended_video_profile']}[/cyan]"
     )
-
-
-async def _set_pool_profile_proxy(
-    scheduler: AccountPoolScheduler, profile: str, proxy: str | None
-) -> dict[str, Any]:
-    if not proxy or not proxy.strip():
-        raise click.BadParameter("action='set_proxy' requires --proxy <scheme://host:port>")
-    try:
-        normalized = await scheduler.set_proxy(profile, proxy)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="'--proxy'") from exc
-    return {
-        "status": "ok",
-        "action": "set_proxy",
-        "profile": profile,
-        "proxy": normalized,
-        "egress_group": normalized,
-    }
 
 
 @plus.group("pool")
@@ -370,27 +226,14 @@ def pool_group() -> None:
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def pool_status(as_json: bool) -> None:
     """Show cached lane health and recent job summary (no browser/network call)."""
-    if _has_custom_pool_manager():
-        manager = get_pool_manager()
-        report = manager.scheduler.health_report()
-        recent_jobs_count = manager.store.count_recent_jobs(limit=20)
-        active_jobs = manager.active_job_count()
-    else:
-        settings = _get_plus_settings()
-        ro_store = _ReadOnlyStateStore(settings.resolved_state_db_path())
-        report = _make_readonly_scheduler(ro_store, settings).health_report()
-        recent_jobs_count = ro_store.count_recent_jobs(limit=20)
-        active_jobs = 0
-
+    scheduler, store = _get_ro_scheduler()
     payload: dict[str, Any] = {
-        **report,
-        "recent_jobs_count": recent_jobs_count,
-        "active_jobs": active_jobs,
+        **scheduler.health_report(),
+        "recent_jobs_count": store.count_recent_jobs(limit=20),
+        "active_jobs": get_pool_manager().active_job_count() if _has_custom_pool_manager() else 0,
     }
-    if as_json:
-        click.echo(_dumps_json(payload))
-        return
-    _render_pool_status(payload)
+    if not _emit_json(payload, as_json):
+        _render_pool_status(payload)
 
 
 def _render_pool_status(payload: dict[str, Any]) -> None:
@@ -406,77 +249,67 @@ def _render_pool_status(payload: dict[str, Any]) -> None:
         cd = f" | cooldown={rem}s" if rem else ""
         if eg.get("gear") is not None:
             tag = eg.get("gear_cli_tag") or f"G{eg['gear']}"
-            img_gap = eg.get("image_gap_s", 0.0)
-            img_sw = eg.get("image_switch_gap_s", 0.0)
-            vid_gap = eg.get("video_gap_s", 0.0)
-            vid_sw = eg.get("video_switch_gap_s", 0.0)
             up = eg.get("next_upshift_in")
             up_str = f"upshift_in={up}" if up is not None else "top_gear"
-            waf5m = eg.get("recent_wafs_5m", 0)
             con.print(
                 f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
-                f"gear={tag} cap={cap_str} | img={img_gap}s/{img_sw}s "
-                f"vid={vid_gap}s/{vid_sw}s | {up_str} | waf5m={waf5m} | "
+                f"gear={tag} cap={cap_str} | img={eg.get('image_gap_s', 0.0)}s/"
+                f"{eg.get('image_switch_gap_s', 0.0)}s vid={eg.get('video_gap_s', 0.0)}s/"
+                f"{eg.get('video_switch_gap_s', 0.0)}s | {up_str} | "
+                f"waf5m={eg.get('recent_wafs_5m', 0)} | "
                 f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
             )
         else:
-            mult = eg.get("backoff_multiplier", 1.0)
             con.print(
                 f"  Egress [cyan]{eg['egress_group']}[/cyan]: "
-                f"cap={cap_str} | backoff={mult}x | "
+                f"cap={cap_str} | backoff={eg.get('backoff_multiplier', 1.0)}x | "
                 f"active={eg.get('active', 0)} | inflight={eg.get('inflight', 0)}{cd}"
             )
 
 
 def _render_progress_tables(report: dict[str, Any]) -> None:
-    from rich.table import Table
-
-    con = _get_console()
     counts = cast("dict[str, int]", report["counts"])
-    con.print(
+    _get_console().print(
         f"Progress: done={counts['succeeded']}/{report['total']} "
         f"running={counts['running']} queued={counts['queued']} "
         f"failed={counts['failed']} indeterminate={counts['indeterminate']} "
         f"cancelled={counts['cancelled']} | "
         f"rate={report['recent_rate_per_min']}/min | ETA {report['eta_human']}"
     )
-    profiles = cast("list[dict[str, Any]]", report["profiles"])
-    if profiles:
-        ptable = Table(title="Per-Profile Throughput")
-        ptable.add_column("Profile", style="cyan")
-        ptable.add_column("15m", justify="right")
-        ptable.add_column("60m", justify="right")
-        ptable.add_column("Median (s)", justify="right")
-        for row in profiles:
-            med = f"{row['median_duration_s']}s" if row["median_duration_s"] is not None else "-"
-            ptable.add_row(
-                str(row["profile"]), str(row["succeeded_15m"]), str(row["succeeded_60m"]), med
-            )
-        con.print(ptable)
-    failures = cast("list[dict[str, Any]]", report["top_failures"])
-    if failures:
-        ftable = Table(title="Top Failure Reasons")
-        ftable.add_column("Error Type", style="red")
-        ftable.add_column("Count", justify="right")
-        for row in failures:
-            ftable.add_row(str(row["error_type"]), str(row["count"]))
-        con.print(ftable)
-    running = cast("list[dict[str, Any]]", report["running_jobs"])
-    if running:
-        rtable = Table(title="Running Jobs")
-        rtable.add_column("Label", style="cyan")
-        rtable.add_column("Profile")
-        rtable.add_column("Phase")
-        rtable.add_column("Elapsed", justify="right")
-        for row in running:
-            el = f"{row['elapsed_s']}s" if row["elapsed_s"] is not None else "-"
-            rtable.add_row(
-                str(row["label"] or row["job_id"]),
-                str(row["profile"] or "-"),
-                str(row["phase"] or "-"),
-                el,
-            )
-        con.print(rtable)
+    if profiles := cast("list[dict[str, Any]]", report["profiles"]):
+        _render_table(
+            "Per-Profile Throughput",
+            ("Profile:cyan", "15m:>", "60m:>", "Median (s):>"),
+            [
+                (
+                    str(r["profile"]),
+                    str(r["succeeded_15m"]),
+                    str(r["succeeded_60m"]),
+                    f"{r['median_duration_s']}s" if r["median_duration_s"] is not None else "-",
+                )
+                for r in profiles
+            ],
+        )
+    if failures := cast("list[dict[str, Any]]", report["top_failures"]):
+        _render_table(
+            "Top Failure Reasons",
+            ("Error Type:red", "Count:>"),
+            [(str(r["error_type"]), str(r["count"])) for r in failures],
+        )
+    if running := cast("list[dict[str, Any]]", report["running_jobs"]):
+        _render_table(
+            "Running Jobs",
+            ("Label:cyan", "Profile", "Phase", "Elapsed:>"),
+            [
+                (
+                    str(r["label"] or r["job_id"]),
+                    str(r["profile"] or "-"),
+                    str(r["phase"] or "-"),
+                    f"{r['elapsed_s']}s" if r["elapsed_s"] is not None else "-",
+                )
+                for r in running
+            ],
+        )
 
 
 @_spends_credits(False)
@@ -505,21 +338,18 @@ def pool_progress(
     from gflow_cli.plus.pool.progress import build_progress_report
 
     settings = get_settings()
-    worker_db = settings.db_path or (settings.home / "gflow.db")
     try:
         report = build_progress_report(
             _get_plus_settings().resolved_state_db_path(),
             batch_id=batch_id,
             label=label,
             since_hours=since_hours,
-            worker_db_path=worker_db,
+            worker_db_path=settings.db_path or (settings.home / "gflow.db"),
         )
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
-    if as_json:
-        click.echo(_dumps_json(report))
-        return
-    _render_progress_tables(report)
+    if not _emit_json(report, as_json):
+        _render_progress_tables(report)
 
 
 @_spends_credits(False)
@@ -534,36 +364,28 @@ def pool_progress(
 def pool_batches(limit: int, status: str | None, as_json: bool) -> None:
     """List recent batch_id values and per-status counts from plus_state.db."""
     try:
-        if _has_custom_pool_manager():
-            batches = get_pool_manager().store.list_batches(limit=limit, status=status)
-        else:
-            ro_store = _ReadOnlyStateStore(_get_plus_settings().resolved_state_db_path())
-            batches = ro_store.list_batches(limit=limit, status=status)
+        store = get_pool_manager().store if _has_custom_pool_manager() else _make_readonly_store()
+        batches = store.list_batches(limit=limit, status=status)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="'--status'") from exc
-    if as_json:
-        click.echo(_dumps_json({"status": "ok", "count": len(batches), "batches": batches}))
+    if _emit_json({"status": "ok", "count": len(batches), "batches": batches}, as_json):
         return
-    from rich.table import Table
-
-    table = Table(title="gflow plus — Pool Batches")
-    table.add_column("Batch ID", style="cyan")
-    table.add_column("Total", justify="right")
-    table.add_column("OK", justify="right")
-    table.add_column("Fail", justify="right")
-    table.add_column("Active", justify="right")
-    table.add_column("Updated")
-    for b in batches:
-        c = cast("dict[str, int]", b["counts"])
-        table.add_row(
+    rows = [
+        (
             str(b["batch_id"]),
             str(b["total"]),
-            str(c["succeeded"]),
+            str((c := cast("dict[str, int]", b["counts"]))["succeeded"]),
             str(c["failed"] + c["indeterminate"]),
             str(c["queued"] + c["running"]),
             str(b["updated_at"]),
         )
-    _get_console().print(table)
+        for b in batches
+    ]
+    _render_table(
+        "gflow plus — Pool Batches",
+        ("Batch ID:cyan", "Total:>", "OK:>", "Fail:>", "Active:>", "Updated"),
+        rows,
+    )
 
 
 @_spends_credits(False)
@@ -578,15 +400,8 @@ def pool_batches(limit: int, status: str | None, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def pool_pick(kind: JobKind, as_json: bool) -> None:
     """Select the currently recommended profile for an image or video job."""
-    if _has_custom_pool_manager():
-        picked = get_pool_manager().scheduler.pick_profile(kind)
-    else:
-        settings = _get_plus_settings()
-        ro_store = _ReadOnlyStateStore(settings.resolved_state_db_path())
-        picked = _make_readonly_scheduler(ro_store, settings).pick_profile(kind)
-    data = {"kind": kind, "profile": picked}
-    if as_json:
-        click.echo(_dumps_json(data))
+    picked = _get_ro_scheduler()[0].pick_profile(kind)
+    if _emit_json({"kind": kind, "profile": picked}, as_json):
         return
     _get_console().print(picked or "[red]No healthy profile available[/red]")
 
@@ -614,34 +429,33 @@ def pool_jobs(
         jobs = get_pool_manager().list_jobs(batch_id=batch_id, status=job_status, limit=limit)
         rows = [j.to_public_dict() for j in jobs]
     else:
-        ro_store = _ReadOnlyStateStore(_get_plus_settings().resolved_state_db_path())
-        rows = ro_store.list_jobs_public(batch_id=batch_id, status=job_status, limit=limit)
-    if as_json:
-        click.echo(_dumps_json({"jobs": rows, "count": len(rows)}))
+        rows = _make_readonly_store().list_jobs_public(
+            batch_id=batch_id, status=job_status, limit=limit
+        )
+    if _emit_json({"jobs": rows, "count": len(rows)}, as_json):
         return
-    from rich.table import Table
-
-    table = Table(title="gflow plus — Pool Jobs")
-    table.add_column("Job ID", style="cyan")
-    table.add_column("Label")
-    table.add_column("Type")
-    table.add_column("Profile")
-    table.add_column("Status")
-    table.add_column("Output / Error")
+    table_rows: list[tuple[str, ...]] = []
     for row in rows:
         res: dict[str, Any] = cast("dict[str, Any]", row["result"]) if row["result"] else {}
         err: dict[str, Any] = cast("dict[str, Any]", row["error"]) if row["error"] else {}
-        paths = cast("list[str]", res.get("output_paths", []))
-        detail = ", ".join(paths) or str(err.get("detail") or "-")
-        table.add_row(
-            str(row["job_id"]),
-            str(row["label"] or "-"),
-            str(row["task_type"]),
-            str(row["profile"] or "-"),
-            str(row["status"]),
-            detail[:80],
+        detail = ", ".join(cast("list[str]", res.get("output_paths", []))) or str(
+            err.get("detail") or "-"
         )
-    _get_console().print(table)
+        table_rows.append(
+            (
+                str(row["job_id"]),
+                str(row["label"] or "-"),
+                str(row["task_type"]),
+                str(row["profile"] or "-"),
+                str(row["status"]),
+                detail[:80],
+            )
+        )
+    _render_table(
+        "gflow plus — Pool Jobs",
+        ("Job ID:cyan", "Label", "Type", "Profile", "Status", "Output / Error"),
+        table_rows,
+    )
 
 
 def _load_manifest_items(manifest: Path) -> list[dict[str, Any]]:
@@ -656,11 +470,7 @@ def _load_manifest_items(manifest: Path) -> list[dict[str, Any]]:
 async def _wait_until_done(
     manager: PoolJobManager, *, job_ids: list[str] | None = None, batch_id: str | None = None
 ) -> None:
-    """Keep this process (and so its job tasks) alive until every job has finished.
-
-    ``asyncio.run`` cancels the remaining tasks when its coroutine returns, so a command
-    that returned right after submitting would leave its jobs queued under a dead owner.
-    """
+    """Keep this process alive until every job has finished."""
     while True:
         state = await manager.wait_jobs(job_ids=job_ids or (), batch_id=batch_id, timeout_s=25.0)
         if state["done"]:
@@ -668,11 +478,7 @@ async def _wait_until_done(
 
 
 def _run_recovering(work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-    """Run ``work`` after adopting jobs a dead gflow process left unfinished.
-
-    The adopted jobs are waited for too: exiting while they ran would leave them under a
-    dead owner again, and a video cut off mid-render would end up indeterminate.
-    """
+    """Run ``work`` after adopting jobs a dead gflow process left unfinished."""
     import asyncio
 
     async def _main() -> dict[str, Any]:
@@ -684,6 +490,32 @@ def _run_recovering(work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, 
         return result
 
     return asyncio.run(_main())
+
+
+def _submit_and_wait_single(
+    *,
+    kind: JobKind,
+    task_type: str,
+    payload: dict[str, Any],
+    label: str | None,
+    profile: str | None,
+    skip_if_exists: bool,
+) -> dict[str, Any]:
+    async def _run() -> dict[str, Any]:
+        manager = get_pool_manager()
+        job = await manager.submit_job(
+            kind=kind,
+            task_type=task_type,
+            payload=payload,
+            label=label,
+            preferred_profile=profile,
+            skip_if_exists=skip_if_exists,
+        )
+        await _wait_until_done(manager, job_ids=[job.job_id])
+        final = manager.get_job(job.job_id)
+        return final.to_public_dict() if final is not None else job.to_public_dict()
+
+    return _run_recovering(_run)
 
 
 @_spends_credits(True)
@@ -727,23 +559,18 @@ def plus_run_batch(
 
     parsed = [(manifest, _load_manifest_items(manifest)) for manifest in manifests]
 
-    def _emit_progress(line: str) -> None:
-        click.echo(line, err=as_json)
-
     async def _run() -> dict[str, Any]:
-        manager = get_pool_manager()
         return await run_manifests(
-            manager,
+            get_pool_manager(),
             parsed,
             skip_if_exists=skip_if_exists,
             retries=retries,
             progress_interval=progress_interval,
-            emit_progress=_emit_progress,
+            emit_progress=lambda line: click.echo(line, err=as_json),
         )
 
     summary = _run_recovering(_run)
-    if as_json:
-        click.echo(_dumps_json(summary))
+    if _emit_json(summary, as_json):
         return
     counts = summary["counts"]
     _get_console().print(
@@ -803,8 +630,7 @@ def pool_retry(
         return result
 
     result = _run_recovering(_run)
-    if as_json:
-        click.echo(_dumps_json(result))
+    if _emit_json(result, as_json):
         return
     con = _get_console()
     if result.get("status") != "ok":
@@ -818,101 +644,6 @@ def pool_retry(
             f"  {entry['original_job_id']} -> {entry['new_job']['job_id']}: "
             f"{entry['new_job']['status']}"
         )
-
-
-def _parse_profiles_csv(raw: str | None) -> list[str]:
-    if not raw or not raw.strip():
-        raise click.BadParameter("action='set-active' requires --profiles a,b,c")
-    names = [part.strip() for part in raw.split(",") if part.strip()]
-    if not names:
-        raise click.BadParameter("action='set-active' requires at least one profile name")
-    return names
-
-
-async def _dispatch_profile_control(
-    scheduler: AccountPoolScheduler,
-    action: str,
-    profile: str | None,
-    proxy: str | None,
-    profiles: str | None,
-    project_id: str | None = None,
-) -> dict[str, Any]:
-    if action in ("set-active", "set_active"):
-        try:
-            res = await scheduler.set_active_profiles(_parse_profiles_csv(profiles))
-        except ValueError as exc:
-            raise click.BadParameter(str(exc), param_hint="'--profiles'") from exc
-        return {"status": "ok", "action": action, **res}
-    if action == "prune":
-        pruned = scheduler.prune_stale_accounts()
-        return {"status": "ok", "action": action, "pruned": pruned, "pruned_count": len(pruned)}
-    try:
-        bulk = await _dispatch_bulk_profile_control(scheduler, action, profile)
-        if bulk is not None:
-            return bulk
-        if not profile or profile == "*":
-            raise click.BadParameter(f"action={action!r} requires --profile <name>")
-        return await _dispatch_single_cli_profile_control(
-            scheduler, action, profile, proxy, project_id
-        )
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="'--profile'") from exc
-
-
-async def _dispatch_single_cli_profile_control(
-    scheduler: AccountPoolScheduler,
-    action: str,
-    profile: str,
-    proxy: str | None,
-    project_id: str | None,
-) -> dict[str, Any]:
-    if action == "set_proxy":
-        return await _set_pool_profile_proxy(scheduler, profile, proxy)
-    if action == "set_sticky_project":
-        if not project_id or not project_id.strip():
-            raise click.BadParameter("action='set_sticky_project' requires --project-id <id>")
-        scheduler.set_sticky_project(profile, project_id.strip())
-        return {
-            "status": "ok",
-            "action": action,
-            "profile": profile,
-            "project_id": project_id.strip(),
-        }
-    if action in ("include", "exclude"):
-        disabled = action == "exclude"
-        scheduler.set_disabled(profile, disabled=disabled)
-        if disabled:
-            await scheduler.close_warm_browsers(profile)
-        return {"status": "ok", "action": action, "profile": profile, "disabled": disabled}
-    if action == "refresh":
-        return {
-            "status": "ok",
-            "action": action,
-            "account": await scheduler.refresh_profile(profile),
-        }
-    return {"status": "ok", "action": action, "account": await scheduler.renew_profile(profile)}
-
-
-async def _dispatch_bulk_profile_control(
-    scheduler: AccountPoolScheduler, action: str, profile: str | None
-) -> dict[str, Any] | None:
-    if action == "clear_cooldown":
-        return {"status": "ok", "action": action, "cleared": scheduler.clear_cooldown(profile)}
-    if action == "close_browser":
-        return {
-            "status": "ok",
-            "action": action,
-            "closed": await scheduler.close_warm_browsers(profile),
-        }
-    if action == "clear_proxy":
-        return {"status": "ok", "action": action, "cleared": await scheduler.clear_proxy(profile)}
-    if action == "clear_sticky_project":
-        return {
-            "status": "ok",
-            "action": action,
-            "cleared": scheduler.clear_sticky_project(profile),
-        }
-    return None
 
 
 @_spends_credits(False)
@@ -948,11 +679,7 @@ async def _dispatch_bulk_profile_control(
     default=None,
     help="Proxy URL for set_proxy (http://host:port, https://host:port, or socks5://host:port).",
 )
-@click.option(
-    "--project-id",
-    default=None,
-    help="Flow project_id for set_sticky_project.",
-)
+@click.option("--project-id", default=None, help="Flow project_id for set_sticky_project.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def pool_profile_control(
     action: str,
@@ -965,17 +692,25 @@ def pool_profile_control(
     """Clear cooldowns, renew/refresh sessions, prune, toggle profiles, bind proxies/projects."""
     import asyncio
 
-    async def _run() -> dict[str, Any]:
-        return await _dispatch_profile_control(
-            _make_rw_scheduler(), action, profile, proxy, profiles, project_id
-        )
+    from gflow_cli.plus.pool.scheduler import ProfileControlError, dispatch_profile_control
 
-    result = asyncio.run(_run())
-    output = _dumps_json(result)
-    if as_json:
-        click.echo(output)
-    else:
-        _get_console().print(output)
+    try:
+        result = asyncio.run(
+            dispatch_profile_control(
+                _make_rw_scheduler(),
+                action,
+                profile=profile,
+                profiles=profiles,
+                proxy=proxy,
+                project_id=project_id,
+            )
+        )
+    except ProfileControlError as exc:
+        raise click.BadParameter(str(exc), param_hint=exc.param_hint) from exc
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--profile'") from exc
+    output = json.dumps(result, indent=2)
+    click.echo(output) if as_json else _get_console().print(output)
 
 
 @_spends_credits(False)
@@ -1005,35 +740,30 @@ def plus_media(
     """List or search local catalogued assets across all saved Flow accounts."""
     from gflow_cli.plus.media_query import query_cross_account_media
 
-    typed_kind = cast("Any", kind)
     result = query_cross_account_media(
-        kind=typed_kind,
+        kind=cast("Any", kind),
         profile=profile,
         project_id=project_id,
         query=query,
         limit=limit,
         offset=offset,
     )
-    if as_json:
-        click.echo(_dumps_json(result))
+    if _emit_json(result, as_json):
         return
-    from rich.table import Table
-
-    table = Table(title="gflow plus — Cross-Account Media")
-    table.add_column("Kind")
-    table.add_column("Profile", style="cyan")
-    table.add_column("Media ID")
-    table.add_column("Model")
-    table.add_column("Local Path")
-    for item in result["items"]:
-        table.add_row(
-            str(item["kind"]),
-            str(item["profile"]),
-            str(item["media_id"]),
-            str(item["model"] or "-"),
-            str(item["local_path"] or "-"),
-        )
-    _get_console().print(table)
+    _render_table(
+        "gflow plus — Cross-Account Media",
+        ("Kind", "Profile:cyan", "Media ID", "Model", "Local Path"),
+        [
+            (
+                str(item["kind"]),
+                str(item["profile"]),
+                str(item["media_id"]),
+                str(item["model"] or "-"),
+                str(item["local_path"] or "-"),
+            )
+            for item in result["items"]
+        ],
+    )
 
 
 @_spends_credits(True)
@@ -1047,22 +777,7 @@ def plus_media(
     help="Whether media_id is an image or a video.",
 )
 @click.option("--scale", default=None, help="Target scale (2k/4k image; 1080p/720p/270p/4k video).")
-@click.option(
-    "--project-id", default=None, help="Owning Flow project UUID (auto-resolved if omitted)."
-)
-@click.option("--out-file", default=None, help="Output file path.")
-@click.option("--out-dir", default=None, help="Output directory.")
-@click.option(
-    "--profile", default=None, help="Owning profile (auto-resolved from catalog if omitted)."
-)
-@click.option("--label", default=None, help="Optional job label.")
-@click.option(
-    "--skip-if-exists/--no-skip-if-exists",
-    default=True,
-    show_default=True,
-    help="Skip when out_file already exists.",
-)
-@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+@_common_job_options
 def plus_upscale(
     media_id: str,
     media_kind: str,
@@ -1076,32 +791,29 @@ def plus_upscale(
     as_json: bool,
 ) -> None:
     """Run an image or video upscale through the owning profile's warm pool lane."""
+    from gflow_cli.plus.pool.models import build_upscale_payload
+
     task_type = "upscale_image" if media_kind == "image" else "upscale_video"
-    resolved_scale = (scale or ("2k" if media_kind == "image" else "1080p")).strip().lower()
-    payload: dict[str, Any] = {"media_id": media_id, "scale": resolved_scale}
-    for key, val in (("project_id", project_id), ("output_file", out_file), ("out_dir", out_dir)):
-        if val is not None:
-            payload[key] = val
-
-    async def _run() -> dict[str, Any]:
-        manager = get_pool_manager()
-        job = await manager.submit_job(
-            kind="upscale",
-            task_type=task_type,
-            payload=payload,
-            label=label,
-            preferred_profile=profile,
-            skip_if_exists=skip_if_exists,
-        )
-        await _wait_until_done(manager, job_ids=[job.job_id])
-        final = manager.get_job(job.job_id)
-        return final.to_public_dict() if final is not None else job.to_public_dict()
-
-    done = _run_recovering(_run)
-    if as_json:
-        click.echo(_dumps_json(done))
-        return
-    _get_console().print(f"Upscale {done['job_id']}: {done['status']}")
+    payload = build_upscale_payload(
+        {
+            "media_id": media_id,
+            "scale": scale,
+            "project_id": project_id,
+            "output_file": out_file,
+            "out_dir": out_dir,
+        },
+        task_type,
+    )
+    done = _submit_and_wait_single(
+        kind="upscale",
+        task_type=task_type,
+        payload=payload,
+        label=label,
+        profile=profile,
+        skip_if_exists=skip_if_exists,
+    )
+    if not _emit_json(done, as_json):
+        _get_console().print(f"Upscale {done['job_id']}: {done['status']}")
 
 
 @_spends_credits(True)
@@ -1109,23 +821,8 @@ def plus_upscale(
 @click.argument("media_id")
 @click.argument("prompt")
 @click.option("--aspect", default=None, help="Aspect ratio (9:16 or 16:9).")
-@click.option(
-    "--project-id", default=None, help="Owning Flow project UUID (auto-resolved if omitted)."
-)
 @click.option("--max-credits", default=None, type=int, help="Max credits cap.")
-@click.option("--out-file", default=None, help="Output file path.")
-@click.option("--out-dir", default=None, help="Output directory.")
-@click.option(
-    "--profile", default=None, help="Owning profile (auto-resolved from catalog if omitted)."
-)
-@click.option("--label", default=None, help="Optional job label.")
-@click.option(
-    "--skip-if-exists/--no-skip-if-exists",
-    default=True,
-    show_default=True,
-    help="Skip when out_file already exists.",
-)
-@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+@_common_job_options
 def plus_extend(
     media_id: str,
     prompt: str,
@@ -1140,36 +837,29 @@ def plus_extend(
     as_json: bool,
 ) -> None:
     """Run a single-segment video extend through the owning profile's warm pool lane."""
-    payload: dict[str, Any] = {"media_id": media_id, "prompt": prompt}
-    for key, val in (
-        ("aspect", aspect),
-        ("project_id", project_id),
-        ("max_credits", max_credits),
-        ("output_file", out_file),
-        ("out_dir", out_dir),
-    ):
-        if val is not None:
-            payload[key] = val
+    from gflow_cli.plus.pool.models import build_extend_payload
 
-    async def _run() -> dict[str, Any]:
-        manager = get_pool_manager()
-        job = await manager.submit_job(
-            kind="extend",
-            task_type="extend_video",
-            payload=payload,
-            label=label,
-            preferred_profile=profile,
-            skip_if_exists=skip_if_exists,
-        )
-        await _wait_until_done(manager, job_ids=[job.job_id])
-        final = manager.get_job(job.job_id)
-        return final.to_public_dict() if final is not None else job.to_public_dict()
-
-    done = _run_recovering(_run)
-    if as_json:
-        click.echo(_dumps_json(done))
-        return
-    _get_console().print(f"Extend {done['job_id']}: {done['status']}")
+    payload = build_extend_payload(
+        {
+            "media_id": media_id,
+            "prompt": prompt,
+            "aspect": aspect,
+            "project_id": project_id,
+            "max_credits": max_credits,
+            "output_file": out_file,
+            "out_dir": out_dir,
+        }
+    )
+    done = _submit_and_wait_single(
+        kind="extend",
+        task_type="extend_video",
+        payload=payload,
+        label=label,
+        profile=profile,
+        skip_if_exists=skip_if_exists,
+    )
+    if not _emit_json(done, as_json):
+        _get_console().print(f"Extend {done['job_id']}: {done['status']}")
 
 
 @_spends_credits(False)
@@ -1227,10 +917,9 @@ def plus_sync(
     """Sync logged-in accounts after upgrading and align plus_state.db with disk."""
     import asyncio
 
-    scheduler = _make_rw_scheduler()
     try:
         result = asyncio.run(
-            scheduler.sync_accounts(
+            _make_rw_scheduler().sync_accounts(
                 from_homes=list(from_homes) or None,
                 overwrite_newer=overwrite_newer,
                 prune_state=prune_state,
@@ -1242,8 +931,7 @@ def plus_sync(
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="'--from-home'") from exc
 
-    if as_json:
-        click.echo(_dumps_json(result))
+    if _emit_json(result, as_json):
         return
 
     con = _get_console()
@@ -1269,7 +957,5 @@ def plus_hide_taskbar(as_json: bool) -> None:
     from gflow_cli.plus.win_stealth import hide_offscreen_chrome_windows
 
     count = hide_offscreen_chrome_windows()
-    if as_json:
-        click.echo(_dumps_json({"hidden_windows": count}))
-        return
-    _get_console().print(f"Hidden off-screen Chrome taskbar windows: {count}")
+    if not _emit_json({"hidden_windows": count}, as_json):
+        _get_console().print(f"Hidden off-screen Chrome taskbar windows: {count}")

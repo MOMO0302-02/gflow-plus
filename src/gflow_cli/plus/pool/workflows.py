@@ -1,4 +1,4 @@
-"""Batch item parsing and dependency chaining for gflow-plus workflows.
+"""Batch item parsing, DAG preparation, and dependency chaining for gflow-plus workflows.
 
 Allows a single ``gflow_plus_submit_batch`` call to declare multi-step pipelines
 such as ``image -> upscale_image``, ``image -> i2v video``, or ``video -> extend``
@@ -9,96 +9,41 @@ using ``job:<label>`` references in path or ``media_id`` fields, plus explicit
 from __future__ import annotations
 
 import hashlib
+import uuid
 from collections.abc import Callable, Sequence
-from difflib import get_close_matches
+from enum import IntEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from gflow_cli.api.video import is_media_uuid
-from gflow_cli.plus.pool.models import JobKind, PoolJob
+from gflow_cli.plus.pool.models import (
+    EXTEND_JOB_SPEC,
+    IMAGE_JOB_SPEC,
+    UPSCALE_JOB_SPEC,
+    VIDEO_JOB_SPEC,
+    JobKind,
+    PoolJob,
+    build_extend_payload,
+    build_image_payload,
+    build_upscale_payload,
+    build_video_payload,
+    classify_item_kind,
+    infer_upscale_task_type,
+    infer_video_mode,
+)
+
+if TYPE_CHECKING:
+    from gflow_cli.plus.pool.state_store import PlusStateStore
 
 JOB_REF_PREFIX = "job:"
 _PATH_REF_FIELDS = ("start_image", "end_image")
 _LIST_REF_FIELDS = ("ref_paths", "reference_images", "reference_videos")
 
-_COMMON_BATCH_KEYS: frozenset[str] = frozenset(
-    {
-        "kind",
-        "mode",
-        "task_type",
-        "label",
-        "profile",
-        "depends_on",
-        "skip_if_exists",
-        "out_file",
-        "output_file",
-        "out_dir",
-        "project_id",
-        "project_name",
-    }
-)
-_IMAGE_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
-    {
-        "prompt",
-        "aspect",
-        "model",
-        "count",
-        "resolution",
-        "thinking_level",
-        "ref_paths",
-        "reference_images",
-        "refs",
-        "reference_entities",
-        "reference_entity_names",
-    }
-)
-_VIDEO_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
-    {
-        "prompt",
-        "aspect",
-        "model",
-        "count",
-        "duration",
-        "max_credits",
-        "start_image",
-        "initial_frame",
-        "end_image",
-        "reference_images",
-        "reference_videos",
-        "reference_entities",
-        "reference_entity_names",
-        "resolution",
-        "strip_audio",
-    }
-)
-_UPSCALE_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
-    {"media_id", "media_kind", "scale", "project"}
-)
-_EXTEND_BATCH_KEYS: frozenset[str] = _COMMON_BATCH_KEYS | frozenset(
-    {"media_id", "prompt", "aspect", "max_credits", "project"}
-)
 
-
-def _reject_unknown_keys(
-    item: dict[str, Any],
-    allowed: frozenset[str],
-    *,
-    kind_label: str,
-) -> None:
-    """Fail fast on misspelled batch item keys instead of silently dropping them."""
-    unknown = sorted(k for k in item if k not in allowed)
-    if not unknown:
-        return
-    hints: list[str] = []
-    allowed_list = sorted(allowed)
-    for key in unknown:
-        suggestion = get_close_matches(key, allowed_list, n=1, cutoff=0.55)
-        if suggestion:
-            hints.append(f"{key!r} (did you mean {suggestion[0]!r}?)")
-        else:
-            hints.append(repr(key))
-    msg = f"Unknown field(s) for {kind_label} batch item: {', '.join(hints)}"
-    raise ValueError(msg)
+class _VisitState(IntEnum):
+    UNVISITED = 0
+    VISITING = 1
+    VISITED = 2
 
 
 def is_job_ref(value: object) -> bool:
@@ -112,14 +57,7 @@ def ref_token(value: str) -> str:
 
 def payload_has_job_refs(payload: dict[str, Any]) -> bool:
     """True if any path or ``media_id`` field carries a ``job:<token>`` reference."""
-    for key in (*_PATH_REF_FIELDS, "media_id"):
-        if is_job_ref(payload.get(key)):
-            return True
-    for key in _LIST_REF_FIELDS:
-        raw = payload.get(key)
-        if isinstance(raw, list) and any(is_job_ref(item) for item in cast("list[object]", raw)):
-            return True
-    return False
+    return bool(_iter_payload_refs(payload))
 
 
 def _iter_payload_refs(payload: dict[str, Any]) -> list[str]:
@@ -170,19 +108,19 @@ def rewrite_payload_refs(
 
 def validate_no_cycles(edges: dict[str, list[str]]) -> None:
     """Raise ``ValueError`` if ``edges`` (job_id -> upstream job_ids) contains a cycle."""
-    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
+    state: dict[str, _VisitState] = {}
 
     def _visit(node: str) -> None:
-        mark = state.get(node, 0)
-        if mark == 1:
+        mark = state.get(node, _VisitState.UNVISITED)
+        if mark is _VisitState.VISITING:
             raise ValueError(f"Cyclic dependency detected involving job {node!r}")
-        if mark == 2:
+        if mark is _VisitState.VISITED:
             return
-        state[node] = 1
+        state[node] = _VisitState.VISITING
         for dep in edges.get(node, ()):
             if dep in edges:
                 _visit(dep)
-        state[node] = 2
+        state[node] = _VisitState.VISITED
 
     for node in edges:
         _visit(node)
@@ -292,7 +230,6 @@ def _materialize_frame_refs(
                 inferred_profile = up_profile
                 continue
         payload[key] = _first_output_path(upstream, key)
-
     return inferred_profile
 
 
@@ -393,15 +330,7 @@ def materialize_payload(
     job: PoolJob,
     dep_jobs: dict[str, PoolJob],
 ) -> tuple[dict[str, Any], str | None]:
-    """Substitute ``job:<job_id>`` placeholders using succeeded upstream jobs.
-
-    When an upstream image or video job produced a catalogued asset in the same project
-    (``media_id`` + ``project_id``), downstream ``i2v``, ``i2i``, and ``r2v``
-    (``reference_videos``) jobs automatically bind it in-place (zero re-upload, with
-    local file fallback) and inherit the upstream profile + project_id.
-
-    Returns ``(resolved_payload, inferred_profile)``.
-    """
+    """Substitute ``job:<job_id>`` placeholders using succeeded upstream jobs."""
     payload = dict(job.payload)
     inferred_profile = _materialize_frame_refs(payload, job, dep_jobs)
 
@@ -436,9 +365,11 @@ def materialize_payload(
         ]
 
     media_inferred = _apply_media_id_ref(payload, dep_jobs)
-    if media_inferred and not inferred_profile:
-        inferred_profile = media_inferred
-    return payload, inferred_profile
+    return payload, inferred_profile or media_inferred
+
+
+def _extract_image_payload(item: dict[str, Any]) -> dict[str, Any]:
+    return build_image_payload(item)
 
 
 def parse_batch_item(
@@ -454,161 +385,105 @@ def parse_batch_item(
         "upscale_image",
         "upscale_video",
     ):
-        _reject_unknown_keys(item, _UPSCALE_BATCH_KEYS, kind_label="upscale")
-        task_type = _infer_upscale_task_type(item, raw_kind, raw_mode, upstream_kind)
-        return "upscale", task_type, _extract_upscale_payload(item, task_type)
+        UPSCALE_JOB_SPEC.reject_unknown_keys(item)
+        task_type = infer_upscale_task_type(item, upstream_kind=upstream_kind)
+        return "upscale", task_type, build_upscale_payload(item, task_type)
 
     if raw_kind in ("extend", "extend_video") or raw_mode in ("extend", "extend_video"):
-        _reject_unknown_keys(item, _EXTEND_BATCH_KEYS, kind_label="extend")
-        return "extend", "extend_video", _extract_extend_payload(item)
+        EXTEND_JOB_SPEC.reject_unknown_keys(item)
+        return "extend", "extend_video", build_extend_payload(item)
 
     if raw_kind == "image" or raw_mode in ("t2i", "i2i"):
-        _reject_unknown_keys(item, _IMAGE_BATCH_KEYS, kind_label="image")
+        IMAGE_JOB_SPEC.reject_unknown_keys(item)
         has_refs = bool(item.get("ref_paths") or item.get("refs") or item.get("reference_images"))
         task_type = raw_mode if raw_mode in ("t2i", "i2i") else ("i2i" if has_refs else "t2i")
         return "image", task_type, _extract_image_payload(item)
 
     if raw_kind and raw_kind != "video":
-        msg = (
+        raise ValueError(
             f"Unknown batch item kind {raw_kind!r}; expected one of "
             "'image', 'video', 'upscale_image', 'upscale_video', 'upscale', 'extend_video'"
         )
-        raise ValueError(msg)
-    _reject_unknown_keys(item, _VIDEO_BATCH_KEYS, kind_label="video")
-    mode = raw_mode if raw_mode in ("t2v", "i2v", "r2v") else _infer_video_mode(item)
-    return "video", mode, _extract_video_payload(item, mode)
+    VIDEO_JOB_SPEC.reject_unknown_keys(item)
+    mode = raw_mode if raw_mode in ("t2v", "i2v", "r2v") else infer_video_mode(item)
+    return "video", mode, build_video_payload(item, mode=mode)
 
 
-def _infer_upscale_task_type(
-    item: dict[str, Any],
-    raw_kind: str,
-    raw_mode: str,
-    upstream_kind: JobKind | None,
-) -> str:
-    if raw_kind == "upscale_image" or raw_mode == "upscale_image":
-        return "upscale_image"
-    if raw_kind == "upscale_video" or raw_mode == "upscale_video":
-        return "upscale_video"
-    media_kind = str(item.get("media_kind") or "").strip().lower()
-    if media_kind == "image":
-        return "upscale_image"
-    if media_kind == "video":
-        return "upscale_video"
-    scale = str(item.get("scale") or "").strip().lower()
-    if scale in ("1080p", "720p", "270p"):
-        return "upscale_video"
-    if scale == "2k":
-        return "upscale_image"
-    if upstream_kind in ("video", "extend"):
-        return "upscale_video"
-    return "upscale_image"
+def _resolve_upstream_kind(
+    raw_media: object,
+    *,
+    resolve_token: Callable[[str], str],
+    kind_by_id: dict[str, JobKind],
+    store: PlusStateStore,
+) -> JobKind | None:
+    if not is_job_ref(raw_media):
+        return None
+    ref_id = resolve_token(ref_token(str(raw_media)))
+    if ref_id in kind_by_id:
+        return kind_by_id[ref_id]
+    existing = store.get_job(ref_id)
+    return existing.kind if existing is not None else None
 
 
-def _infer_video_mode(item: dict[str, Any]) -> str:
-    if item.get("start_image") or item.get("initial_frame") or item.get("end_image"):
-        return "i2v"
-    if (
-        item.get("reference_images")
-        or item.get("reference_videos")
-        or item.get("reference_entities")
-    ):
-        return "r2v"
-    return "t2v"
+def prepare_batch_items(
+    items: Sequence[dict[str, Any]],
+    *,
+    store: PlusStateStore,
+    skip_if_exists: bool,
+) -> list[dict[str, Any]]:
+    """Pre-allocate IDs, reject duplicate labels, resolve ``job:<ref>`` links, and check cycles."""
+    allocated_ids = [f"job-{uuid.uuid4().hex[:10]}" for _ in items]
+    labels = [str(item.get("label") or f"item-{idx:02d}") for idx, item in enumerate(items, 1)]
+    label_to_id: dict[str, str] = {}
+    index_to_id: dict[str, str] = {}
+    kind_by_id: dict[str, JobKind] = {}
+    for idx, (jid, lbl, item) in enumerate(zip(allocated_ids, labels, items, strict=True), start=1):
+        if lbl in label_to_id:
+            raise ValueError(f"Duplicate batch item label: {lbl!r}")
+        label_to_id[lbl] = jid
+        index_to_id[str(idx)] = jid
+        kind_by_id[jid] = classify_item_kind(item)
 
+    def _resolve_token(tok: str) -> str:
+        if tok in label_to_id:
+            return label_to_id[tok]
+        if tok in index_to_id:
+            return index_to_id[tok]
+        if store.get_job(tok) is not None:
+            return tok
+        raise ValueError(f"Unknown upstream job reference: {tok!r}")
 
-def _extract_image_payload(item: dict[str, Any]) -> dict[str, Any]:
-    prompt = str(item.get("prompt") or "").strip()
-    if not prompt:
-        raise ValueError("image batch item requires a non-empty 'prompt'")
-    ref_paths = list(item.get("ref_paths") or item.get("reference_images") or [])
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "aspect": item.get("aspect", "9:16"),
-        "model": item.get("model", "nano3"),
-        "count": int(item.get("count", 1)),
-    }
-    if ref_paths:
-        payload["ref_paths"] = ref_paths
-    for key in (
-        "refs",
-        "reference_entities",
-        "reference_entity_names",
-        "project_id",
-        "project_name",
-        "out_dir",
-        "resolution",
-        "thinking_level",
-    ):
-        if item.get(key) is not None:
-            payload[key] = item[key]
-    out_file = item.get("output_file") or item.get("out_file")
-    if out_file:
-        payload["output_file"] = str(out_file)
-    return payload
-
-
-def _extract_video_payload(item: dict[str, Any], mode: str) -> dict[str, Any]:
-    prompt = str(item.get("prompt") or "").strip()
-    if not prompt:
-        raise ValueError("video batch item requires a non-empty 'prompt'")
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "mode": mode,
-        "aspect": item.get("aspect", "9:16"),
-        "model": item.get("model", "omni-1.2-flash"),
-        "count": int(item.get("count", 1)),
-    }
-    start = item.get("start_image") or item.get("initial_frame")
-    if start:
-        payload["start_image"] = str(start)
-    for key in (
-        "end_image",
-        "duration",
-        "max_credits",
-        "reference_images",
-        "reference_videos",
-        "reference_entities",
-        "reference_entity_names",
-        "project_id",
-        "project_name",
-        "out_dir",
-        "resolution",
-        "strip_audio",
-    ):
-        if item.get(key) is not None:
-            payload[key] = item[key]
-    out_file = item.get("output_file") or item.get("out_file")
-    if out_file:
-        payload["output_file"] = str(out_file)
-    return payload
-
-
-def _extract_upscale_payload(item: dict[str, Any], task_type: str) -> dict[str, Any]:
-    default_scale = "2k" if task_type == "upscale_image" else "1080p"
-    payload: dict[str, Any] = {
-        "media_id": str(item.get("media_id") or ""),
-        "scale": str(item.get("scale") or default_scale).strip().lower(),
-    }
-    for key in ("project_id", "project", "out_dir"):
-        if item.get(key) is not None:
-            target_key = "project_id" if key == "project" else key
-            payload[target_key] = item[key]
-    out_file = item.get("output_file") or item.get("out_file")
-    if out_file:
-        payload["output_file"] = str(out_file)
-    return payload
-
-
-def _extract_extend_payload(item: dict[str, Any]) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "media_id": str(item.get("media_id") or ""),
-        "prompt": str(item.get("prompt") or ""),
-    }
-    for key in ("aspect", "project_id", "project", "max_credits", "out_dir"):
-        if item.get(key) is not None:
-            target_key = "project_id" if key == "project" else key
-            payload[target_key] = item[key]
-    out_file = item.get("output_file") or item.get("out_file")
-    if out_file:
-        payload["output_file"] = str(out_file)
-    return payload
+    prepared: list[dict[str, Any]] = []
+    edges: dict[str, list[str]] = {}
+    for idx, item in enumerate(items):
+        jid = allocated_ids[idx]
+        upstream_kind = _resolve_upstream_kind(
+            item.get("media_id"),
+            resolve_token=_resolve_token,
+            kind_by_id=kind_by_id,
+            store=store,
+        )
+        kind, task_type, payload = parse_batch_item(item, upstream_kind=upstream_kind)
+        kind_by_id[jid] = kind
+        raw_deps = item.get("depends_on")
+        explicit: list[str] = (
+            [str(d) for d in cast("list[object]", raw_deps)]
+            if isinstance(raw_deps, list)
+            else ([str(raw_deps)] if raw_deps else [])
+        )
+        dep_ids = [_resolve_token(tok) for tok in extract_ref_tokens(payload, explicit)]
+        edges[jid] = dep_ids
+        prepared.append(
+            {
+                "job_id": jid,
+                "label": labels[idx],
+                "kind": kind,
+                "task_type": task_type,
+                "payload": rewrite_payload_refs(payload, _resolve_token),
+                "profile": item.get("profile"),
+                "depends_on": dep_ids,
+                "skip_if_exists": bool(item.get("skip_if_exists", skip_if_exists)),
+            }
+        )
+    validate_no_cycles(edges)
+    return prepared

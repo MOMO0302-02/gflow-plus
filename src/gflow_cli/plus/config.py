@@ -1,8 +1,4 @@
-"""Independent configuration for gflow-cli Plus (``GFLOW_PLUS_*`` env vars).
-
-Kept strictly separate from upstream ``gflow_cli.config.Settings`` so upstream
-merges never conflict on configuration fields.
-"""
+"""Independent configuration for gflow-cli Plus (``GFLOW_PLUS_*`` env vars)."""
 
 from __future__ import annotations
 
@@ -19,283 +15,120 @@ from gflow_cli.config import get_settings, validate_browser_proxy_url
 class PlusSettings(BaseSettings):
     """Runtime settings for the multi-account pool and async batch runner."""
 
-    model_config = SettingsConfigDict(
-        env_prefix="GFLOW_PLUS_",
-        extra="ignore",
-    )
+    model_config = SettingsConfigDict(env_prefix="GFLOW_PLUS_", extra="ignore")
 
-    profiles: str = Field(
-        default="",
-        description="Comma-separated allowlist of profile names (empty = all authenticated).",
-    )
+    profiles: str = Field(default="", description="Comma-separated allowlist of profile names.")
     excluded_profiles: str = Field(
-        default="",
-        description="Comma-separated profile names excluded from automatic scheduling.",
+        default="", description="Comma-separated profile names excluded from auto scheduling."
     )
     min_video_credits: int = Field(
-        default=20,
-        ge=0,
-        description="Minimum Veo credits required before routing a video job to an account.",
+        default=20, ge=0, description="Minimum Veo credits required to route a video job."
     )
     credit_cache_ttl_s: float = Field(
-        default=600.0,
-        ge=0.0,
-        description=(
-            "Seconds to reuse a profile's cached credit balance before refreshing "
-            "(video completions also locally deduct estimated credits to cut refresh chatter)."
-        ),
+        default=600.0, ge=0.0, description="Seconds to reuse cached balances before refreshing."
     )
     stagger_seconds: float = Field(
-        default=2.5,
-        ge=0.0,
-        description="Minimum delay between browser cold-starts across profiles.",
+        default=2.5, ge=0.0, description="Minimum delay between browser cold-starts."
     )
     rate_limit_cooldown_s: float = Field(
-        default=180.0,
-        ge=0.0,
-        description="Cooldown after HTTP 429 / rate-limit errors.",
+        default=180.0, ge=0.0, description="Cooldown after HTTP 429 / rate-limit errors."
     )
     auth_error_cooldown_s: float = Field(
-        default=1800.0,
-        ge=0.0,
-        description="Cooldown after auth expiry or /about identity recheck.",
+        default=1800.0, ge=0.0, description="Cooldown after auth expiry or /about recheck."
     )
     manual_verification_cooldown_s: float = Field(
-        default=21600.0,
-        ge=0.0,
-        description=(
-            "Extended cooldown after repeated /about redirects escalate an account to "
-            "manual_verification_required."
-        ),
+        default=21600.0, ge=0.0, description="Extended cooldown after repeated /about escalations."
     )
     about_escalation_threshold: int = Field(
-        default=2,
-        ge=1,
-        description=(
-            "Consecutive /about or auth_required failures before escalating a profile to "
-            "manual_verification_required."
-        ),
+        default=2, ge=1, description="Consecutive /about failures before manual-verification block."
     )
     upload_drift_cooldown_s: float = Field(
-        default=300.0,
-        ge=0.0,
-        description=(
-            "Cooldown applied only to the 'upload' capability after an upload-menu "
-            "UiSelectorDriftError, leaving text-only generation runnable on that account."
-        ),
+        default=300.0, ge=0.0, description="Upload-only capability cooldown after selector drift."
     )
     transient_cooldown_s: float = Field(
-        default=30.0,
-        ge=0.0,
-        description="Short cooldown after pre-submit transient UI/network failures.",
+        default=30.0, ge=0.0, description="Short cooldown after pre-submit transient errors."
     )
     waf_cooldown_s: float = Field(
-        default=600.0,
-        ge=0.0,
-        description=(
-            "Cooldown after Flow's WAF refuses a submit (PUBLIC_ERROR_UNUSUAL_ACTIVITY). "
-            "Observed 2026-11-24: the refusal cleared about 10 minutes later."
-        ),
+        default=600.0, ge=0.0, description="Cooldown after Flow WAF PUBLIC_ERROR_UNUSUAL_ACTIVITY."
     )
     max_failover_attempts: int = Field(
-        default=3,
-        ge=1,
-        le=10,
-        description="Maximum distinct profile attempts for a non-charged failure.",
+        default=3, ge=1, le=10, description="Maximum distinct profile attempts for free failures."
     )
     no_profile_hold_s: float = Field(
         default=1800.0,
         ge=0.0,
-        description=(
-            "Seconds a queued job waits for a profile to become usable again when every "
-            "candidate is disabled, logged out, or in an auth cooldown, before failing with "
-            "no-healthy-profile (0 fails at once, as before)."
-        ),
+        description="Seconds a job holds when all candidates are disabled/logged-out/auth-blocked.",
     )
     recovery_interval_s: float = Field(
-        default=60.0,
-        ge=0.0,
-        description=(
-            "Seconds between orphan-recovery passes while the MCP server runs (it also "
-            "runs once at startup; 0 keeps only the startup and on-demand passes)."
-        ),
+        default=60.0, ge=0.0, description="Seconds between orphan-recovery passes in MCP server."
     )
     presubmit_watchdog_s: float = Field(
-        default=480.0,
-        ge=0.0,
-        description=(
-            "Seconds a job may stay before its submit (browser start, project, uploads) "
-            "before it is stopped, its browser closed and the job failed over as "
-            "charged=no (0 disables the watchdog)."
-        ),
+        default=480.0, ge=0.0, description="Pre-submit stall timeout before evict and failover."
     )
     default_wait_timeout_s: float = Field(
-        default=25.0,
-        ge=1.0,
-        le=35.0,
-        description="Default MCP wait cap (well under common 50s tool timeouts).",
+        default=25.0, ge=1.0, le=35.0, description="Default MCP wait cap (under 50s client limit)."
     )
     warm_browser_ttl_s: float = Field(
-        default=600.0,
-        ge=0.0,
-        description=(
-            "Seconds to keep an idle per-profile Chrome window warm between pool jobs "
-            "(0 disables warm reuse)."
-        ),
+        default=600.0, ge=0.0, description="Idle seconds to keep per-profile Chrome warm."
     )
     hide_sync_tools: bool = Field(
-        default=True,
-        description=(
-            "When true (default), hide legacy blocking single-account MCP generation/upscale tools "
-            "(gflow_generate_*, gflow_upscale_*) so agents always use gflow_plus_submit_*. "
-            "Set GFLOW_PLUS_HIDE_SYNC_TOOLS=0 to restore them."
-        ),
+        default=True, description="Hide legacy blocking MCP tools in favor of gflow_plus_submit_*."
     )
     profile_proxies: str = Field(
         default="",
-        description=(
-            "Optional comma-separated per-profile browser proxy map "
-            "('profA=http://127.0.0.1:7891,profB=http://127.0.0.1:7892'). "
-            "Runtime bindings set via profile-control override this map."
-        ),
+        description="Comma-separated per-profile proxy map (profile=scheme://host:port).",
     )
     max_concurrent_per_egress: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Optional local concurrency cap for jobs sharing an egress IP/proxy group "
-            "(0 leaves it uncapped)."
-        ),
+        default=0, ge=0, description="Static per-egress concurrency cap (0 = uncapped)."
     )
     adaptive_concurrency: bool = Field(
-        default=True,
-        description=(
-            "When true, dynamically adjust per-egress concurrency with AIMD: start at "
-            "min(2, max_cap), step down on WAF/unusual-activity/reCAPTCHA, and step up "
-            "after adaptive_step_up_after consecutive clean successes (false = static cap)."
-        ),
+        default=True, description="Enable dynamic per-egress concurrency control."
     )
     speed_mode: Literal["auto", "manual"] = Field(
         default="auto",
-        description=(
-            "Egress pacing & concurrency controller: 'auto' (default) runs the 5-gear "
-            "automatic transmission (G1-G5) with separate image/video switch gaps and "
-            "continuous-flow two-tier WAF braking; 'manual' restores legacy static intervals "
-            "and backoff_multiplier pacing."
-        ),
+        description="Egress pacing mode: 'auto' (G1-G5 gears) or 'manual' (legacy AIMD).",
     )
     adaptive_step_up_after: int = Field(
-        default=8,
-        ge=1,
-        description=(
-            "Consecutive clean successes on an egress group with no WAF before adaptive "
-            "concurrency increases current_cap by 1 (up to max_cap)."
-        ),
+        default=8, ge=1, description="Clean successes before manual AIMD steps up concurrency."
     )
     egress_min_interval_s: float = Field(
-        default=15.0,
-        ge=0.0,
-        description=(
-            "Minimum spacing in seconds between consecutive video submits sharing the same "
-            "egress IP/proxy group (also applied after switching accounts on one egress)."
-        ),
+        default=15.0, ge=0.0, description="Minimum spacing between video submits per egress IP."
     )
     image_egress_min_interval_s: float = Field(
-        default=4.0,
-        ge=0.0,
-        description=(
-            "Minimum spacing in seconds between consecutive image submits sharing the same "
-            "egress IP/proxy group (lighter than video since images cost 0 credits)."
-        ),
+        default=4.0, ge=0.0, description="Minimum spacing between image submits per egress IP."
     )
     egress_jitter_ratio: float = Field(
-        default=0.4,
-        ge=0.0,
-        le=2.0,
-        description=(
-            "Human-like random jitter ratio added on top of egress spacing "
-            "(e.g. 0.4 turns 15s into uniform 15s..21s; 0 disables randomness)."
-        ),
+        default=0.4, ge=0.0, le=2.0, description="Random jitter ratio applied to egress spacing."
     )
     egress_breather_every: int = Field(
-        default=7,
-        ge=0,
-        description=(
-            "Insert a longer human-like breather pause on an egress group after every N "
-            "consecutive video submits (0 disables periodic breathers)."
-        ),
+        default=7, ge=0, description="Insert breather pause every N video submits per egress."
     )
     egress_breather_s: float = Field(
-        default=35.0,
-        ge=0.0,
-        description=(
-            "Base duration in seconds of the periodic breather pause on an egress group "
-            "(also jittered by egress_jitter_ratio)."
-        ),
+        default=35.0, ge=0.0, description="Base breather pause duration in seconds."
     )
     egress_waf_cooldown_s: float = Field(
-        default=180.0,
-        ge=0.0,
-        description=(
-            "Egress-level cooldown in seconds applied to an egress IP/proxy group after "
-            "any account on it hits Flow's WAF (PUBLIC_ERROR_UNUSUAL_ACTIVITY), protecting "
-            "sibling accounts on the same IP without blocking other residential proxies."
-        ),
+        default=180.0, ge=0.0, description="Egress-wide cooldown cap after WAF refusal."
     )
     sticky_profile_per_egress: bool = Field(
-        default=True,
-        description=(
-            "Prefer the last-used healthy account on an egress group when it has a free slot."
-        ),
+        default=True, description="Prefer last-used eligible account on the same egress IP."
     )
     sticky_project: bool = Field(
-        default=True,
-        description=(
-            "Automatically reuse one Flow project per batch/profile when project_id is not "
-            "explicitly specified, avoiding repeated create_project calls and enabling "
-            "in-project reference image reuse."
-        ),
+        default=True, description="Reuse one Flow project per batch/profile when omitted."
     )
     sticky_project_ttl_s: float = Field(
-        default=3600.0,
-        ge=0.0,
-        description=(
-            "Seconds to keep reusing a profile's auto-created sticky Flow project across "
-            "follow-up submits (0 reuses only within the same batch)."
-        ),
+        default=3600.0, ge=0.0, description="Sticky Flow project TTL in seconds."
     )
     sticky_project_max_uses: int = Field(
-        default=20,
-        ge=0,
-        description=(
-            "Maximum completed jobs on one auto-created sticky Flow project before rotating "
-            "to a fresh project (keeps assets within Flow's first-screen DOM grid and "
-            "prevents 90s reload loops; 0 disables count-based rotation)."
-        ),
+        default=20, ge=0, description="Max completed jobs per sticky Flow project before rotating."
     )
     max_inflight_videos_per_profile: int = Field(
-        default=2,
-        ge=1,
-        le=4,
-        description=(
-            "Maximum concurrent in-flight video renders pipelined on one profile via "
-            "dedicated tabs (submit clicks remain strictly serialized and egress-paced; "
-            "1 disables pipelined rendering)."
-        ),
+        default=2, ge=1, le=4, description="Max pipelined video renders per profile."
     )
     max_inflight_images_per_profile: int = Field(
-        default=2,
-        ge=1,
-        le=4,
-        description=(
-            "Maximum concurrent in-flight image renders pipelined on one profile via "
-            "dedicated tabs (submit clicks remain strictly serialized and egress-paced; "
-            "1 disables pipelined image rendering)."
-        ),
+        default=2, ge=1, le=4, description="Max pipelined image renders per profile."
     )
     state_db_path: Path | None = Field(
-        default=None,
-        description="Optional override path for the independent Plus SQLite state DB.",
+        default=None, description="Optional override path for Plus SQLite state DB."
     )
 
     @field_validator("profile_proxies", mode="before")
@@ -304,8 +137,7 @@ class PlusSettings(BaseSettings):
         if value is None or value == "":
             return ""
         if not isinstance(value, str):
-            msg = "GFLOW_PLUS_PROFILE_PROXIES must be a string"
-            raise ValueError(msg)
+            raise ValueError("GFLOW_PLUS_PROFILE_PROXIES must be a string")
         parse_profile_proxies(value)
         return value.strip()
 
@@ -319,9 +151,11 @@ class PlusSettings(BaseSettings):
         return frozenset(_split_csv(self.excluded_profiles))
 
     def resolved_state_db_path(self) -> Path:
-        if self.state_db_path is not None:
-            return self.state_db_path
-        return get_settings().home / "plus_state.db"
+        return (
+            self.state_db_path
+            if self.state_db_path is not None
+            else (get_settings().home / "plus_state.db")
+        )
 
 
 def parse_profile_proxies(raw: str) -> dict[str, str]:
@@ -330,31 +164,28 @@ def parse_profile_proxies(raw: str) -> dict[str, str]:
     if not raw or not raw.strip():
         return out
     for entry in raw.replace(";", ",").split(","):
-        part = entry.strip()
-        if not part:
+        if not (part := entry.strip()):
             continue
         if "=" not in part:
-            msg = (
+            raise ValueError(
                 "GFLOW_PLUS_PROFILE_PROXIES entries must be 'profile=scheme://host:port' "
                 "separated by commas"
             )
-            raise ValueError(msg)
         profile_name, raw_proxy = part.split("=", 1)
         profile_name = profile_name.strip()
         if not profile_name:
-            msg = "GFLOW_PLUS_PROFILE_PROXIES entry has an empty profile name"
-            raise ValueError(msg)
+            raise ValueError("GFLOW_PLUS_PROFILE_PROXIES entry has an empty profile name")
         normalized = validate_browser_proxy_url(raw_proxy)
         if normalized is None:
-            msg = f"GFLOW_PLUS_PROFILE_PROXIES entry for {profile_name!r} has an empty proxy URL"
-            raise ValueError(msg)
+            raise ValueError(
+                f"GFLOW_PLUS_PROFILE_PROXIES entry for {profile_name!r} has an empty proxy URL"
+            )
         out[profile_name] = normalized
     return out
 
 
 def _split_csv(raw: str) -> tuple[str, ...]:
-    items = [part.strip() for part in raw.split(",") if part.strip()]
-    return tuple(dict.fromkeys(items))
+    return tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
 
 
 @lru_cache(maxsize=1)

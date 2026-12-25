@@ -70,21 +70,26 @@ def _manager(tmp_path: Path, executor_fn: Any, **overrides: Any) -> PoolJobManag
 @pytest.mark.asyncio
 async def test_recovery_loop_runs_at_once_then_periodically_and_survives_a_failure() -> None:
     calls: list[int] = []
+    reached = asyncio.Event()
 
     class _Manager:
         def recover_orphans(self) -> dict[str, list[str]]:
             calls.append(1)
+            if len(calls) >= 3:
+                reached.set()
             if len(calls) == 1:
                 raise OSError("database is locked")
             return {"restarted": [], "abandoned": []}
 
     fake = _Manager()
     task = asyncio.create_task(
-        recovery.run_recovery_loop(lambda: fake, interval_s=0.03)  # type: ignore[arg-type,return-value]
+        recovery.run_recovery_loop(lambda: fake, interval_s=0.02)  # type: ignore[arg-type,return-value]
     )
-    await asyncio.sleep(0.12)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert len(calls) >= 3
 
 
@@ -123,6 +128,7 @@ async def test_the_mcp_server_starts_recovery_with_the_server(
 
     monkeypatch.setattr(recovery, "start_recovery_loop", fake_start)
     monkeypatch.setattr(server_module, "_serve", fake_serve)
+    monkeypatch.setenv("GFLOW_PLUS_HIDE_SYNC_TOOLS", "0")
     await server_module.run_http(host="127.0.0.1", port=0)
     await asyncio.sleep(0)
     assert len(started) == 1

@@ -10,18 +10,11 @@ from pathlib import Path
 from typing import Any, cast
 
 from gflow_cli.plus.pool.manager import PoolJobManager
-from gflow_cli.plus.pool.models import PoolJob
+from gflow_cli.plus.pool.models import ALL_JOB_STATUSES, PoolJob
 
 _ROLLING_WINDOW_S = 600.0
 _SQLITE_CHUNK = 400
-_ALL_STATUSES: tuple[str, ...] = (
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "indeterminate",
-    "cancelled",
-)
+_ALL_STATUSES = ALL_JOB_STATUSES
 
 
 def load_manifest_items(manifest: Path) -> list[dict[str, Any]]:
@@ -247,41 +240,29 @@ async def run_manifests(
         )
         results.append(one)
 
+    batches_meta = [
+        {
+            "manifest": res["manifest"],
+            "batch_id": res["batch_id"],
+            "done": res["done"],
+            "total": res["total"],
+            "counts": res["counts"],
+            "retries_performed": res["retries_performed"],
+        }
+        for res in results
+    ]
     if len(results) == 1:
-        single = dict(results[0])
-        single["batches"] = [
-            {
-                "manifest": single["manifest"],
-                "batch_id": single["batch_id"],
-                "done": single["done"],
-                "total": single["total"],
-                "counts": single["counts"],
-                "retries_performed": single["retries_performed"],
-            }
-        ]
-        return single
+        return {**results[0], "batches": batches_meta}
 
     agg_counts = dict.fromkeys(_ALL_STATUSES, 0)
     combined_jobs: list[dict[str, Any]] = []
-    batches_meta: list[dict[str, Any]] = []
-    total_retries = 0
     for res in results:
         for st, val in cast("dict[str, int]", res["counts"]).items():
             agg_counts[st] = agg_counts.get(st, 0) + val
-        total_retries += int(res["retries_performed"])
-        batches_meta.append(
-            {
-                "manifest": res["manifest"],
-                "batch_id": res["batch_id"],
-                "done": res["done"],
-                "total": res["total"],
-                "counts": res["counts"],
-                "retries_performed": res["retries_performed"],
-            }
-        )
         if len(combined_jobs) < 500:
-            remaining_room = 500 - len(combined_jobs)
-            combined_jobs.extend(cast("list[dict[str, Any]]", res["jobs"])[:remaining_room])
+            combined_jobs.extend(
+                cast("list[dict[str, Any]]", res["jobs"])[: 500 - len(combined_jobs)]
+            )
 
     return {
         "batch_id": results[-1]["batch_id"],
@@ -289,7 +270,7 @@ async def run_manifests(
         "done": all(bool(r["done"]) for r in results),
         "total": sum(agg_counts.values()),
         "counts": agg_counts,
-        "retries_performed": total_retries,
+        "retries_performed": sum(int(r["retries_performed"]) for r in results),
         "batches": batches_meta,
         "jobs": combined_jobs,
     }
