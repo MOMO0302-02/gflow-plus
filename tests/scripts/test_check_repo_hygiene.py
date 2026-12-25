@@ -33,7 +33,7 @@ def test_detached_head_noops() -> None:
     assert hygiene._check_branch_name("HEAD") == []
 
 
-@pytest.mark.parametrize("branch", ["main", "develop"])
+@pytest.mark.parametrize("branch", ["main", "develop", "plus/main"])
 def test_protected_branches_noop(branch: str) -> None:
     assert hygiene._check_branch_name(branch) == []
 

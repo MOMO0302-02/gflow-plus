@@ -210,12 +210,17 @@ target-version = "py311"
 # idiom, not a risk: S101 asserts narrow Optional for pyright, and S110/S112 are the
 # best-effort DOM probes the transports are built on. A real false positive elsewhere
 # gets a line-level `# noqa: Sxxx - <why>`, so the rule still guards new code.
-select = ["E", "F", "W", "I", "B", "UP", "N", "T20", "S"]
+select = ["E", "F", "W", "I", "B", "UP", "N", "T20", "S", "TID251"]
 ignore = ["S101", "S110", "S112"]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"logging".msg = "Use structlog instead of stdlib logging (src/gflow_cli/__init__.py is the sole clamp exception)."
+
 [tool.ruff.lint.per-file-ignores]
-# Tests hold fake credentials and fixed paths, hash fixtures, and shell out to `gflow`.
-"tests/**" = ["T20", "S105", "S106", "S107", "S108", "S324", "S603", "S607", "S608"]
+# Sole deliberate stdlib logging caller in src/: clamps httpx/httpcore to WARNING (#1229).
+"src/gflow_cli/__init__.py" = ["TID251"]
+# Tests hold fake credentials and fixed paths, hash fixtures, inspect logging clamp, and shell out to `gflow`.
+"tests/**" = ["T20", "TID251", "S105", "S106", "S107", "S108", "S324", "S603", "S607", "S608"]
 "scripts/**" = ["T20"]
 "eval/**" = ["T20"]
 # skills/ ships runnable helper tools alongside each SKILL.md; a CLI helper prints.

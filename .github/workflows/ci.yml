@@ -211,6 +211,17 @@ jobs:
             uv run --no-sync python scripts/ci/check_size.py
           fi
 
+      - name: "Comment & directive ratchet (src/gflow_cli/plus/)"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            uv run --no-sync python scripts/ci/check_comments.py --base-ref FETCH_HEAD
+          else
+            uv run --no-sync python scripts/ci/check_comments.py
+          fi
+
       - name: Documentation links
         run: uv run --no-sync python scripts/ci/check_doc_links.py
 

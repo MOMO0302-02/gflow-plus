@@ -120,7 +120,7 @@ ROOT_DOC_ALLOWLIST: frozenset[str] = frozenset(
 #    nudge on their dev machine.
 # ---------------------------------------------------------------------------
 BRANCH_PREFIX_RE = re.compile(r"^(feature|bugfix|hotfix|chore|docs|test|release)/")
-_PROTECTED_OR_DETACHED = frozenset({"main", "develop", "HEAD"})
+_PROTECTED_OR_DETACHED = frozenset({"main", "develop", "plus/main", "HEAD"})
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +208,7 @@ def _check_branch_name(branch: str | None) -> list[str]:
     """Advisory branch-name check. Returns warnings, never errors.
 
     No-ops on an unresolved branch, a detached HEAD ("HEAD"), and the protected
-    `main` / `develop` branches. Callers MUST treat the result as advisory and
+    `main` / `develop` / `plus/main` branches. Callers MUST treat the result as advisory and
     keep it out of the exit-1 error list.
     """
     if branch is None or branch in _PROTECTED_OR_DETACHED:
