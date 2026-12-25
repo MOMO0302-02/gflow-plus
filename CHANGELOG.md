@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-24
+
+### 中文更新说明
+
+#### 现网调度、计费、恢复与传输层漏洞修复（15 项实测反例）
+- **状态机冷却与计数隔离**：将 `clear_cooldown` 与 `clear_capability_cooldowns`、`about_streak` 重置彻底解耦，修复普通文生图/文生视频成功或 `refresh_credits()` 误清空 `"upload"` 能力冷却、`skipped_existing=True` 误清 `about_streak`；账户/出口冷却写入改为 SQL 单调 `MAX`，防止短超时覆盖 6 小时人工核验冷却。
+- **调度死循环、预占泄漏与惊群雪崩修复**：`lane_cooldown_wait` 统一校验指定账号余额并区分在途预占等待与永久没钱，消除低余额指定账号 0.5 秒无限自旋；将代理读取移入 `_execute_on_lane` 外层 `try:` 防止租约与预占永久泄漏；`LaneWaitQueue` 支持需求匹配感知，消除能力冷却下的 O(N) 唤醒风暴。
+- **付费闭环安全与孤儿恢复隔离**：`executor._resolve_output_paths` 捕获 SQLite 读异常，`_lane_exception_outcome` 与任务取消路径对已开始的计费任务闭环落盘 `indeterminate` + `may_have_spent=True`（不再误标 `charged="no"`）；`lookup_orphan_queue_handles` 转义 `LIKE` 通配符并按 `profile_name` 隔离，恢复更新改为 `BEGIN IMMEDIATE` 原子写入并拒绝运行中任务。
+- **自动档、浏览器复用与风控指标修复**：`gear.py` 要求 5 分钟窗口内无 WAF 且距冷却结束满阈值后才热升档，并在事务内持久化；`browser_pool` 复用时更新真实 `_out_dir` 且仅在单租约时改写共享设置；`_health_metrics.py` 补全 `"reference_videos"` 上传字段并用 `has_http_status(..., 429)` 替代裸子串匹配。
+- **传输层竞态与快速失败修复**：`_mc_submit_observe._resolve_image_observe_outcome` 改为实时检查 `result.done()`，避免吞掉 `WafRejectionError`；`_mc_error_watch` 引入 `MutationObserver` + 节点身份追踪，修复 `< 1.0 s` 内错误图标闪断漏检问题（零改动 SHA-256 契约哈希）。
+
+#### 性能提速、锁卫生与代码/门禁整理
+- **CLI 秒开与只读零锁泄漏**：`cli.py` 改为 `_LazyCommands` 懒加载并拆出纯 SQLite 只读模块 `plus/media_query.py`，`gflow --version` 从 `945.6 ms` 降至 `70.2 ms`（`13.5x`，加载模块 `1,104 -> 128`）；只读池命令不再实例化 `OwnerRegistry`，`OwnerRegistry.close()` 退出时自动解锁并删除 `.lock` 文件。
+- **持久化 WAL 与零上游 Schema 改动 SQL 提速**：`PlusStateStore` 升级为 `RLock` 保护的持久 WAL 连接（单写 `12.19 ms -> 0.047 ms`，`258x`）并新增 `plus_state.db` 专属索引（`list_jobs(limit=50)` 端到端 `40.5 ms -> 0.62 ms`，`65x`；`query_risk_windows` `14.9 ms -> 1.43 ms`，`10x`）；纯 `plus/` 重写 `query_cross_account_media`（`482.8 ms -> 3.23 ms`，`149x`）与 `lookup_media_local_path`（`117.1 ms -> 5.56 ms`，`21x`），完全不改上游 `gflow.db` 表结构。
+- **`plus/` 架构瘦身与坏指令清零**：引入统一 `evaluate_node` 调度谓词、列白名单 `_patch_state_row`、声明式 `JobSpec` 与 `flow_adapter` 边界收口（更新 `UPSTREAM_PATCH_BOUNDARY`），`src/gflow_cli/plus/` 精简 `-10.2%` 至 `12,842` 行，抑制指令从 `122` 条降至 `14` 条（`-88.5%`，失效 `# noqa` 归零），保留 41 条关键底层防坑注释。
+- **属性测试、CI 机械化与文档精简**：新增 `tests/plus/test_pool_state_machine.py`（2.46s 锁死 16 类历史故障）与 `scripts/ci/check_all.py`、`scripts/ci/check_comments.py`、`tests/scripts/test_selector_hygiene.py`、`skills/comment-hygiene/SKILL.md`；启用 Ruff `TID251`、CI 静态门禁去重与 `--fail-under=80`、`conftest.py` 懒导入 `av`/`numpy`、刷新 `tests/test_durations.json`；压缩 `AGENTS.md` + `CLAUDE.md`（`-74.9%`）并清理无引用死技能。
+
+### English Release Notes
+
+#### Bug Fixes (15 Reproduced Live Counterexamples)
+- **Cooldown & streak isolation**: decoupled `clear_cooldown` from `clear_capability_cooldowns` and `about_streak` resets in `PlusStateStore`, preventing text-only successes or `refresh_credits()` from wiping `"upload"` capability cooldowns and preserving `about_streak` on `skipped_existing=True`; made account/egress `cooldown_until` monotonic `MAX` in SQL.
+- **Scheduling livelock, lease leaks & thundering herd**: enforced credit checks for `preferred` and distinguished in-flight reservation waits in `lane_cooldown_wait`; moved lock/proxy resolution inside `_execute_on_lane`'s outer `try:` block; made `LaneWaitQueue` requirement-aware to eliminate O(N) wakeups under unmatchable cooldowns.
+- **Billing fail-closed safety & recovery isolation**: caught SQLite errors in `_resolve_output_paths`; persisted `indeterminate` + `may_have_spent=True` on exceptions or cancellation of running billed jobs; escaped `LIKE` wildcards, scoped by `profile_name`, rejected `running` jobs, and made recovery updates atomic (`BEGIN IMMEDIATE`).
+- **Auto-gear, warm browser pool & risk metrics**: required empty `recent_wafs` and full post-cooldown idle window before `G1 -> G3` warmup and persisted inside `apply_egress_update_tx`; updated real `_out_dir` and guarded `settings` mutation to `active_leases == 1` in `WarmBrowserPool`; added `"reference_videos"` to `_UPLOAD_FIELDS` and switched HTTP 429 detection to `has_http_status(..., 429)`.
+- **Transport observe race & sub-1s error watch**: checked live `result.done()` in `_resolve_image_observe_outcome`; added `MutationObserver` + pre-click node tracking in `_mc_error_watch` to catch `<1.0s` error-icon clear+reappear cycles without changing any SHA-256 contract hashes.
+
+#### Performance, Lock Hygiene, Slimming & CI Mechanization
+- **Fast CLI & zero read-only lock leaks**: lazy-loaded CLI subcommands (`_LazyCommands`) and extracted stdlib-only `plus/media_query.py`, cutting `gflow --version` from `945.6 ms` to `70.2 ms` (`13.5x`, `1,104 -> 128` modules); stopped read-only CLI commands from creating `OwnerRegistry` `.lock` files and unlinked owned `.lock` files on clean exit.
+- **Persistent WAL & zero-schema-edit SQL**: upgraded `PlusStateStore` to a thread-safe (`RLock`) persistent WAL connection (`save_job` `12.19 ms -> 0.047 ms`, `258x`) with `plus_state.db`-only indexes (`list_jobs(limit=50)` `40.5 ms -> 0.62 ms`, `65x`; `query_risk_windows` `14.9 ms -> 1.43 ms`, `10x`); rewrote `query_cross_account_media` (`482.8 ms -> 3.23 ms`, `149x`) and `lookup_media_local_path` (`117.1 ms -> 5.56 ms`, `21x`) with zero upstream `gflow.db` schema changes.
+- **`plus/` slimming & directive cleanup**: unified `evaluate_node` scheduling predicate, column-allowlisted `_patch_state_row`, declarative `JobSpec`, and typed `flow_adapter` wrappers (trimming `src/gflow_cli/plus/` `-10.2%` to `12,842` LOC and reducing directives `122 -> 14`, `-88.5%`, with `0` dead `RUF100` noqa while keeping 41 load-bearing inline rationale comments).
+- **Property tests, CI mechanization & docs compression**: added `tests/plus/test_pool_state_machine.py` (locking 16 bug classes in 2.46s), `scripts/ci/check_all.py`, `scripts/ci/check_comments.py`, `tests/scripts/test_selector_hygiene.py`, and `skills/comment-hygiene/SKILL.md`; enabled Ruff `TID251`, deduplicated CI static gates + added `--fail-under=80`, lazy-imported `av`/`numpy` in `tests/conftest.py`, refreshed `tests/test_durations.json`, compressed `AGENTS.md` + `CLAUDE.md` (`-74.9%`), and pruned unreferenced dead upstream skills.
+
 ## [1.16.0] - 2026-12-24
 
 ### 中文更新说明
