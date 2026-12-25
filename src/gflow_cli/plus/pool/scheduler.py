@@ -29,6 +29,7 @@ from gflow_cli.plus.config import PlusSettings, get_plus_settings
 from gflow_cli.plus.pool._health_metrics import (
     AUTH_BLOCK_REASONS,
     CAPABILITY_UPLOAD,
+    has_http_status,
     is_upload_selector_drift,
     merge_capability_cooldown,
     parse_capability_cooldowns,
@@ -36,6 +37,7 @@ from gflow_cli.plus.pool._health_metrics import (
 )
 from gflow_cli.plus.pool.browser_pool import WarmBrowserPool, get_warm_browser_pool
 from gflow_cli.plus.pool.gear import (
+    ResolvedGearState,
     resolve_gear_state,
     serialize_waf_events,
     transition_on_rate_limit,
@@ -65,7 +67,7 @@ _LOCK_ERROR_TOKENS = ("profile-locked", "profilelocked")
 # A reCAPTCHA refusal is Flow scoring the session as a bot: cool down like a WAF refusal.
 _WAF_TOKENS = ("waf-rejection", "unusual_activity", "unusual-activity", "recaptcha")
 # A balance read never proves the Flow editor can get past /about auth checks.
-_COOLDOWNS_A_READ_CLEARS = frozenset({"credits_read_failed", "insufficient_credits", None})
+_COOLDOWNS_A_READ_CLEARS = frozenset({"credits_read_failed", "insufficient_credits"})
 _TRANSIENT_PRE_SUBMIT_TOKENS = (
     "ui-selector-drift",
     "uiselectordrift",
@@ -74,14 +76,6 @@ _TRANSIENT_PRE_SUBMIT_TOKENS = (
 )
 # Whole words only: a bare substring also matches inside media UUIDs, timings and prompts.
 _NETWORK_ERROR_RE = re.compile(r"\bnetwork(?:[-_ ]?error)?\b")
-
-
-def has_http_status(text: str, code: int) -> bool:
-    """True when ``text`` names HTTP status ``code`` as a standalone number.
-
-    ``429`` inside ``0a429b1c-...`` or ``4.29s`` or ``1429ms`` is not a status code.
-    """
-    return re.search(rf"(?<![\w.]){code}(?![\w.])", text) is not None
 
 
 def is_profile_locked(outcome: ExecutionOutcome) -> bool:
@@ -687,19 +681,14 @@ class _LaneScheduler(_LaneRoutingMixin):
             and videos_since >= self._settings.egress_breather_every
         )
         if self._auto_gear_enabled():
+            override = max(last_submit, last_finish)
             resolved = resolve_gear_state(
                 egress_st,
                 now=now,
-                last_activity_override=max(last_submit, last_finish),
+                last_activity_override=override,
             )
             if resolved.warmed_up:
-                self._store.upsert_egress_state(
-                    egress_key,
-                    speed_gear=resolved.spec.gear,
-                    gear_clean_successes=0,
-                    waf_events_json=serialize_waf_events(resolved.recent_wafs),
-                    gear_reason=resolved.reason,
-                )
+                resolved = self._persist_gear_warmup(egress_key, now=now, override=override)
             spec = resolved.spec
             if kind == "image":
                 disabled = self._settings.image_egress_min_interval_s <= 0
@@ -740,6 +729,22 @@ class _LaneScheduler(_LaneRoutingMixin):
             breather_gap = self._settings.egress_breather_s * backoff * jitter_factor
             effective_gap = max(effective_gap, breather_gap)
         return effective_gap, effective_switch_gap, backoff, breather_triggered, None
+
+    def _persist_gear_warmup(
+        self, egress_key: str, *, now: float, override: float
+    ) -> ResolvedGearState:
+        def _compute(eg_st: dict[str, Any]) -> tuple[ResolvedGearState, dict[str, Any]]:
+            fresh = resolve_gear_state(eg_st, now=now, last_activity_override=override)
+            if not fresh.warmed_up:
+                return fresh, {}
+            return fresh, {
+                "speed_gear": fresh.spec.gear,
+                "gear_clean_successes": 0,
+                "waf_events_json": serialize_waf_events(fresh.recent_wafs),
+                "gear_reason": fresh.reason,
+            }
+
+        return self._store.apply_egress_update_tx(egress_key, _compute)
 
     def _egress_timing(
         self, egress_key: str, state: dict[str, Any]
@@ -1199,7 +1204,13 @@ class AccountPoolScheduler(_LaneScheduler):
             return cleared
         name = self._validate_profile_name(profile, allow_stored=True)
         egress = self.egress_group(name)
-        self._store.upsert_account_state(name, clear_cooldown=True, last_error="")
+        self._store.upsert_account_state(
+            name,
+            clear_cooldown=True,
+            clear_capability_cooldowns=True,
+            about_streak=0,
+            last_error="",
+        )
         self._store.upsert_egress_state(
             egress,
             clear_cooldown=True,
@@ -1435,15 +1446,19 @@ class AccountPoolScheduler(_LaneScheduler):
     def _has_required_credits(
         self, account: AccountHealth, kind: JobKind, required_credits: int | None
     ) -> bool:
-        if kind in ("video", "extend"):
-            needed = max(self._settings.min_video_credits, required_credits or 0)
-        elif kind == "upscale" and required_credits and required_credits > 0:
-            needed = required_credits
-        else:
-            needed = 0
+        needed = _needed_credits(self._settings, kind, required_credits)
         if needed <= 0 or account.credits is None:
             return True
         return max(0, account.credits - account.reserved_credits) >= needed
+
+    def _could_have_required_credits(
+        self, account: AccountHealth, kind: JobKind, required_credits: int | None
+    ) -> bool:
+        """True if ``account`` can satisfy credits now or once in-flight reservations settle."""
+        needed = _needed_credits(self._settings, kind, required_credits)
+        if needed <= 0 or account.credits is None:
+            return True
+        return account.credits >= needed
 
     def lane_cooldown_wait(
         self,
@@ -1468,13 +1483,12 @@ class AccountPoolScheduler(_LaneScheduler):
                 or not account.cookies_present
                 or account.profile in exclude
                 or (account.cooldown_reason in AUTH_BLOCK_REASONS and account_until > now)
+                or (pin_preferred and account.profile != preferred)
+                or not self._could_have_required_credits(account, kind, required_credits)
             ):
                 continue
             cap_until = _max_capability_cooldown(account, required_capabilities, now)
-            if account.profile == preferred or (
-                not pin_preferred and self._has_required_credits(account, kind, required_credits)
-            ):
-                ready_at.append(max(egress_until, account_until, cap_until))
+            ready_at.append(max(egress_until, account_until, cap_until))
         return max(0.0, min(ready_at) - now) if ready_at else None
 
     def record_attempt(
@@ -1786,6 +1800,48 @@ class AccountPoolScheduler(_LaneScheduler):
         if clean >= self._settings.adaptive_step_up_after:
             return min(max_cap, cur_cap + 1), 0
         return cur_cap, clean
+
+
+def _needed_credits(settings: PlusSettings, kind: JobKind, required_credits: int | None) -> int:
+    if kind in ("video", "extend"):
+        return max(settings.min_video_credits, required_credits or 0)
+    if kind == "upscale" and required_credits and required_credits > 0:
+        return required_credits
+    return 0
+
+
+def has_schedulable_profile(
+    scheduler: AccountPoolScheduler,
+    accounts: Sequence[AccountHealth],
+    *,
+    kind: JobKind,
+    preferred: str | None = None,
+    exclude: frozenset[str] = frozenset(),
+    required_credits: int | None = None,
+    required_capabilities: frozenset[str] = frozenset(),
+    pin_preferred: bool = False,
+    now: float | None = None,
+) -> bool:
+    """Pure in-memory eligibility check aligned with ``pick_profile`` (no SQLite calls)."""
+    ts = now if now is not None else scheduler.now()
+    needed = _needed_credits(scheduler.settings, kind, required_credits)
+    for acc in accounts:
+        if (
+            not acc.healthy
+            or acc.profile in exclude
+            or (pin_preferred and acc.profile != preferred)
+            or _blocked_by_capability(acc, required_capabilities, ts)
+        ):
+            continue
+        if needed > 0 and acc.credits is not None:
+            reserved = max(acc.reserved_credits, scheduler.reserved_credits(acc.profile))
+            if max(0, acc.credits - reserved) < needed:
+                continue
+        if scheduler.can_schedule_profile_now(
+            acc.profile, acc.egress_group, kind, cap=acc.egress_current_cap
+        ):
+            return True
+    return False
 
 
 def _decrement_map(mapping: dict[str, int], key: str, amount: int = 1) -> None:

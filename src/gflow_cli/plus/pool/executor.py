@@ -954,13 +954,36 @@ def _describe_unknown_error(err: dict[str, Any], checkpoint: dict[str, Any] | No
     return f"{text}: {where} [{detail}]" if where else f"{text}: {detail}"
 
 
+def _extract_asset_meta(row: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if row[0]:
+        meta["project_id"] = str(row[0])
+    raw_meta = row[1]
+    if not isinstance(raw_meta, str) or not raw_meta.strip():
+        return meta
+    try:
+        parsed = json.loads(raw_meta)
+    except ValueError:
+        return meta
+    if not isinstance(parsed, dict):
+        return meta
+    parsed_dict = cast("dict[str, Any]", parsed)
+    dname = parsed_dict.get("display_name")
+    if isinstance(dname, str) and dname.strip():
+        meta["display_name"] = dname.strip()
+    qc = parsed_dict.get("quoted_credits")
+    if isinstance(qc, int) and not isinstance(qc, bool) and qc >= 0:
+        meta["quoted_credits"] = qc
+    return meta
+
+
 def _resolve_catalog_metadata(media_id: str | None, *, db_path: Path) -> dict[str, Any]:
     """Read ``flow_project_id``, ``display_name``, and ``quoted_credits`` from ``gflow.db``."""
     if not media_id or not db_path.exists():
         return {}
-    con = open_readonly_sqlite(db_path)
-    meta: dict[str, Any] = {}
+    con: sqlite3.Connection | None = None
     try:
+        con = open_readonly_sqlite(db_path)
         row = con.execute(
             """
             SELECT flow_project_id, metadata_json
@@ -971,28 +994,12 @@ def _resolve_catalog_metadata(media_id: str | None, *, db_path: Path) -> dict[st
             """,
             (media_id,),
         ).fetchone()
-        if row is not None:
-            if row[0]:
-                meta["project_id"] = str(row[0])
-            raw_meta = row[1]
-            if isinstance(raw_meta, str) and raw_meta.strip():
-                try:
-                    parsed = json.loads(raw_meta)
-                except ValueError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    parsed_dict = cast("dict[str, Any]", parsed)
-                    dname = parsed_dict.get("display_name")
-                    if isinstance(dname, str) and dname.strip():
-                        meta["display_name"] = dname.strip()
-                    qc = parsed_dict.get("quoted_credits")
-                    if isinstance(qc, int) and not isinstance(qc, bool) and qc >= 0:
-                        meta["quoted_credits"] = qc
-    except sqlite3.OperationalError:
-        return meta
+    except sqlite3.Error:
+        return {}
     finally:
-        con.close()
-    return meta
+        if con is not None:
+            con.close()
+    return _extract_asset_meta(row) if row is not None else {}
 
 
 def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
@@ -1001,7 +1008,10 @@ def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
         return (str(existing),)
     if not task.flow_media_id or not db_path.exists():
         return ()
-    con = open_readonly_sqlite(db_path)
+    try:
+        con = open_readonly_sqlite(db_path)
+    except sqlite3.Error:
+        return ()
     try:
         rows = con.execute(
             """
@@ -1013,6 +1023,8 @@ def _resolve_output_paths(task: QueueTask, *, db_path: Path) -> tuple[str, ...]:
             """,
             (task.flow_media_id,),
         ).fetchall()
+    except sqlite3.Error:
+        return ()
     finally:
         con.close()
     return tuple(str(r[0]) for r in rows if r[0])

@@ -223,11 +223,17 @@ def resolve_gear_state(
     reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
 
     last_activity = _last_activity_ts(eg_st, last_activity_override)
+    raw_cd = eg_st.get("cooldown_until")
+    cd_until = (
+        float(raw_cd) if isinstance(raw_cd, (int, float)) and not isinstance(raw_cd, bool) else 0.0
+    )
+    quiet_since = max(last_activity, cd_until)
     if (
         gear < DEFAULT_GEAR
         and not _active_cooldown(eg_st, now)
-        and last_activity > 0.0
-        and (now - last_activity) >= IDLE_WARMUP_S
+        and not recent_wafs
+        and quiet_since > 0.0
+        and (now - quiet_since) >= IDLE_WARMUP_S
     ):
         return ResolvedGearState(
             spec=SPEED_GEARS[DEFAULT_GEAR],

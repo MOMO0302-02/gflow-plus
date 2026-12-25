@@ -28,7 +28,11 @@ from gflow_cli.plus.pool._health_metrics import (
     CAPABILITY_UPLOAD,
     required_capabilities_for_job,
 )
-from gflow_cli.plus.pool._lane_wait import LaneWaitQueue, probe_scheduler_availability
+from gflow_cli.plus.pool._lane_wait import (
+    LaneWaitQueue,
+    WaiterRequirements,
+    probe_scheduler_availability,
+)
 from gflow_cli.plus.pool._retry import (
     build_retry_payload,
     partition_retry_targets,
@@ -56,6 +60,7 @@ from gflow_cli.plus.pool.owner import OwnerRegistry
 from gflow_cli.plus.pool.scheduler import (
     AccountPoolScheduler,
     has_http_status,
+    has_schedulable_profile,
     is_profile_locked,
 )
 from gflow_cli.plus.pool.state_store import PlusStateStore, utc_now_iso
@@ -106,7 +111,7 @@ class PoolJobManager:
         self._startup_recovered = False
         self._lane_queue = LaneWaitQueue(
             poll_interval_fn=lambda: _LANE_POLL_S,
-            probe_fn=lambda kinds: probe_scheduler_availability(self._scheduler, kinds),
+            probe_fn=lambda reqs: probe_scheduler_availability(self._scheduler, reqs),
         )
         self._scheduler.add_state_listener(
             lambda all_waiters: self._lane_queue.notify(all_waiters=all_waiters)
@@ -218,9 +223,12 @@ class PoolJobManager:
                 self._start(job.job_id)
 
     def _finished(self, job_id: str, task: asyncio.Task[None]) -> None:
-        """Close out a job whose runner crashed, so no poller waits on it forever."""
+        """Close out a job whose runner crashed or was cancelled, so no poller waits forever."""
         self._tasks.pop(job_id, None)
-        if task.cancelled() or (exc := task.exception()) is None:
+        if task.cancelled():
+            _persist_cancelled_job(self._store, job_id)
+            return
+        if (exc := task.exception()) is None:
             return
         log.error("plus.pool.job_crashed", job_id=job_id, exc_info=exc)
         job = self._store.get_job(job_id)
@@ -777,17 +785,11 @@ class PoolJobManager:
         ):
             self._batch_projects.pop(key, None)
 
-    def _has_free_lane_in(self, accounts: Sequence[Any], kind: JobKind) -> bool:
-        return any(
-            a.healthy and self._scheduler.can_schedule_profile_now(a.profile, a.egress_group, kind)
-            for a in accounts
-        )
-
     async def _wait_for_lane_turn(
         self,
         job_id: str,
         *,
-        kind: JobKind,
+        requirements: WaiterRequirements,
         unfiltered: bool,
         seen_epoch: int,
         hold_deadline: float = math.inf,
@@ -802,19 +804,24 @@ class PoolJobManager:
             if check_s <= 0:
                 return seen_epoch
             woken, epoch = await self._lane_queue.wait(
-                kind=kind, unfiltered=unfiltered, seen_epoch=seen_epoch, cancel_check_s=check_s
+                requirements=requirements,
+                unfiltered=unfiltered,
+                seen_epoch=seen_epoch,
+                cancel_check_s=check_s,
             )
             if woken:
                 return epoch
         return None
 
     async def _wait_for_fifo_turn(
-        self, job_id: str, kind: JobKind, *, unfiltered: bool
+        self, job_id: str, requirements: WaiterRequirements, *, unfiltered: bool
     ) -> int | None:
         """Let an unfiltered job queue behind earlier ones of its kind; None when cancelled."""
-        if not (unfiltered and self._lane_queue.has_unfiltered_waiter(kind)):
+        if not (unfiltered and self._lane_queue.has_unfiltered_waiter(requirements.kind)):
             return 0
-        return await self._wait_for_lane_turn(job_id, kind=kind, unfiltered=True, seen_epoch=0)
+        return await self._wait_for_lane_turn(
+            job_id, requirements=requirements, unfiltered=True, seen_epoch=0
+        )
 
     def _hold_deadline(
         self,
@@ -863,6 +870,14 @@ class PoolJobManager:
         When every candidate profile is disabled, logged out or in an auth cooldown, the job
         holds for up to ``no_profile_hold_s`` for one to come back instead of failing at once.
         """
+        requirements = WaiterRequirements(
+            kind=kind,
+            preferred=preferred,
+            exclude=exclude,
+            required_credits=required_credits,
+            required_capabilities=required_capabilities,
+            pin_preferred=pin_preferred,
+        )
         unfiltered = (
             preferred is None
             and not exclude
@@ -870,7 +885,7 @@ class PoolJobManager:
             and required_credits is None
             and not required_capabilities
         )
-        next_epoch = await self._wait_for_fifo_turn(job_id, kind, unfiltered=unfiltered)
+        next_epoch = await self._wait_for_fifo_turn(job_id, requirements, unfiltered=unfiltered)
         if next_epoch is None:
             return None
         seen_epoch = next_epoch
@@ -891,8 +906,10 @@ class PoolJobManager:
                 egress = self._scheduler.reserve_lane(
                     picked, kind=kind, reserve_credits=reserve_credits
                 )
-                if self._has_free_lane_in(accounts, kind):
-                    self._lane_queue.notify(all_waiters=False)
+                self._lane_queue.notify(
+                    all_waiters=False,
+                    match=lambda req, accs=accounts: _match_waiter(self._scheduler, accs, req),
+                )
                 return picked, egress
             remaining = self._scheduler.lane_cooldown_wait(
                 kind,
@@ -914,12 +931,15 @@ class PoolJobManager:
             if hold is None:
                 return None
             hold_deadline = hold
-            if seen_epoch > 0 and self._has_free_lane_in(accounts, kind):
-                # This waiter could not use the freed lane (e.g. pinned/excluded); pass the baton.
-                self._lane_queue.wake_next(seen_epoch)
+            if seen_epoch > 0:
+                # Pass the baton only to a waiter that can actually use a currently free lane.
+                self._lane_queue.wake_next(
+                    seen_epoch,
+                    match=lambda req, accs=accounts: _match_waiter(self._scheduler, accs, req),
+                )
             next_epoch = await self._wait_for_lane_turn(
                 job_id,
-                kind=kind,
+                requirements=requirements,
                 # A holding job is not in line for a lane: jobs behind it must not queue on it.
                 unfiltered=unfiltered and hold_deadline == math.inf,
                 seen_epoch=seen_epoch,
@@ -974,18 +994,13 @@ class PoolJobManager:
         *,
         reserved_credits: int = 0,
     ) -> ExecutionOutcome | None:
-        lock = self._scheduler.lane_lock(profile)
-        proxy = self._scheduler.resolve_profile_proxy(profile)
-        use_pipeline = job.kind in {"video", "image"} and (
-            self._settings.max_inflight_videos_per_profile > 1
-            or self._settings.max_inflight_images_per_profile > 1
-        )
+        lock: asyncio.Lock | None = None
         lock_held = False
         submit_released = False
 
         def _release_submit_gate() -> None:
             nonlocal lock_held, submit_released
-            if lock_held:
+            if lock_held and lock is not None:
                 lock_held = False
                 lock.release()
             if not submit_released:
@@ -993,6 +1008,12 @@ class PoolJobManager:
                 self._scheduler.release_submit_gate(profile, egress)
 
         try:
+            lock = self._scheduler.lane_lock(profile)
+            proxy = self._scheduler.resolve_profile_proxy(profile)
+            use_pipeline = job.kind in {"video", "image"} and (
+                self._settings.max_inflight_videos_per_profile > 1
+                or self._settings.max_inflight_images_per_profile > 1
+            )
             await lock.acquire()
             lock_held = True
             started_at = utc_now_iso()
@@ -1008,32 +1029,23 @@ class PoolJobManager:
                 started_at = utc_now_iso()
                 execution_started = True
                 submit_hook = _release_submit_gate if use_pipeline else None
-                if self._executor is execute_via_worker:
-                    outcome = await execute_via_worker(
-                        profile,
-                        job.task_type,
-                        exec_payload,
-                        proxy=proxy,
-                        on_submit_done=submit_hook,
-                        task_id=f"plus-{job.job_id}-{uuid.uuid4().hex[:6]}",
-                    )
-                elif submit_hook is not None and self._executor_accepts_submit_hook:
-                    outcome = await cast("Any", self._executor)(
-                        profile,
-                        job.task_type,
-                        exec_payload,
-                        on_submit_done=submit_hook,
-                    )
-                else:
-                    outcome = await self._executor(profile, job.task_type, exec_payload)
+                outcome = await _invoke_lane_executor(
+                    self._executor,
+                    self._executor_accepts_submit_hook,
+                    job,
+                    profile,
+                    exec_payload,
+                    proxy=proxy,
+                    submit_hook=submit_hook,
+                )
+            except asyncio.CancelledError:
+                if execution_started:
+                    _persist_cancelled_job(self._store, job.job_id)
+                raise
             except Exception as exc:  # noqa: BLE001 — capture unexpected lane errors safely
                 log.warning("plus.pool.lane_exception", profile=profile, exc_info=exc)
-                outcome = ExecutionOutcome(
-                    status="failed",
-                    profile=profile,
-                    error_type=type(exc).__name__,
-                    error_detail=str(exc),
-                    charged="no",
+                outcome = _lane_exception_outcome(
+                    job, profile, exc, execution_started=execution_started
                 )
             finally:
                 _release_submit_gate()
@@ -1060,6 +1072,83 @@ class PoolJobManager:
                 submit_already_released=True,
                 reserved_credits=reserved_credits,
             )
+
+
+def _match_waiter(
+    scheduler: AccountPoolScheduler,
+    accounts: Sequence[AccountHealth],
+    req: WaiterRequirements,
+) -> bool:
+    return has_schedulable_profile(
+        scheduler,
+        accounts,
+        kind=req.kind,
+        preferred=req.preferred,
+        exclude=req.exclude,
+        required_credits=req.required_credits,
+        required_capabilities=req.required_capabilities,
+        pin_preferred=req.pin_preferred,
+    )
+
+
+async def _invoke_lane_executor(
+    executor: JobExecutor,
+    accepts_submit_hook: bool,
+    job: PoolJob,
+    profile: str,
+    exec_payload: dict[str, Any],
+    *,
+    proxy: str | None,
+    submit_hook: Callable[[], None] | None,
+) -> ExecutionOutcome:
+    if executor is execute_via_worker:
+        return await execute_via_worker(
+            profile,
+            job.task_type,
+            exec_payload,
+            proxy=proxy,
+            on_submit_done=submit_hook,
+            task_id=f"plus-{job.job_id}-{uuid.uuid4().hex[:6]}",
+        )
+    if submit_hook is not None and accepts_submit_hook:
+        return await cast("Any", executor)(
+            profile,
+            job.task_type,
+            exec_payload,
+            on_submit_done=submit_hook,
+        )
+    return await executor(profile, job.task_type, exec_payload)
+
+
+def _lane_exception_outcome(
+    job: PoolJob, profile: str, exc: Exception, *, execution_started: bool
+) -> ExecutionOutcome:
+    may_have_billed = execution_started and _is_potentially_billed_job(job)
+    return ExecutionOutcome(
+        status="indeterminate" if may_have_billed else "failed",
+        profile=profile,
+        error_type=type(exc).__name__,
+        error_detail=str(exc),
+        charged="maybe" if may_have_billed else "no",
+    )
+
+
+def _persist_cancelled_job(store: PlusStateStore, job_id: str) -> None:
+    """Fail-closed on cancelled running billed jobs; keep queued/free jobs recoverable."""
+    job = store.get_job(job_id)
+    if job is None or job.status != "running" or not _is_potentially_billed_job(job):
+        return
+    job.status = "indeterminate"
+    job.may_have_spent = True
+    job.error = {
+        "type": "task-cancelled",
+        "detail": (
+            f"Running {job.kind} job was cancelled before completion; "
+            "Flow may have charged credits."
+        ),
+        "charged": "maybe",
+    }
+    store.save_job(job)
 
 
 def _build_batch_preflight(

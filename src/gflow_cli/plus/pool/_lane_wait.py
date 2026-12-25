@@ -18,11 +18,24 @@ from typing import Any
 
 from gflow_cli.plus.pool._health_metrics import AUTH_BLOCK_REASONS
 from gflow_cli.plus.pool.models import JobKind
+from gflow_cli.plus.pool.scheduler import has_schedulable_profile
+
+
+@dataclass(frozen=True)
+class WaiterRequirements:
+    """Scheduling filters for one queued waiter so the O(1) monitor only wakes matchable work."""
+
+    kind: JobKind
+    preferred: str | None = None
+    exclude: frozenset[str] = frozenset()
+    required_credits: int | None = None
+    required_capabilities: frozenset[str] = frozenset()
+    pin_preferred: bool = False
 
 
 @dataclass
 class _WaitEntry:
-    kind: JobKind
+    requirements: WaiterRequirements
     unfiltered: bool
     fut: asyncio.Future[int]
     seen_epoch: int = 0
@@ -35,7 +48,10 @@ class LaneWaitQueue:
         self,
         *,
         poll_interval_fn: Callable[[], float],
-        probe_fn: Callable[[set[JobKind]], tuple[bool, bool, frozenset[str]]],
+        probe_fn: Callable[
+            [set[WaiterRequirements]],
+            tuple[frozenset[WaiterRequirements], bool, frozenset[str]],
+        ],
     ) -> None:
         self._poll_interval_fn = poll_interval_fn
         self._probe_fn = probe_fn
@@ -47,30 +63,53 @@ class LaneWaitQueue:
 
     def has_unfiltered_waiter(self, kind: JobKind) -> bool:
         """True if an unfiltered job of ``kind`` is already waiting in FIFO order."""
-        return any(w.kind == kind and w.unfiltered and not w.fut.done() for w in self._waiters)
+        return any(
+            w.requirements.kind == kind and w.unfiltered and not w.fut.done() for w in self._waiters
+        )
 
-    def notify(self, *, all_waiters: bool = False) -> None:
+    def notify(
+        self,
+        *,
+        all_waiters: bool = False,
+        match: Callable[[WaiterRequirements], bool] | None = None,
+    ) -> None:
         """Wake waiting jobs synchronously from any state-change callback."""
-        self._epoch += 1
         if all_waiters:
+            self._epoch += 1
             for entry in list(self._waiters):
                 if not entry.fut.done():
                     entry.fut.set_result(0)
             return
-        self.wake_next(self._epoch)
+        next_epoch = self._epoch + 1
+        if self.wake_next(next_epoch, match=match):
+            self._epoch = next_epoch
 
-    def wake_next(self, epoch: int) -> bool:
-        """Wake the first waiter that has not yet inspected ``epoch``."""
+    def wake_next(
+        self,
+        epoch: int,
+        *,
+        match: Callable[[WaiterRequirements], bool] | None = None,
+    ) -> bool:
+        """Wake the first waiter that has not yet inspected ``epoch`` and matches ``match``."""
+        checked: dict[WaiterRequirements, bool] = {}
         for entry in list(self._waiters):
-            if not entry.fut.done() and entry.seen_epoch < epoch:
-                entry.fut.set_result(epoch)
-                return True
+            if entry.fut.done() or entry.seen_epoch >= epoch:
+                continue
+            if match is not None:
+                ok = checked.get(entry.requirements)
+                if ok is None:
+                    ok = match(entry.requirements)
+                    checked[entry.requirements] = ok
+                if not ok:
+                    continue
+            entry.fut.set_result(epoch)
+            return True
         return False
 
     async def wait(
         self,
         *,
-        kind: JobKind,
+        requirements: WaiterRequirements,
         unfiltered: bool,
         seen_epoch: int,
         cancel_check_s: float = 30.0,
@@ -82,7 +121,9 @@ class LaneWaitQueue:
         """
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[int] = loop.create_future()
-        entry = _WaitEntry(kind=kind, unfiltered=unfiltered, fut=fut, seen_epoch=seen_epoch)
+        entry = _WaitEntry(
+            requirements=requirements, unfiltered=unfiltered, fut=fut, seen_epoch=seen_epoch
+        )
         self._waiters.append(entry)
         self._ensure_monitor()
         timeout_s = max(
@@ -118,10 +159,10 @@ class LaneWaitQueue:
                 await asyncio.sleep(interval)
                 if not self._waiters:
                     break
-                kinds: set[JobKind] = {w.kind for w in self._waiters if not w.fut.done()}
-                if not kinds:
+                reqs = {w.requirements for w in self._waiters if not w.fut.done()}
+                if not reqs:
                     continue
-                has_free, any_eligible, disabled_set = self._probe_fn(kinds)
+                matchable, any_eligible, disabled_set = self._probe_fn(reqs)
                 # Wake everyone only when eligibility changes, not on every tick while no
                 # profile is usable: jobs holding for a profile would otherwise busy-poll.
                 disabled_changed = (
@@ -134,8 +175,8 @@ class LaneWaitQueue:
                 self._last_any_eligible = any_eligible
                 if eligibility_changed or disabled_changed:
                     self.notify(all_waiters=True)
-                elif has_free:
-                    self.notify(all_waiters=False)
+                elif matchable:
+                    self.notify(all_waiters=False, match=matchable.__contains__)
         except asyncio.CancelledError:
             return
         finally:
@@ -151,11 +192,11 @@ class LaneWaitQueue:
 
 
 def probe_scheduler_availability(
-    scheduler: Any, kinds: set[JobKind]
-) -> tuple[bool, bool, frozenset[str]]:
+    scheduler: Any, requirements: set[WaiterRequirements]
+) -> tuple[frozenset[WaiterRequirements], bool, frozenset[str]]:
     """Single-snapshot probe used by ``LaneWaitQueue``'s shared monitor."""
     accounts = scheduler.snapshot_health()
-    now = scheduler._clock()  # noqa: SLF001 - package-internal fast probe
+    now = scheduler.now()
     disabled_set = frozenset(a.profile for a in accounts if a.disabled or not a.cookies_present)
     any_eligible = any(
         not a.disabled
@@ -163,14 +204,19 @@ def probe_scheduler_availability(
         and not (a.cooldown_reason in AUTH_BLOCK_REASONS and (a.cooldown_until or 0.0) > now)
         for a in accounts
     )
-    has_free = any(
-        a.healthy
-        and any(
-            scheduler.can_schedule_profile_now(
-                a.profile, a.egress_group, k, cap=a.egress_current_cap
-            )
-            for k in kinds
+    matchable = frozenset(
+        req
+        for req in requirements
+        if has_schedulable_profile(
+            scheduler,
+            accounts,
+            kind=req.kind,
+            preferred=req.preferred,
+            exclude=req.exclude,
+            required_credits=req.required_credits,
+            required_capabilities=req.required_capabilities,
+            pin_preferred=req.pin_preferred,
+            now=now,
         )
-        for a in accounts
     )
-    return has_free, any_eligible, disabled_set
+    return matchable, any_eligible, disabled_set

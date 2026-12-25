@@ -15,11 +15,12 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import structlog
 
 from gflow_cli.api.client import FlowApiClient
+from gflow_cli.api.transports.base import SupportsTransportSetup, TransportSetup
 from gflow_cli.config import Settings
 from gflow_cli.errors import (
     AuthExpiredError,
@@ -63,6 +64,26 @@ def _should_evict_on_error(exc: BaseException) -> bool:
         return True
     name_and_msg = f"{type(exc).__name__} {exc}".lower()
     return any(tok in name_and_msg for tok in _EVICT_ERROR_TOKENS)
+
+
+def _rebind_warm_client(
+    client: Any,
+    *,
+    out_dir: Path,
+    settings: Settings | None,
+) -> None:
+    """Rebind ``out_dir`` and ``settings`` on an idle warm client (sole active lease)."""
+    if hasattr(client, "_out_dir"):
+        client._out_dir = out_dir  # noqa: SLF001 — FlowApiClient stores _out_dir privately
+    if hasattr(client, "out_dir"):
+        client.out_dir = out_dir
+    if settings is not None:
+        client.settings = settings
+    transport = getattr(client, "transport", None)
+    if isinstance(transport, SupportsTransportSetup):
+        build_setup = getattr(client, "_build_transport_setup", None)
+        if callable(build_setup):
+            transport.apply_setup(cast("TransportSetup", build_setup()))
 
 
 @dataclass
@@ -203,9 +224,8 @@ class WarmBrowserPool:
                     )
                     if matches:
                         existing.active_leases += 1
-                        existing.client.out_dir = out_dir
-                        if settings is not None:
-                            existing.client.settings = settings
+                        if existing.active_leases == 1:
+                            _rebind_warm_client(existing.client, out_dir=out_dir, settings=settings)
                         log.debug(
                             "plus.browser_pool.reuse",
                             profile=profile,

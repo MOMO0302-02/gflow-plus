@@ -153,6 +153,36 @@ def _match_orphan_rows(rows: list[sqlite3.Row], job: PoolJob) -> tuple[str | Non
     return resolved_prompt if resolved_prompt is not None else (None, None)
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _select_exact_task_row(con: sqlite3.Connection, job: PoolJob) -> sqlite3.Row | None:
+    prefix = f"plus-{job.job_id}-"
+    like_pattern = f"plus-{_escape_like(job.job_id)}-%"
+    if job.assigned_profile:
+        rows = con.execute(
+            "SELECT task_id, flow_media_id, checkpoint_json, payload_json "
+            "FROM generation_queue "
+            "WHERE task_id LIKE ? ESCAPE '\\' AND profile_name = ? "
+            "ORDER BY updated_at DESC LIMIT 10",
+            (like_pattern, job.assigned_profile),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT task_id, flow_media_id, checkpoint_json, payload_json "
+            "FROM generation_queue "
+            "WHERE task_id LIKE ? ESCAPE '\\' "
+            "ORDER BY updated_at DESC LIMIT 10",
+            (like_pattern,),
+        ).fetchall()
+    for row in rows:
+        tid = str(row["task_id"] or "")
+        if tid.startswith(prefix) and "-" not in tid[len(prefix) :]:
+            return row
+    return None
+
+
 def lookup_orphan_queue_handles(
     job: PoolJob,
     *,
@@ -172,11 +202,7 @@ def lookup_orphan_queue_handles(
         return None, None
     try:
         con.row_factory = sqlite3.Row
-        exact = con.execute(
-            "SELECT flow_media_id, checkpoint_json, payload_json "
-            "FROM generation_queue WHERE task_id LIKE ? ORDER BY updated_at DESC LIMIT 1",
-            (f"plus-{job.job_id}-%",),
-        ).fetchone()
+        exact = _select_exact_task_row(con, job)
         if exact is not None:
             return _extract_handles_from_row(exact)
         if not job.assigned_profile:
@@ -379,6 +405,12 @@ def _resolve_job_recovery_target(
         return problem_envelope(
             "Unknown Job", f"Unknown job_id: {job_id}", status=404, problem_type=NOT_FOUND_TYPE
         )
+    if job.status == "running":
+        return problem_envelope(
+            "Job Still Running",
+            f"Job {job_id!r} is currently running; wait for it to finish before recovering media.",
+            status=409,
+        )
     res_map = job.result or {}
     err_map = job.error or {}
     mid = (
@@ -569,26 +601,17 @@ def _finalize_recovered_job(
     manager: PoolJobManager,
     target: _RecoveryTarget,
     final_path: Path,
-) -> None:
+) -> bool:
     job = target.job
     if job is None:
-        return
-    job.status = "succeeded"
-    job.assigned_profile = target.profile
-    job.error = None
-    job.may_have_spent = False
-    merged: dict[str, Any] = {
-        **(job.result or {}),
-        "profile": target.profile,
-        "media_id": target.media_id,
-        "output_paths": [str(final_path)],
-        "local_paths": [str(final_path)],
-        "recovered": True,
-    }
-    if target.project_id:
-        merged["project_id"] = target.project_id
-    job.result = merged
-    manager.store.save_job(job)
+        return True
+    return manager.store.mark_job_recovered_atomic(
+        job.job_id,
+        profile=target.profile,
+        media_id=target.media_id,
+        project_id=target.project_id,
+        final_path=str(final_path),
+    )
 
 
 async def recover_pool_media(
@@ -648,7 +671,12 @@ async def recover_pool_media(
         )
         final_path, size = dl.path, dl.bytes
 
-    _finalize_recovered_job(manager, resolved, final_path)
+    if not _finalize_recovered_job(manager, resolved, final_path):
+        return problem_envelope(
+            "Job Still Running",
+            f"Job {job_id!r} started running during recovery; local file saved at {final_path}.",
+            status=409,
+        )
     return {
         "status": "ok",
         "job_id": job_id,

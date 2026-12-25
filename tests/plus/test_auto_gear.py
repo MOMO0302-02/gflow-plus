@@ -297,8 +297,22 @@ def test_continuous_flow_two_tier_waf_braking_and_window_expiry(tmp_path: Path) 
     assert eg3["cooldown_remaining_s"] == pytest.approx(120.0)
     assert eg3["recent_wafs_5m"] == 3
 
-    # Wait > 300s after cooldown expires -> idle warmup to G3 AND expired WAF window resets
-    clock[0] += 360.0
+    # At 120s post-cooldown (WAFs still in 5m window) and 240s post-cooldown (gap < 300s),
+    # idle warmup must NOT fire yet.
+    clock[0] += 240.0
+    eg_waf_in_window = sched.health_report()["egress_groups"][0]
+    assert eg_waf_in_window["gear"] == 1
+    assert eg_waf_in_window["cooldown_remaining_s"] == 0.0
+    assert eg_waf_in_window["recent_wafs_5m"] >= 1
+
+    clock[0] += 120.0  # 360s after 3rd WAF = 240s post-cooldown (< 300s quiet requirement)
+    eg_too_soon = sched.health_report()["egress_groups"][0]
+    assert eg_too_soon["gear"] == 1
+    assert eg_too_soon["cooldown_remaining_s"] == 0.0
+    assert eg_too_soon["recent_wafs_5m"] == 0
+
+    # Wait > 300s after cooldown expires (421s total after 3rd WAF) -> idle warmup to G3
+    clock[0] += 61.0
     eg_warm = sched.health_report()["egress_groups"][0]
     assert eg_warm["gear"] == 3
     assert eg_warm["recent_wafs_5m"] == 0

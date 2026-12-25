@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ _UPLOAD_FIELDS: tuple[str, ...] = (
     "images",
     "ref_paths",
     "reference_images",
+    "reference_videos",
     "start_image",
     "end_image",
     "first_frame",
@@ -46,8 +48,17 @@ _WAF_OR_RATE_TOKENS: tuple[str, ...] = (
     "recaptcha",
     "rate-limit",
     "ratelimit",
-    "429",
 )
+
+
+def has_http_status(text: str, code: int) -> bool:
+    """True when ``text`` names HTTP status ``code`` as a standalone number.
+
+    ``429`` inside ``0a429b1c-...`` or ``4.29s`` or ``1429ms`` is not a status code.
+    """
+    return re.search(rf"(?<![\w.]){code}(?![\w.])", text) is not None
+
+
 _AUTH_TOKENS: tuple[str, ...] = (
     "auth",
     "identity-recheck",
@@ -188,7 +199,7 @@ def _record_attempt_in_window(
     if status == "succeeded":
         return
     stats["failed"] += 1
-    is_waf_or_rate = any(t in token for t in _WAF_OR_RATE_TOKENS)
+    is_waf_or_rate = any(t in token for t in _WAF_OR_RATE_TOKENS) or has_http_status(token, 429)
     is_auth = any(t in token for t in _AUTH_TOKENS)
     if is_waf_or_rate:
         stats["waf_or_rate_limit"] += 1

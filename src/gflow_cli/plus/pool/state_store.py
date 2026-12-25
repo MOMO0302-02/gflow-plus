@@ -348,8 +348,47 @@ class _JobStatusOps(_StoreBase):
             ).fetchone()
             eg_st = dict(row) if row is not None else {}
             result, updates = compute(eg_st)
-            _upsert_egress_row_in_tx(con, egress_key, **updates)
+            if updates:
+                _upsert_egress_row_in_tx(con, egress_key, **updates)
             return result
+
+    def mark_job_recovered_atomic(
+        self,
+        job_id: str,
+        *,
+        profile: str,
+        media_id: str,
+        project_id: str | None,
+        final_path: str,
+    ) -> bool:
+        """Atomically mark a non-running job succeeded with recovered output."""
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT status, result_json FROM plus_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) == "running":
+                return False
+            existing_result = _parse_json_object(row["result_json"])
+            merged: dict[str, Any] = {
+                **existing_result,
+                "profile": profile,
+                "media_id": media_id,
+                "output_paths": [final_path],
+                "local_paths": [final_path],
+                "recovered": True,
+            }
+            if project_id:
+                merged["project_id"] = project_id
+            cur = con.execute(
+                "UPDATE plus_jobs SET "
+                "status = 'succeeded', assigned_profile = ?, result_json = ?, "
+                "error_json = NULL, may_have_spent = 0, updated_at = ? "
+                "WHERE job_id = ? AND status != 'running'",
+                (profile, json.dumps(merged, ensure_ascii=False), utc_now_iso(), job_id),
+            )
+            return cur.rowcount == 1
 
     def cancel_queued_job(self, job_id: str) -> bool:
         """Mark a still-queued job cancelled without overwriting the rest of its row."""
@@ -1002,6 +1041,16 @@ def _job_to_insert_row(job: PoolJob, now: str) -> tuple[Any, ...]:
     )
 
 
+def _parse_json_object(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else {}
+
+
 def _remove_capability_cooldown_json(raw: object, capability: str, *, now: float) -> str:
     if not isinstance(raw, str) or not raw.strip():
         return "{}"
@@ -1052,9 +1101,9 @@ def _upsert_account_row_in_tx(
     proj_val = None if clear_sticky_project else sticky_project_id
     proj_ts_val = None if clear_sticky_project else sticky_project_updated_at
     proj_uses_val = 0 if clear_sticky_project else sticky_project_uses
-    clear_caps = clear_cooldown or clear_capability_cooldowns
+    clear_caps = clear_capability_cooldowns
     cap_val = "{}" if clear_caps else capability_cooldowns_json
-    streak_val = 0 if clear_cooldown else about_streak
+    streak_val = about_streak
     con.execute(
         """
         INSERT INTO plus_account_state (
@@ -1070,14 +1119,27 @@ def _upsert_account_row_in_tx(
             credits = COALESCE(excluded.credits, credits),
             credits_checked_at = COALESCE(excluded.credits_checked_at, credits_checked_at),
             credits_attempt_at = COALESCE(excluded.credits_attempt_at, credits_attempt_at),
-            cooldown_until = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
-            cooldown_reason = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
+            cooldown_until = CASE
+                WHEN ? THEN NULL
+                WHEN excluded.cooldown_until IS NULL THEN cooldown_until
+                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
+                    THEN excluded.cooldown_until
+                ELSE cooldown_until
+            END,
+            cooldown_reason = CASE
+                WHEN ? THEN NULL
+                WHEN excluded.cooldown_until IS NULL THEN CASE
+                    WHEN cooldown_until IS NULL
+                        THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
+                    ELSE cooldown_reason
+                END
+                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
+                    THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
+                ELSE cooldown_reason
+            END,
             capability_cooldowns_json = CASE WHEN ? THEN '{}'
                 ELSE COALESCE(?, capability_cooldowns_json) END,
-            about_streak = CASE WHEN ? THEN 0
-                ELSE COALESCE(?, about_streak) END,
+            about_streak = COALESCE(?, about_streak),
             last_error = COALESCE(excluded.last_error, last_error),
             last_used_at = COALESCE(excluded.last_used_at, last_used_at),
             disabled = COALESCE(?, disabled),
@@ -1112,7 +1174,6 @@ def _upsert_account_row_in_tx(
             clear_cooldown,
             clear_caps,
             cap_val,
-            clear_cooldown,
             streak_val,
             disabled_val,
             clear_proxy,
@@ -1163,10 +1224,24 @@ def _upsert_egress_row_in_tx(
             ?, COALESCE(?, 0), COALESCE(?, '[]'), ?
         )
         ON CONFLICT(egress_key) DO UPDATE SET
-            cooldown_until = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.cooldown_until, cooldown_until) END,
-            cooldown_reason = CASE WHEN ? THEN NULL
-                ELSE COALESCE(excluded.cooldown_reason, cooldown_reason) END,
+            cooldown_until = CASE
+                WHEN ? THEN NULL
+                WHEN excluded.cooldown_until IS NULL THEN cooldown_until
+                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
+                    THEN excluded.cooldown_until
+                ELSE cooldown_until
+            END,
+            cooldown_reason = CASE
+                WHEN ? THEN NULL
+                WHEN excluded.cooldown_until IS NULL THEN CASE
+                    WHEN cooldown_until IS NULL
+                        THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
+                    ELSE cooldown_reason
+                END
+                WHEN cooldown_until IS NULL OR excluded.cooldown_until >= cooldown_until
+                    THEN COALESCE(excluded.cooldown_reason, cooldown_reason)
+                ELSE cooldown_reason
+            END,
             last_used_at = COALESCE(excluded.last_used_at, last_used_at),
             last_profile = COALESCE(excluded.last_profile, last_profile),
             backoff_multiplier = COALESCE(?, backoff_multiplier),
