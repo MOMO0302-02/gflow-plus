@@ -22,8 +22,6 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-import av
-import numpy as np
 import pytest
 import structlog
 
@@ -39,6 +37,9 @@ pytest_plugins = ["tests._secret_scrub"]
 @pytest.fixture(scope="session")
 def assembly_media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """Generate deterministic 4-second H.264/AAC clips and auxiliary tones."""
+    import av
+    import numpy as np
+
     root = tmp_path_factory.mktemp("assembly-media")
     rate, frames = 24, 96
 

@@ -171,15 +171,10 @@ jobs:
         if: always()
         run: uv pip list
 
-  # ── Main test matrix ──────────────────────────────────────────────────────
-  # 3.11 and 3.12 run everything in one job each. 3.13 is the coverage job and was
-  # the critical path (Chromium, real-DOM tests, the hermetic e2e), so it runs as
-  # parallel shards below and `test-313` aggregates them under the required name.
-  test:
+  # ── Static checks & repo gates (run once instead of across every Python leg) ──
+  lint-and-gates:
+    name: Lint & repo gates
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -189,7 +184,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Set up Python
-        run: uv python install ${{ matrix.python-version }}
+        run: uv python install 3.13
 
       # --frozen: install from the committed uv.lock without re-resolving it.
       # Plain `uv sync` REWRITES uv.lock in place, which would silently repair
@@ -205,7 +200,7 @@ jobs:
       # entry against the PR's base. A push has no base to compare with (main against develop
       # would differ legitimately), so it runs the plain gate. The checkout is shallow, so fetch
       # the base branch's tip first.
-      - name: Size gate (file/class length + ruff complexity ratchet, #1249)
+      - name: "Size gate (file/class length + ruff complexity ratchet, #1249)"
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -239,6 +234,30 @@ jobs:
 
       - name: Type check
         run: uv run --no-sync pyright src
+
+  # ── Main test matrix ──────────────────────────────────────────────────────
+  # 3.11 and 3.12 run the offline suite in one job each. 3.13 is the coverage job and was
+  # the critical path (Chromium, real-DOM tests, the hermetic e2e), so it runs as
+  # parallel shards below and `test-313` aggregates them (plus `lint-and-gates`)
+  # under the required name.
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Set up Python
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install deps
+        run: uv sync --frozen --extra dev
 
       - name: Test (smoke only)
         # e2e/live tests require a logged-in Chromium profile and may spend
@@ -283,21 +302,6 @@ jobs:
 
       - name: Install deps
         run: uv sync --frozen --extra dev
-
-      # The repo gates are version-independent except pyright; 3.11/3.12 run them
-      # too. On 3.13 they ride on the first unit shard, the lightest after the split.
-      - name: Repo gates (hygiene, docs, plugin skills, lint, format, types)
-        if: matrix.shard == '1/3'
-        run: |
-          uv run --no-sync python scripts/ci/check_repo_hygiene.py
-          uv run --no-sync python scripts/ci/check_doc_links.py
-          uv run --no-sync python scripts/ci/check_website_docs_pii.py
-          uv run --no-sync python scripts/ci/generate_website_docs.py --check
-          uv run --no-sync python scripts/ci/check_council_memory.py
-          uv run --no-sync python scripts/ci/generate_plugin_skills.py --check
-          uv run --no-sync ruff check src tests
-          uv run --no-sync ruff format --check src tests
-          uv run --no-sync pyright src
 
       # The overlay-precondition tests (#593) drive the captured changelog markup in
       # a real headless Chromium — a mock cannot tell you whether
@@ -365,13 +369,18 @@ jobs:
   test-313:
     name: test (3.13)
     runs-on: ubuntu-latest
-    needs: test-313-shard
+    needs: [lint-and-gates, test-313-shard]
     if: always()
     steps:
-      - name: Every 3.13 shard passed
+      - name: Lint, repo gates, and every 3.13 shard passed
         env:
+          GATES: ${{ needs.lint-and-gates.result }}
           SHARDS: ${{ needs.test-313-shard.result }}
         run: |
+          if [ "$GATES" != "success" ]; then
+            echo "::error::lint-and-gates ended '$GATES' — see the Lint & repo gates job"
+            exit 1
+          fi
           if [ "$SHARDS" != "success" ]; then
             echo "::error::a 3.13 shard ended '$SHARDS' — see the test 3.13 (...) jobs"
             exit 1
@@ -408,7 +417,7 @@ jobs:
         run: |
           uv run --no-sync coverage combine shard-0/.coverage shard-1/.coverage shard-2/.coverage
           uv run --no-sync coverage xml -o coverage.xml
-          uv run --no-sync coverage report --format=total
+          uv run --no-sync coverage report --format=total --fail-under=80
 
       # Upload coverage XML so the sonar job can consume it. It must come from the
       # Chromium-installing 3.13 shards: the real-DOM fixture tests skip everywhere
