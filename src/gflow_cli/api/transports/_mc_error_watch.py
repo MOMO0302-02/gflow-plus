@@ -30,20 +30,78 @@ AGENT_COMPOSER_ERROR = "flow-creative-agent-prompt-box flow-agent-response-heade
 AGENT_COMPOSER_ERROR_POLL_S = 1.0
 
 # Flow's composer card holds one response header (the latest run's). An icon already
-# visible before the click belongs to the previous run: a visible icon counts only
-# after a poll has seen the card without one.
+# visible before the click belongs to the previous run: watch DOM mutations and node
+# identity from arm time so a <1 s clear-and-reappear cycle or node replacement fires
+# on the next poll instead of being missed between 1 Hz checks.
 _COMPOSER_ERROR_ARM_JS = """sel => {
-  const shown = [...document.querySelectorAll(sel)].some(e => e.checkVisibility());
-  window.__gflowComposerErrorArmed = !shown;
+  const prev = window.__gflowComposerErrorWatch;
+  if (prev && prev.observer) {
+    try { prev.observer.disconnect(); } catch (_) {}
+  }
+  const visible = () => [...document.querySelectorAll(sel)].filter(e => e.checkVisibility());
+  const initial = visible();
+  const state = {
+    baseline: new Set(initial),
+    armed: initial.length === 0,
+    triggered: false,
+    observer: null,
+    check: null,
+  };
+  const sync = () => {
+    if (state.triggered) {
+      return true;
+    }
+    const cur = visible();
+    if (cur.length === 0) {
+      state.armed = true;
+      state.baseline.clear();
+      window.__gflowComposerErrorArmed = true;
+      return false;
+    }
+    if (state.armed || cur.some(e => !state.baseline.has(e))) {
+      state.triggered = true;
+      if (state.observer) {
+        try { state.observer.disconnect(); } catch (_) {}
+        state.observer = null;
+      }
+      return true;
+    }
+    return false;
+  };
+  state.check = sync;
+  const root = document.documentElement || document.body;
+  if (typeof MutationObserver === "function" && root) {
+    const observer = new MutationObserver(() => {
+      sync();
+    });
+    observer.observe(root, { childList: true, subtree: true, attributes: true });
+    state.observer = observer;
+  }
+  window.__gflowComposerErrorWatch = state;
+  window.__gflowComposerErrorArmed = state.armed;
 }"""
 
 _NEW_COMPOSER_ERROR_JS = """sel => {
+  const state = window.__gflowComposerErrorWatch;
+  if (state && typeof state.check === "function") {
+    return state.check();
+  }
   const shown = [...document.querySelectorAll(sel)].some(e => e.checkVisibility());
   if (window.__gflowComposerErrorArmed !== true) {
     window.__gflowComposerErrorArmed = !shown;
     return false;
   }
   return shown;
+}"""
+
+_COMPOSER_ERROR_DISARM_JS = """() => {
+  const state = window.__gflowComposerErrorWatch;
+  if (state && state.observer) {
+    try { state.observer.disconnect(); } catch (_) {}
+    state.observer = null;
+  }
+  delete window.__gflowComposerErrorWatch;
+  delete window.__gflowComposerErrorArmed;
 }"""
 
 
@@ -105,3 +163,5 @@ async def watch_composer_error(
     finally:
         poll.cancel()
         await asyncio.wait({poll})
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(page.evaluate(_COMPOSER_ERROR_DISARM_JS), timeout=1.0)

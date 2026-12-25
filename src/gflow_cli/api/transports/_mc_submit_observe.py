@@ -1323,6 +1323,7 @@ async def _resolve_image_observe_outcome(
     baseline: set[str] | None,
     exclude_media_ids: Collection[str],
 ) -> list[GeneratedImage]:
+    del done
     if route_error.done():
         raise route_error.result()
     if unguarded_problem:  # it left the browser: Flow may have billed it
@@ -1330,7 +1331,7 @@ async def _resolve_image_observe_outcome(
     if body_lost.done():
         effective_baseline = None if baseline is None else {*baseline, *exclude_media_ids}
         return await _recover_images(page, request, effective_baseline)
-    if result not in done:
+    if not result.done():
         if composer_err is not None and composer_err.done():
             raise composer_err.result()
         raise _outcome_unknown(

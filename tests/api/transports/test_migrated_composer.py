@@ -4958,3 +4958,136 @@ async def test_a_request_check_verdict_is_aborted_by_the_guard_and_reads_unsent(
         )
     assert page.route_outcomes == ["abort"]
     assert (ei.value.charged, ei.value.resolved_next_action()) == ("no", "retry")
+
+
+# --- CE-10b: result settled during watch_composer_error teardown -------------------------
+
+
+async def test_resolve_image_observe_outcome_prefers_settled_waf_over_stale_done() -> None:
+    """If result settles with WafRejectionError after asyncio.wait returns composer_err,
+    the real WAF refusal must not be discarded for a synthetic TransportTimeoutError."""
+    from gflow_cli.api.dto import GeneratedImage
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports._mc_error_watch import composer_error
+    from gflow_cli.errors import WafRejectionError
+
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[list[GeneratedImage]] = loop.create_future()
+    route_error: asyncio.Future[WireFormatError] = loop.create_future()
+    body_lost: asyncio.Future[None] = loop.create_future()
+    composer_err: asyncio.Future[TransportTimeoutError] = loop.create_future()
+
+    composer_err.set_result(composer_error())
+    stale_done: set[asyncio.Future[Any]] = {composer_err}
+    result.set_exception(WafRejectionError(detail="PUBLIC_ERROR_UNUSUAL_ACTIVITY"))
+
+    with pytest.raises(WafRejectionError, match="PUBLIC_ERROR_UNUSUAL_ACTIVITY"):
+        await _mc_submit_observe._resolve_image_observe_outcome(
+            page=FakePage(),  # type: ignore[arg-type]
+            request=GenerateImageRequest(prompt="a blue cup"),
+            done=stale_done,
+            result=result,
+            route_error=route_error,
+            body_lost=body_lost,
+            composer_err=composer_err,
+            unguarded_problem=[],
+            baseline=set(),
+            exclude_media_ids=(),
+        )
+
+
+async def test_resolve_image_observe_outcome_prefers_settled_images_over_stale_done() -> None:
+    """If completed images arrive during watch_composer_error teardown, return them instead
+    of raising TransportTimeoutError from the stale asyncio.wait `done` snapshot."""
+    from gflow_cli.api.dto import GeneratedImage
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports._mc_error_watch import composer_error
+
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[list[GeneratedImage]] = loop.create_future()
+    route_error: asyncio.Future[WireFormatError] = loop.create_future()
+    body_lost: asyncio.Future[None] = loop.create_future()
+    composer_err: asyncio.Future[TransportTimeoutError] = loop.create_future()
+
+    expected = [
+        GeneratedImage(
+            media_name=MEDIA,
+            workflow_id=WF_OURS,
+            seed=42,
+            prompt="a blue cup",
+            model_name_type=None,
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            fife_url="https://flow-content.google/image/ok",
+            dimensions=(1376, 768),
+        )
+    ]
+    composer_err.set_result(composer_error())
+    stale_done: set[asyncio.Future[Any]] = {composer_err}
+    result.set_result(expected)
+
+    got = await _mc_submit_observe._resolve_image_observe_outcome(
+        page=FakePage(),  # type: ignore[arg-type]
+        request=GenerateImageRequest(prompt="a blue cup"),
+        done=stale_done,
+        result=result,
+        route_error=route_error,
+        body_lost=body_lost,
+        composer_err=composer_err,
+        unguarded_problem=[],
+        baseline=set(),
+        exclude_media_ids=(),
+    )
+    assert got == expected
+
+
+@pytest.mark.parametrize("outcome_kind", ["waf", "images"])
+async def test_submit_images_and_observe_keeps_result_settled_during_watcher_exit(
+    monkeypatch: pytest.MonkeyPatch, outcome_kind: str
+) -> None:
+    """End-to-end race: composer_err wins asyncio.wait, then the real response settles
+    while watch_composer_error's __aexit__ yields to cancel its poll task."""
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports._mc_error_watch import composer_error
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer
+    from gflow_cli.errors import WafRejectionError
+
+    page = FakePage()
+    page.dom.prompt = "a blue cup"
+    waf_frame = ")]}'\n\n10\n" + json.dumps(
+        [["wrb.fr", "ogiZ0b", None, None, None, [7, "PUBLIC_ERROR_UNUSUAL_ACTIVITY"], "generic"]]
+    )
+
+    @contextlib.asynccontextmanager
+    async def _racing_watcher(
+        _page: Any, **_kwargs: Any
+    ) -> AsyncIterator[asyncio.Future[TransportTimeoutError]]:
+        ended: asyncio.Future[TransportTimeoutError] = asyncio.get_running_loop().create_future()
+        ended.set_result(composer_error())
+        try:
+            yield ended
+        finally:
+            if outcome_kind == "waf":
+                page._fire_response(FakeResponse(_batch_url("ogiZ0b"), waf_frame, 200))
+            else:
+                page._fire_response(FakeResponse(_batch_url("ogiZ0b"), _image_frame(), 200))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(_mc_submit_observe, "watch_composer_error", _racing_watcher)
+
+    if outcome_kind == "waf":
+        with pytest.raises(WafRejectionError):
+            await MigratedComposer().submit_images_and_observe(
+                page,  # type: ignore[arg-type]
+                GenerateImageRequest(prompt="a blue cup"),
+            )
+    else:
+        images = await MigratedComposer().submit_images_and_observe(
+            page,  # type: ignore[arg-type]
+            GenerateImageRequest(prompt="a blue cup"),
+        )
+        assert len(images) == 1
+        assert images[0].fife_url.startswith("https://flow-content.google/image/")
